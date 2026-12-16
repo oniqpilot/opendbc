@@ -121,6 +121,14 @@ def raw(length, bits=(), byte_values=None):
   return bytes(d)
 
 
+def put_le(d, start, length, value):
+  """Write a little-endian (Intel) field of `length` bits from absolute bit `start`, two's complement if negative."""
+  value &= (1 << length) - 1
+  for i in range(length):
+    if value >> i & 1:
+      d[(start + i) // 8] |= 1 << ((start + i) % 8)
+
+
 class Bench:
   """Packs synthetic frames of the Ioniq 9 harness and feeds them to CarInterface / RadarInterface at 100 Hz."""
 
@@ -310,7 +318,7 @@ class TestIoniq9Body(unittest.TestCase):
 
 
 class TestIoniq9RawLayout(unittest.TestCase):
-  """Body frames written byte by byte as they appear on E-CAN, independent of the body DBC."""
+  """Frames written byte by byte as they appear on the bus, independent of the DBCs that decode them."""
 
   def setUp(self):
     self.decoder = Ioniq9BodyDecoder(get_params())
@@ -319,6 +327,29 @@ class TestIoniq9RawLayout(unittest.TestCase):
   def feed(self, *frames):
     self.t += DT
     return self.decoder.update([(self.t, [CanData(addr, dat, E) for addr, dat in frames])])
+
+  def test_front_radar_track_layout(self):
+    # 0x3A5-0x3C4, 24 B, little-endian: VALID_CNT byte 5, LONG_DIST bits 63-75 (0.05 m), LAT_DIST bits 76-87 signed
+    # (0.05 m, left positive), REL_SPEED bits 88-101 signed (0.01 m/s)
+    RI = CarInterface.RadarInterface(get_params())
+    track = bytearray(24)
+    track[5] = 40
+    put_le(track, 63, 13, 600)
+    put_le(track, 76, 12, -30)
+    put_le(track, 88, 14, -200)
+    young = bytearray(track)
+    young[5] = 5  # VALID_CNT 5: too young, not reported
+    rd = None
+    for step in range(20):  # 20 Hz
+      frames = [CanData(RADAR_CANFD_START_ADDR + slot, bytes({3: track, 7: young}.get(slot, bytes(24))), A)
+                for slot in range(RADAR_CANFD_MSG_COUNT)]
+      out = RI.update([((step + 1) * 50_000_000, frames)])
+      rd = rd if out is None else out
+    assert rd is not None and not rd.errors.canError
+    assert len(rd.points) == 1
+    pt = rd.points[0]
+    assert math.isclose(pt.dRel, 30.0, rel_tol=1e-6) and math.isclose(pt.yRel, -1.5, rel_tol=1e-6)
+    assert math.isclose(pt.vRel, -2.0, rel_tol=1e-6)
 
   def test_stop_lamp_is_bit_50(self):
     assert self.feed((0x412, raw(8, {50}))).stop_lamp
