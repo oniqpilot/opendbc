@@ -241,6 +241,9 @@ class TestHyundaiCanfdAngleSteeringBase(hyundai_common.HyundaiButtonBase, common
     for controls_allowed in (False, True):
       self.safety.set_controls_allowed(controls_allowed)
       self.assertTrue(self._tx(self._lfa_msg({"StrTqReqVal": -1024, "LKA_SysIndReq": 2})))
+      # ActToiSta must be 0: 1 activates the torque overlay, 2 is reserved, 3 is the error indicator
+      for act_toi_sta in (1, 2, 3):
+        self.assertFalse(self._tx(self._lfa_msg({"StrTqReqVal": -1024, "ActToiSta": act_toi_sta})), act_toi_sta)
       self.assertFalse(self._tx(self._lfa_msg({"StrTqReqVal": 0, "ActToiSta": 1})))
       for bit in (76, 77):
         msg = self._lfa_msg({"StrTqReqVal": -1024})

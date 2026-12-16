@@ -205,9 +205,11 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *msg) {
     bool steer_req = GET_BIT(msg, 52U);
 
     if (safety_setup.hyundai_canfd_angle_steering) {
-      // angle cars steer on LFA_ALT: their LFA requests no torque (ActToiSta 0) and none of the angle fields
-      // (bits 76-77 not 2, byte 12 zero), whatever the torque value
-      if (steer_req || (((msg->data[9] >> 4) & 0x3U) == 2U) || (msg->data[12] != 0U)) {
+      // angle cars steer on LFA_ALT: their LFA requests nothing, whatever the torque value. ActToiSta (bits 52-53) is 0:
+      // not 1 "Activate TOI", 2 "Reserved" or 3 "Error indicator". Bits 76-77 (LKAS_ANGLE_ACTIVE in the oniqpilot fork's
+      // DBC) are not 2 and byte 12 (its LKAS_ANGLE_MAX_TORQUE) is zero.
+      const uint8_t act_toi_sta = (msg->data[6] >> 4) & 0x3U;
+      if ((act_toi_sta != 0U) || (((msg->data[9] >> 4) & 0x3U) == 2U) || (msg->data[12] != 0U)) {
         tx = false;
       }
     } else {
