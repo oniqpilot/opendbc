@@ -85,6 +85,9 @@ class CarInterface(CarInterfaceBase):
         ret.safetyConfigs[-1].safetyParam |= HyundaiSafetyFlags.CANFD_ALT_BUTTONS.value
       if ret.flags & HyundaiFlags.CANFD_CAMERA_SCC:
         ret.safetyConfigs[-1].safetyParam |= HyundaiSafetyFlags.CAMERA_SCC.value
+        # angle steering on LFA_ALT: the panda's angle mode needs the camera-SCC harness (which has no LKA steering message)
+        if ret.flags & HyundaiFlags.ANGLE_CONTROL:
+          ret.safetyConfigs[-1].safetyParam |= HyundaiSafetyFlags.CANFD_ANGLE_STEERING.value
 
     else:
       # Shared configuration for non CAN-FD cars
@@ -113,8 +116,8 @@ class CarInterface(CarInterfaceBase):
       if 0x391 in fingerprint[0]:
         ret.flags |= HyundaiFlags.HAS_LDA_BUTTON.value
 
-    # Receive path only: there is no angle controller or angle safety for Hyundai CAN-FD yet. dashcamOnly makes card
-    # run passive with the noOutput safety model, so nothing is sent and CI.init (ECU disable) never runs.
+    # Receive path only: there is no angle controller for Hyundai CAN-FD yet. dashcamOnly makes card run passive with
+    # the noOutput safety model, so nothing is sent and CI.init (ECU disable) never runs.
     if ret.flags & HyundaiFlags.ANGLE_CONTROL:
       ret.dashcamOnly = True
       ret.alphaLongitudinalAvailable = False

@@ -17,7 +17,7 @@ from opendbc.car.hyundai.hyundaicanfd import hkg_can_fd_checksum
 from opendbc.car.hyundai.interface import CarInterface
 from opendbc.car.hyundai.ioniq9_body import BODY_DBC, FRAME_TIMEOUT_NS, Ioniq9BodyDecoder, Tires, supported
 from opendbc.car.hyundai.radar_interface import RADAR_CANFD_MSG_COUNT, RADAR_CANFD_START_ADDR
-from opendbc.car.hyundai.values import CAR, DBC, FW_QUERY_CONFIG, HyundaiFlags, match_fw_to_car_fuzzy
+from opendbc.car.hyundai.values import CAR, DBC, FW_QUERY_CONFIG, HyundaiFlags, HyundaiSafetyFlags, match_fw_to_car_fuzzy
 
 Ecu = structs.CarParams.Ecu
 GearShifter = structs.CarState.GearShifter
@@ -77,6 +77,48 @@ class TestIoniq9CarParams(unittest.TestCase):
     for platform in CAR:
       if platform.config.flags & HyundaiFlags.ANGLE_CONTROL:
         assert CarInterface.get_params(platform, gen_empty_fingerprint(), [], True, False, False).dashcamOnly, platform
+
+  def test_angle_safety_param(self):
+    # the panda's LFA_ALT angle mode; it needs the camera-SCC harness, which the Ioniq 9 has
+    for alpha_long in (False, True):
+      CP = get_params(alpha_long=alpha_long)
+      assert [c.safetyModel for c in CP.safetyConfigs] == [structs.CarParams.SafetyModel.hyundaiCanfd]
+      param = HyundaiSafetyFlags(CP.safetyConfigs[-1].safetyParam)
+      assert param & HyundaiSafetyFlags.CANFD_ANGLE_STEERING and param & HyundaiSafetyFlags.CAMERA_SCC, param
+
+  def test_no_angle_safety_param_without_camera_scc(self):
+    # an LKA steering harness (LKAS 0x50 or LKAS_ALT 0x110 from the camera) has no camera SCC: the panda would ignore the
+    # flag, so it is not set and nothing claims angle steering
+    for lkas in (0x50, 0x110):
+      fp = fingerprint()
+      fp[CAM][lkas] = 16
+      CP = CarInterface.get_params(CAR.HYUNDAI_IONIQ_9, fp, [], alpha_long=False, is_release=False, docs=False)
+      param = HyundaiSafetyFlags(CP.safetyConfigs[-1].safetyParam)
+      assert CP.flags & HyundaiFlags.CANFD_LKA_STEER_MSG and not CP.flags & HyundaiFlags.CANFD_CAMERA_SCC
+      assert not param & HyundaiSafetyFlags.CANFD_ANGLE_STEERING, param
+
+  def test_panda_takes_the_angle_mode(self):
+    # the param as the panda reads it: with it LFA_ALT (0xCB) is in the TX list, without it (LKA harness) it is not
+    from opendbc.safety.tests.libsafety import libsafety_py
+    lib = libsafety_py.libsafety
+    packer = CANPacker(DBC[CAR.HYUNDAI_IONIQ_9][Bus.pt])
+    _, inactive, _ = packer.make_can_msg("LFA_ALT", E, {"ADAS_ActvACILvl2Sta": 1})  # angle 0 = measured 0 after init
+
+    lka = fingerprint()
+    lka[CAM][0x50] = 16
+    for fp, allowed in ((fingerprint(), True), (lka, False)):
+      CP = CarInterface.get_params(CAR.HYUNDAI_IONIQ_9, fp, [], alpha_long=False, is_release=False, docs=False)
+      cfg = CP.safetyConfigs[-1]
+      assert str(cfg.safetyModel) == 'hyundaiCanfd'
+      assert lib.set_safety_hooks(structs.CarParams.SafetyModel.hyundaiCanfd, cfg.safetyParam) == 0
+      lib.init_tests()
+      assert lib.safety_tx_hook(libsafety_py.make_CANPacket(0xCB, E, inactive)) == allowed
+
+  def test_torque_cars_never_get_the_angle_param(self):
+    for platform in CAR:
+      if platform.config.flags & HyundaiFlags.CANFD and not platform.config.flags & HyundaiFlags.ANGLE_CONTROL:
+        CP = CarInterface.get_params(platform, fingerprint(), [], alpha_long=True, is_release=False, docs=False)
+        assert not CP.safetyConfigs[-1].safetyParam & HyundaiSafetyFlags.CANFD_ANGLE_STEERING, platform
 
   def test_identity(self):
     CP = get_params()

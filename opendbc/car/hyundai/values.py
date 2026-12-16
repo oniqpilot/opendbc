@@ -66,6 +66,7 @@ class HyundaiSafetyFlags(IntFlag):
   CANFD_LKA_STEER_MSG_ALT = 128
   FCEV_GAS = 256
   ALT_LIMITS_2 = 512
+  CANFD_ANGLE_STEERING = 1024  # LFA_ALT (0xCB) angle commands; the panda honours it only with CAMERA_SCC and no LKA steering
 
 
 # Hyundai/Kia/Genesis SCC (Smart Cruise Control) and steering architecture:
