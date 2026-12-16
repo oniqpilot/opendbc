@@ -349,6 +349,13 @@ class TestIoniq9Longitudinal(unittest.TestCase):
     assert frames[0] == (190, -350), frames
     self.assert_brakes_at_once(frames)
 
+  def test_stock_tracking_after_the_climb(self):
+    # once the climb has reached the request, a higher request is followed as stock does: 0.1 on the first tick, then
+    # the request itself (not another climb)
+    assert self.drive(100, 0.5) == (50, 50)
+    frames = self.scc_frames(6, 2.0)
+    assert [v for v, _ in frames] == [60, 200, 200], frames
+
   def test_braking_during_the_climb(self):
     self.drive(100, 1.5)
     self.scc_frames(10, 1.5, enabled=False, long_active=False, lat_active=False)
