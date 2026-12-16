@@ -1,7 +1,7 @@
 from opendbc.car import Bus, get_safety_config, structs, uds
 from opendbc.car.hyundai.hyundaicanfd import CanBus
 from opendbc.car.hyundai.values import HyundaiFlags, CAR, DBC, HyundaiSafetyFlags
-from opendbc.car.hyundai.radar_interface import RADAR_START_ADDR
+from opendbc.car.hyundai.radar_interface import RADAR_START_ADDR, RADAR_CANFD_START_ADDR, CANFD_FRONT_RADAR_DBC
 from opendbc.car.interfaces import CarInterfaceBase
 from opendbc.car.disable_ecu import disable_ecu
 from opendbc.car.hyundai.carcontroller import CarController
@@ -42,7 +42,10 @@ class CarInterface(CarInterfaceBase):
         # this needs to be figured out for cars without an ADAS ECU
         ret.alphaLongitudinalAvailable = False
 
-      if 0x1ba in fingerprint[CAN.ECAN]:
+      # Angle-control cars (Ioniq 9) have the ADAS ECU on the camera side of the harness: 0x1BA reaches E-CAN only
+      # while the relay passes through (fingerprinting, noOutput), so look for it, and read it, on the camera bus.
+      bsm_bus = CAN.CAM if ret.flags & HyundaiFlags.ANGLE_CONTROL else CAN.ECAN
+      if 0x1ba in fingerprint[bsm_bus]:
         ret.flags |= HyundaiFlags.HAS_BSM.value
 
       # Check if the car is hybrid. Only HEV/PHEV cars have 0xFA on E-CAN.
@@ -110,12 +113,21 @@ class CarInterface(CarInterfaceBase):
       if 0x391 in fingerprint[0]:
         ret.flags |= HyundaiFlags.HAS_LDA_BUTTON.value
 
+    # Receive path only: there is no angle controller or angle safety for Hyundai CAN-FD yet. dashcamOnly makes card
+    # run passive with the noOutput safety model, so nothing is sent and CI.init (ECU disable) never runs.
+    if ret.flags & HyundaiFlags.ANGLE_CONTROL:
+      ret.dashcamOnly = True
+      ret.alphaLongitudinalAvailable = False
+
     # Common lateral control setup
 
     ret.centerToFront = ret.wheelbase * 0.4
     ret.steerActuatorDelay = 0.1
     ret.steerLimitTimer = 0.4
-    CarInterfaceBase.configure_torque_tune(candidate, ret.lateralTuning)
+    if ret.flags & HyundaiFlags.ANGLE_CONTROL:
+      ret.steerControlType = structs.CarParams.SteerControlType.angle
+    else:
+      CarInterfaceBase.configure_torque_tune(candidate, ret.lateralTuning)
 
     if ret.flags & HyundaiFlags.ALT_LIMITS:
       ret.safetyConfigs[-1].safetyParam |= HyundaiSafetyFlags.ALT_LIMITS.value
@@ -128,7 +140,10 @@ class CarInterface(CarInterfaceBase):
 
     # Common longitudinal control setup
 
-    ret.radarUnavailable = RADAR_START_ADDR not in fingerprint[1] or Bus.radar not in DBC[ret.carFingerprint]
+    if DBC[ret.carFingerprint].get(Bus.radar) == CANFD_FRONT_RADAR_DBC:
+      ret.radarUnavailable = RADAR_CANFD_START_ADDR not in fingerprint[CanBus(ret).ACAN]
+    else:
+      ret.radarUnavailable = RADAR_START_ADDR not in fingerprint[1] or Bus.radar not in DBC[ret.carFingerprint]
     ret.openpilotLongitudinalControl = alpha_long and ret.alphaLongitudinalAvailable
     ret.pcmCruise = not ret.openpilotLongitudinalControl
     ret.longitudinalActuatorDelay = 0.5

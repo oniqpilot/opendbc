@@ -149,6 +149,10 @@ class HyundaiFlags(IntFlag):
 
   HAS_BSM = 2 ** 27  # blind spot monitoring
 
+  # Steering is commanded as an angle (LFA_ALT 0xCB) instead of a torque. The oniqpilot fork used 2 ** 24 for this,
+  # which is HAS_LDA_BUTTON here: never compare raw CarParams.flags between fork and stock logs.
+  ANGLE_CONTROL = 2 ** 28
+
 
 @dataclass
 class HyundaiCarDocs(CarDocs):
@@ -372,6 +376,12 @@ class CAR(Platforms):
     ],
     HYUNDAI_IONIQ_5.specs,
     flags=HyundaiFlags.EV | HyundaiFlags.CANFD_NO_RADAR_DISABLE,
+  )
+  HYUNDAI_IONIQ_9 = HyundaiCanFDPlatformConfig(
+    [HyundaiCarDocs("Hyundai Ioniq 9 2025", "All", car_parts=CarParts.common([CarHarness.hyundai_m]))],
+    CarSpecs(wheelbase=3.13, steerRatio=16.02),
+    {Bus.pt: "hyundai_canfd_generated", Bus.radar: "hyundai_canfd_front_radar_generated"},
+    flags=HyundaiFlags.EV | HyundaiFlags.ANGLE_CONTROL,
   )
   HYUNDAI_TUCSON_4TH_GEN = HyundaiCanFDPlatformConfig(
     [

@@ -1,0 +1,276 @@
+"""Ioniq 9 receive path: identification, CarParams, CarState and radar decoding, body decoder. Synthetic frames only.
+
+Frames are built with the same DBCs the parsers read, so these tests check the wiring (bus, message, rule, validity),
+not the bit layout. The bit layout was checked by replaying recorded drives against the fork's decoded output.
+"""
+import math
+import unittest
+
+from opendbc.can import CANPacker
+from opendbc.car import Bus, gen_empty_fingerprint, structs
+from opendbc.car.can_definitions import CanData
+from opendbc.car.fw_versions import build_fw_dict, match_fw_to_car
+from opendbc.car.hyundai.fingerprints import FW_VERSIONS
+from opendbc.car.hyundai.interface import CarInterface
+from opendbc.car.hyundai.ioniq9_body import BODY_DBC, FRAME_TIMEOUT_NS, Ioniq9BodyDecoder, Tires, supported
+from opendbc.car.hyundai.radar_interface import RADAR_CANFD_MSG_COUNT, RADAR_CANFD_START_ADDR
+from opendbc.car.hyundai.values import CAR, DBC, FW_QUERY_CONFIG, HyundaiFlags, match_fw_to_car_fuzzy
+
+Ecu = structs.CarParams.Ecu
+GearShifter = structs.CarState.GearShifter
+
+RADAR = (Ecu.fwdRadar, 0x7d0, None)
+CAMERA = (Ecu.fwdCamera, 0x7c4, None)
+E, A, CAM = 0, 1, 2  # panda buses of the Ioniq 9 harness: E-CAN, A-CAN (front radar), camera
+DT = 10_000_000  # 100 Hz
+
+
+def fingerprint():
+  fp = gen_empty_fingerprint()
+  fp[E].update({0x1cf: 8, 0x130: 16, 0x40: 32, 0xa0: 24, 0xea: 24})
+  fp[A].update({addr: 24 for addr in range(RADAR_CANFD_START_ADDR, RADAR_CANFD_START_ADDR + RADAR_CANFD_MSG_COUNT)})
+  fp[A][0x500] = 16  # present on the car, but not a Mando radar track
+  fp[CAM].update({0x1a0: 32, 0x1ba: 24, 0xcb: 24, 0x12a: 16})
+  return fp
+
+
+def car_fw(versions):
+  return [structs.CarParams.CarFw(ecu=ecu, address=addr, subAddress=0 if sub is None else sub, fwVersion=fw,
+                                  brand='hyundai', request=FW_QUERY_CONFIG.requests[0].request)
+          for (ecu, addr, sub), fw in versions.items()]
+
+
+def get_params(fp=None, alpha_long=False):
+  return CarInterface.get_params(CAR.HYUNDAI_IONIQ_9, fingerprint() if fp is None else fp, [], alpha_long=alpha_long,
+                                 is_release=False, docs=False)
+
+
+class TestIoniq9Identification(unittest.TestCase):
+  def test_exact_fw_match(self):
+    versions = {ecu: fws[0] for ecu, fws in FW_VERSIONS[CAR.HYUNDAI_IONIQ_9].items()}
+    exact, matches = match_fw_to_car(car_fw(versions), '', allow_fuzzy=False)
+    assert exact and matches == {CAR.HYUNDAI_IONIQ_9}
+
+  def test_fuzzy_fw_match(self):
+    radar = FW_VERSIONS[CAR.HYUNDAI_IONIQ_9][RADAR][0]
+    camera = FW_VERSIONS[CAR.HYUNDAI_IONIQ_9][CAMERA][0]
+    # a software revision bump keeps the platform codes, part numbers and date: the platform is still recognized
+    bumped = {RADAR: radar.replace(b'1.00 1.00', b'1.00 1.01'), CAMERA: camera.replace(b'1.00 1.00', b'1.00 1.02')}
+    assert match_fw_to_car_fuzzy(build_fw_dict(car_fw(bumped)), '', FW_VERSIONS) == {CAR.HYUNDAI_IONIQ_9}
+    # missing camera, or a camera dated outside the known range: no match
+    assert match_fw_to_car_fuzzy(build_fw_dict(car_fw({RADAR: radar})), '', FW_VERSIONS) == set()
+    later = {RADAR: radar, CAMERA: camera.replace(b'241007', b'251007')}
+    assert match_fw_to_car_fuzzy(build_fw_dict(car_fw(later)), '', FW_VERSIONS) == set()
+
+
+class TestIoniq9CarParams(unittest.TestCase):
+  def test_receive_only(self):
+    # no angle controller and no angle safety for Hyundai CAN-FD yet: card must stay passive (noOutput)
+    for alpha_long in (False, True):
+      CP = get_params(alpha_long=alpha_long)
+      assert CP.dashcamOnly
+      assert not CP.alphaLongitudinalAvailable
+      assert not CP.openpilotLongitudinalControl and CP.pcmCruise
+    for platform in CAR:
+      if platform.config.flags & HyundaiFlags.ANGLE_CONTROL:
+        assert CarInterface.get_params(platform, gen_empty_fingerprint(), [], True, False, False).dashcamOnly, platform
+
+  def test_identity(self):
+    CP = get_params()
+    assert CP.steerControlType == structs.CarParams.SteerControlType.angle
+    flags = HyundaiFlags(CP.flags)
+    assert flags & HyundaiFlags.CANFD and flags & HyundaiFlags.EV and flags & HyundaiFlags.ANGLE_CONTROL
+    # camera-side LFA harness: no LKA steering message on the camera bus, so E-CAN stays bus 0
+    assert not flags & HyundaiFlags.CANFD_LKA_STEER_MSG and flags & HyundaiFlags.CANFD_CAMERA_SCC
+    assert flags & HyundaiFlags.HAS_BSM  # from 0x1BA on the camera bus
+    assert math.isclose(CP.wheelbase, 3.13, rel_tol=1e-6) and math.isclose(CP.steerRatio, 16.02, rel_tol=1e-6)
+
+  def test_bsm_only_from_camera_bus(self):
+    fp = fingerprint()
+    del fp[CAM][0x1ba]
+    fp[E][0x1ba] = 24  # E-CAN copy seen through the relay only: not a reason to read it there
+    assert not get_params(fp).flags & HyundaiFlags.HAS_BSM
+
+  def test_radar_available_from_front_radar_only(self):
+    assert not get_params().radarUnavailable
+    fp = fingerprint()
+    for addr in range(RADAR_CANFD_START_ADDR, RADAR_CANFD_START_ADDR + RADAR_CANFD_MSG_COUNT):
+      del fp[A][addr]
+    # 0x500 on A-CAN is not this radar
+    assert get_params(fp).radarUnavailable
+
+
+class Bench:
+  """Packs synthetic frames of the Ioniq 9 harness and feeds them to CarInterface / RadarInterface at 100 Hz."""
+
+  def __init__(self, alpha_long=False):
+    self.CP = get_params(alpha_long=alpha_long)
+    self.CI = CarInterface(self.CP)
+    self.RI = CarInterface.RadarInterface(self.CP)
+    self.pt = CANPacker(DBC[self.CP.carFingerprint][Bus.pt])
+    self.radar = CANPacker(DBC[self.CP.carFingerprint][Bus.radar])
+    self.t = 0
+    self.counter = 0
+    self.values = {
+      'ACCELERATOR': {'GEAR': 5, 'ACCELERATOR_PEDAL': 0},  # 5: D
+      'TCS': {'DriverBraking': 0, 'ACCEnable': 0, 'ESC_PrkBrkActvSta': 0},
+      'DOORS_SEATBELTS': {'DRIVER_DOOR': 0, 'DRIVER_SEATBELT': 1},
+      'WHEEL_SPEEDS': {'WHL_SpdFLVal': 36.0, 'WHL_SpdFRVal': 36.0, 'WHL_SpdRLVal': 36.0, 'WHL_SpdRRVal': 36.0},
+      'STEERING_SENSORS': {'STEERING_ANGLE': 1.0, 'STEERING_RATE': 8.0},
+      'MDPS': {'MDPS_EstStrAnglVal': 12.5, 'MDPS_StrTqSnsrVal': 0, 'MDPS_OutTqVal': 0},
+      'BLINKERS': {'USE_ALT_LAMP': 1, 'LEFT_LAMP_ALT': 0, 'RIGHT_LAMP_ALT': 0},
+      'CRUISE_BUTTONS_ALT': {'DISTANCE_UNIT': 0},
+      'CRUISE_BUTTONS': {'CRUISE_BUTTONS': 0},
+      'MANUAL_SPEED_LIMIT_ASSIST': {'MSLA_ENABLED': 0},
+    }
+    self.cam_values = {
+      'SCC_CONTROL': {'ACCMode': 0, 'VSetDis': 0},
+      'ADAS_CMD_50_50ms': {'BCW_LtIndSta': 0, 'BCW_RtIndSta': 0},
+    }
+    self.tracks = {}  # slot -> signals
+    self.silent_slots = set()  # slots whose frame is not sent
+
+  def frames(self):
+    self.counter += 1  # the packer keeps the message counters
+    out = [self.pt.make_can_msg(name, E, v) for name, v in self.values.items()]
+    out += [self.pt.make_can_msg(name, CAM, v) for name, v in self.cam_values.items()]
+    if self.counter % 5 == 0:  # radar at 20 Hz, all 32 slots, last one triggers the RadarData
+      for slot in sorted(set(range(RADAR_CANFD_MSG_COUNT)) - self.silent_slots):
+        out.append(self.radar.make_can_msg(f"RADAR_TRACK_{RADAR_CANFD_START_ADDR + slot:x}", A, self.tracks.get(slot, {'VALID_CNT': 0})))
+    return [CanData(addr, dat, bus) for addr, dat, bus in out]
+
+  def step(self, n=1, extra=()):
+    cs = rd = None
+    for _ in range(n):
+      self.t += DT
+      pkt = [(self.t, self.frames() + list(extra))]
+      cs = self.CI.update(pkt)
+      new_rd = self.RI.update(pkt)
+      rd = rd if new_rd is None else new_rd
+    return cs, rd
+
+
+class TestIoniq9CarState(unittest.TestCase):
+  def test_valid_and_decoded(self):
+    bench = Bench()
+    cs, _ = bench.step(100)
+    assert cs.canValid
+    assert math.isclose(cs.vEgoRaw, 10.0, rel_tol=1e-6)  # 36 kph
+    assert cs.gearShifter == GearShifter.drive
+    # angle-control EPS: steering angle from MDPS, not from STEERING_SENSORS
+    assert cs.steeringAngleDeg == 12.5
+    assert not cs.leftBlinker and not cs.rightBlinker and not cs.doorOpen and not cs.seatbeltUnlatched
+
+  def test_blinkers_from_alt_lamps(self):
+    bench = Bench()
+    bench.step(10)
+    bench.values['BLINKERS'].update({'LEFT_LAMP_ALT': 1, 'LEFT_LAMP': 0})
+    cs, _ = bench.step()
+    assert cs.leftBlinker and not cs.rightBlinker
+
+  def test_blindspot_from_camera_bus(self):
+    bench = Bench()
+    bench.cam_values['ADAS_CMD_50_50ms'].update({'BCW_RtIndSta': 1})
+    cs, _ = bench.step(10)
+    assert cs.rightBlindspot and not cs.leftBlindspot and cs.canValid
+
+  def test_parking_brake(self):
+    bench = Bench()
+    cs, _ = bench.step(10)
+    assert not cs.parkingBrake
+    bench.values['TCS']['ESC_PrkBrkActvSta'] = 1
+    cs, _ = bench.step()
+    assert cs.parkingBrake
+    bench.values['TCS']['ESC_PrkBrkActvSta'] = 2  # any other state is not "applied"
+    cs, _ = bench.step()
+    assert not cs.parkingBrake
+
+  def test_invalid_without_e_can(self):
+    bench = Bench()
+    bench.step(200)  # the parser learns each message's rate after 1 s
+    bench.values.clear()
+    cs, _ = bench.step(100)
+    assert not cs.canValid
+
+
+class TestIoniq9Radar(unittest.TestCase):
+  def test_front_tracks(self):
+    bench = Bench()
+    bench.tracks[3] = {'VALID_CNT': 40, 'LONG_DIST': 30.0, 'LAT_DIST': 1.5, 'REL_SPEED': -2.0}
+    bench.tracks[7] = {'VALID_CNT': 5, 'LONG_DIST': 50.0}  # too young: not reported
+    _, rd = bench.step(20)
+    assert rd is not None and not rd.errors.canError
+    assert [(p.dRel, p.yRel, p.vRel) for p in rd.points] == [(30.0, 1.5, -2.0)]
+
+  def test_slot_reuse_gets_new_track_id(self):
+    bench = Bench()
+    bench.tracks[3] = {'VALID_CNT': 40, 'LONG_DIST': 30.0}
+    _, rd = bench.step(10)
+    first = rd.points[0].trackId
+    bench.tracks[3] = {'VALID_CNT': 0}
+    _, rd = bench.step(10)
+    assert len(rd.points) == 0
+    bench.tracks[3] = {'VALID_CNT': 40, 'LONG_DIST': 12.0}
+    _, rd = bench.step(10)
+    assert rd.points[0].trackId != first
+
+  def test_can_error_on_missing_slot(self):
+    bench = Bench()
+    _, rd = bench.step(200)
+    assert not rd.errors.canError
+    bench.silent_slots.add(0)  # one slot frame stops: the trigger (last slot) still arrives
+    _, rd = bench.step(200)
+    assert rd.errors.canError
+
+
+class TestIoniq9Body(unittest.TestCase):
+  def setUp(self):
+    self.CP = get_params()
+    self.decoder = Ioniq9BodyDecoder(self.CP)
+    self.packer = CANPacker(BODY_DBC)
+    self.t = 0
+
+  def feed(self, frames):
+    self.t += DT
+    return self.decoder.update([(self.t, [CanData(addr, dat, bus) for addr, dat, bus in frames])])
+
+  def test_supported(self):
+    assert supported(self.CP)
+
+  def test_absent_is_none(self):
+    body = self.feed([])
+    assert body.stop_lamp is None and body.tires is None and body.locked is None and body.low_beam is None
+
+  def test_decode(self):
+    frames = [
+      self.packer.make_can_msg('BRAKE_LIGHT_412', E, {'STOP_LAMP': 1}),
+      self.packer.make_can_msg('HEADLAMP_41A', E, {'HEADLAMP_STATE': 0x45}),
+      self.packer.make_can_msg('DOORS_LOCKS', E, {'PASSENGER_REAR_DOOR': 1, 'UNLOCKED_2': 1}),
+      self.packer.make_can_msg('TAILGATE_3A6', E, {'TAILGATE_STATE': 0x5}),
+      self.packer.make_can_msg('TPMS', E, {'UNIT': 0, 'PRESSURE_FL': 36, 'PRESSURE_FR': 37, 'PRESSURE_RL': 38, 'PRESSURE_RR': 39}),
+      self.packer.make_can_msg('TCS_BRAKE_LIGHT', E, {'BrakeLight': 0}),
+    ]
+    body = self.feed(frames)
+    assert body.stop_lamp and body.low_beam and body.high_beam
+    assert body.rear_right_door_open and not body.front_left_door_open and not body.locked
+    assert body.tailgate_open and body.tcs_brake_light is False
+    assert body.tires == Tires(36, 37, 38, 39)
+
+  def test_unknown_values_and_stale_frames(self):
+    body = self.feed([self.packer.make_can_msg('HEADLAMP_41A', E, {'HEADLAMP_STATE': 0x99}),
+                      self.packer.make_can_msg('TAILGATE_3A6', E, {'TAILGATE_STATE': 0x4})])
+    assert body.low_beam is None and body.tailgate_open is None
+    self.feed([self.packer.make_can_msg('BRAKE_LIGHT_412', E, {'STOP_LAMP': 1})])
+    assert self.feed([]).stop_lamp
+    self.t += FRAME_TIMEOUT_NS
+    assert self.feed([]).stop_lamp is None
+
+  def test_wrong_bus_or_length_ignored(self):
+    addr, dat, _ = self.packer.make_can_msg('BRAKE_LIGHT_412', E, {'STOP_LAMP': 1})
+    assert self.feed([(addr, dat, A)]).stop_lamp is None
+    assert self.feed([(addr, dat + b'\x00' * 8, E)]).stop_lamp is None
+    assert self.feed([(addr, dat, E)]).stop_lamp
+
+
+if __name__ == "__main__":
+  unittest.main()
