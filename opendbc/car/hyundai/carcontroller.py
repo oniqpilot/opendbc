@@ -224,7 +224,11 @@ class CarController(CarControllerBase):
           gas_override = gas_override or CS.out.gasPressed
         can_sends.append(hyundaicanfd.create_acc_control(self.packer, self.CAN, long_enabled, self.accel_last, accel, stopping, gas_override,
                                                          set_speed_in_units, hud_control))
-        self.accel_last = accel
+        if self.angle_control:
+          # ramp from what was sent: after a pedal override or a disengagement, aReqValue climbs from 0 instead of jumping
+          self.accel_last = hyundaicanfd.acc_accel_value(long_enabled, gas_override, self.accel_last, accel)
+        else:
+          self.accel_last = accel
     else:
       # button presses
       if (self.frame - self.last_button_frame) * DT_CTRL > 0.25:

@@ -149,14 +149,21 @@ def create_lfahda_cluster(packer, CAN, enabled):
   return packer.make_can_msg("LFAHDA_CLUSTER", CAN.ECAN, values)
 
 
-def create_acc_control(packer, CAN, enabled, accel_last, accel, stopping, gas_override, set_speed, hud_control):
-  jerk = 5
-  jn = jerk / 50
+ACC_JERK = 5
+
+
+def acc_accel_value(enabled, gas_override, accel_last, accel):
+  """SCC_CONTROL aReqValue: 0 when inactive, otherwise the request moved at most ACC_JERK / 50 from accel_last."""
   if not enabled or gas_override:
-    a_val, a_raw = 0, 0
-  else:
-    a_raw = accel
-    a_val = np.clip(accel, accel_last - jn, accel_last + jn)
+    return 0.
+  jn = ACC_JERK / 50
+  return float(np.clip(accel, accel_last - jn, accel_last + jn))
+
+
+def create_acc_control(packer, CAN, enabled, accel_last, accel, stopping, gas_override, set_speed, hud_control):
+  jerk = ACC_JERK
+  a_raw = 0 if not enabled or gas_override else accel
+  a_val = acc_accel_value(enabled, gas_override, accel_last, accel)
 
   values = {
     "ACCMode": 0 if not enabled else (2 if gas_override else 1),

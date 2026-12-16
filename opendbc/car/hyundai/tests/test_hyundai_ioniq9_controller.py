@@ -35,7 +35,7 @@ def lfa_alt_fields(dat: bytes) -> dict:
 
 
 def scc_accel(dat: bytes) -> tuple[int, int]:
-  """SCC_CONTROL (aReqRaw, aReqValue) in 0.01 m/s^2, as the panda reads them."""
+  """SCC_CONTROL (aReqValue, aReqRaw) in 0.01 m/s^2 (bits 128 and 140), as the panda reads them."""
   return (int.from_bytes(dat[16:18], 'little') & 0x7FF) - 1023, (int.from_bytes(dat[17:19], 'little') >> 4) - 1023
 
 
@@ -65,7 +65,8 @@ class Loop:
     self.cs = self.CI.update([(self.bench.t, frames)])
     return self.cs
 
-  def step(self, enabled=False, lat_active=False, angle=0., accel=0., long_active=False, cancel=False, resume=False):
+  def step(self, enabled=False, lat_active=False, angle=0., accel=0., long_active=False, cancel=False, resume=False,
+           override=False):
     """One frame: the car's frames, then the controller's. Returns [(addr, bus, dat, allowed)]."""
     self.rx()
     CC = structs.CarControl()
@@ -76,6 +77,7 @@ class Loop:
     CC.actuators.accel = accel
     CC.cruiseControl.cancel = cancel
     CC.cruiseControl.resume = resume
+    CC.cruiseControl.override = override
     self.actuators, sends = self.CI.apply(CC.as_reader(), self.bench.t)
     out = []
     for addr, dat, bus in sends:
@@ -196,10 +198,13 @@ class TestIoniq9AngleSteering(unittest.TestCase):
     assert gains[0] == round(CarControllerParams.ANGLE_GAIN_MIN / GAIN_RAW)  # 25
     assert all(0 < b - a <= 5 for a, b in zip(gains, gains[1:], strict=False) if a < 250)
     assert gains[-1] == 250 == round(CarControllerParams.ANGLE_GAIN_MAX / GAIN_RAW)  # the panda's ceiling
-    # the driver steers: back down to the minimum, never to 0 while steering
+    # the driver steers: ramps back down to the minimum (ANGLE_GAIN_STEP per frame, not at once), never to 0 while steering
     loop.bench.values['MDPS']['MDPS_StrTqSnsrVal'] = 400
     gains = [lfa_alt_fields(only(loop.step(enabled=True, lat_active=True), LFA_ALT)[2])['gain'] for _ in range(80)]
     assert gains[-1] == 25 and min(gains) == 25
+    assert all(0 <= a - b <= 5 for a, b in zip(gains, gains[1:], strict=False)), gains
+    steps = (CarControllerParams.ANGLE_GAIN_MAX - CarControllerParams.ANGLE_GAIN_MIN) / CarControllerParams.ANGLE_GAIN_STEP
+    assert sum(25 < g < 250 for g in gains) >= math.floor(steps) - 1, gains  # 0.9 / 0.018: about 50 frames between
     # not steering: 0 at once
     assert lfa_alt_fields(only(loop.step(enabled=True), LFA_ALT)[2])['gain'] == 0
 
@@ -268,7 +273,7 @@ class TestIoniq9Longitudinal(unittest.TestCase):
     self.loop.engage()  # SET released: the panda's long mode enters controls on the button
 
   def drive(self, n, accel, **kw):
-    """n frames engaged asking for accel; every frame accepted. Returns the last SCC_CONTROL (aReqRaw, aReqValue)."""
+    """n frames engaged asking for accel; every frame accepted. Returns the last SCC_CONTROL (aReqValue, aReqRaw)."""
     last = None
     for _ in range(n):
       args = dict(enabled=True, long_active=True, lat_active=True, angle=12.5, accel=accel) | kw
@@ -300,6 +305,36 @@ class TestIoniq9Longitudinal(unittest.TestCase):
     # openpilot has not seen the pedal yet (no override): the frame is 0 anyway, and the panda keeps controls
     assert self.drive(4, 1.5) == (0, 0)
     assert self.loop.lib.get_controls_allowed() and self.loop.lib.get_gas_pressed_prev()
+
+  def scc_frames(self, n, accel, **kw):
+    """n frames engaged asking for accel; the SCC_CONTROL (aReqValue, aReqRaw) of each SCC tick, all accepted."""
+    out = []
+    for _ in range(n):
+      args = dict(enabled=True, long_active=True, lat_active=True, angle=12.5, accel=accel) | kw
+      for addr, bus, dat, allowed in self.loop.step(**args):
+        assert allowed, (hex(addr), bus, dat.hex())
+        if addr == SCC_CONTROL:
+          out.append(scc_accel(dat))
+    return out
+
+  def assert_ramps_from_zero(self, frames, target):
+    values = [v for v, _ in frames]
+    assert values[0] == 10, frames  # ACC_JERK / 50 = 0.1 m/s^2 above the 0 just sent
+    assert all(0 <= b - a <= 10 for a, b in zip(values, values[1:], strict=False)), values
+    assert values[-1] == target and all(r == target for _, r in frames), frames  # aReqRaw is the request itself
+
+  def test_gas_release_ramps(self):
+    self.drive(100, 1.5)
+    self.loop.bench.values['ACCELERATOR']['ACCELERATOR_PEDAL'] = 1
+    # openpilot keeps asking for 1.5 under the pedal override: every frame is 0
+    assert set(self.scc_frames(100, 1.5, long_active=False, override=True)) == {(0, 0)}
+    self.loop.bench.values['ACCELERATOR']['ACCELERATOR_PEDAL'] = 0
+    self.assert_ramps_from_zero(self.scc_frames(40, 1.5), 150)
+
+  def test_reengage_ramps(self):
+    self.drive(100, 1.5)
+    assert set(self.scc_frames(10, 1.5, enabled=False, long_active=False, lat_active=False)) == {(0, 0)}
+    self.assert_ramps_from_zero(self.scc_frames(40, 1.5), 150)
 
   def test_brake_on_this_frame(self):
     self.drive(100, -1.0)

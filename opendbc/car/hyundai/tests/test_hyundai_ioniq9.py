@@ -78,11 +78,39 @@ class TestIoniq9CarParams(unittest.TestCase):
       fp[CAM][lkas] = 16
       for alpha_long in (False, True):
         assert get_params(fp, alpha_long=alpha_long).dashcamOnly
-    # every angle platform without its fingerprint (no camera SCC detected) too
+    # every angle platform without its fingerprint (no camera SCC_CONTROL seen) too, alpha long asked for
     for platform in CAR:
       if platform.config.flags & HyundaiFlags.ANGLE_CONTROL:
-        CP = CarInterface.get_params(platform, gen_empty_fingerprint(), [], True, False, False)
-        assert CP.dashcamOnly == (not CP.safetyConfigs[-1].safetyParam & HyundaiSafetyFlags.CANFD_ANGLE_STEERING), platform
+        self.assert_receive_only(CarInterface.get_params(platform, gen_empty_fingerprint(), [], True, False, False))
+
+  def assert_receive_only(self, CP):
+    # passive and on the stock cruise: no openpilot long advertised, no panda long or angle mode
+    param = HyundaiSafetyFlags(CP.safetyConfigs[-1].safetyParam)
+    assert CP.dashcamOnly and CP.pcmCruise, CP
+    assert not CP.alphaLongitudinalAvailable and not CP.openpilotLongitudinalControl
+    assert not param & (HyundaiSafetyFlags.LONG | HyundaiSafetyFlags.CANFD_ANGLE_STEERING), param
+
+  def test_no_camera_scc_control_no_output(self):
+    # no LKA steering message is not proof of the camera-SCC harness: without the camera's SCC_CONTROL on the camera bus
+    # there is no angle mode, and nothing is sent even when openpilot long is asked for
+    no_scc = fingerprint()
+    del no_scc[CAM][0x1a0]
+    e_can_only = fingerprint()  # an SCC_CONTROL on E-CAN alone is some other ECU's (radar SCC), not the camera's
+    del e_can_only[CAM][0x1a0]
+    e_can_only[E][0x1a0] = 32
+    for fp in (no_scc, e_can_only):
+      for alpha_long in (False, True):
+        self.assert_receive_only(CarInterface.get_params(CAR.HYUNDAI_IONIQ_9, fp, [], alpha_long=alpha_long,
+                                                         is_release=False, docs=False))
+
+  def test_receive_only_keeps_the_stock_cruise(self):
+    # LKA harness with an ADAS ECU (which would make openpilot long available on a torque car), alpha long asked for
+    adas = car_fw({(Ecu.adas, 0x730, None): b'\xf1\x00test'})
+    for lkas in (0x50, 0x110):
+      fp = fingerprint()
+      fp[CAM][lkas] = 16
+      self.assert_receive_only(CarInterface.get_params(CAR.HYUNDAI_IONIQ_9, fp, adas, alpha_long=True, is_release=False,
+                                                       docs=False))
 
   def test_longitudinal(self):
     # openpilot long is alpha (camera SCC: the panda blocks the camera's SCC_CONTROL); stock cruise otherwise
