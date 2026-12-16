@@ -18,7 +18,7 @@ from opendbc.car.lateral import get_max_angle_delta_vm, get_max_angle_vm
 from opendbc.car.vehicle_model import VehicleModel
 from opendbc.safety.tests.libsafety import libsafety_py
 
-LFA_ALT, LFA, LFAHDA_CLUSTER, CRUISE_BUTTONS = 0xCB, 0x12A, 0x1E0, 0x1CF
+LFA_ALT, LFA, LFAHDA_CLUSTER, CRUISE_BUTTONS, SCC_CONTROL, ADRV_0x160 = 0xCB, 0x12A, 0x1E0, 0x1CF, 0x1A0, 0x160
 GAIN_RAW = 0.004  # ADAS_ACIAnglTqRedcGainVal per bit
 
 
@@ -32,6 +32,11 @@ def lfa_alt_fields(dat: bytes) -> dict:
     'lvl2': dat[3] >> 4, 'lvl1': dat[3] & 0xF, 'angle': s14(int.from_bytes(dat[4:6], 'little') & 0x3FFF), 'gain': dat[6],
     'esa': dat[7] & 0x3, 'boost': dat[8], 'counter': dat[2], 'checksum': int.from_bytes(dat[0:2], 'little'),
   }
+
+
+def scc_accel(dat: bytes) -> tuple[int, int]:
+  """SCC_CONTROL (aReqRaw, aReqValue) in 0.01 m/s^2, as the panda reads them."""
+  return (int.from_bytes(dat[16:18], 'little') & 0x7FF) - 1023, (int.from_bytes(dat[17:19], 'little') >> 4) - 1023
 
 
 class Loop:
@@ -249,6 +254,86 @@ class TestIoniq9SteersOnlyWhenAllowed(unittest.TestCase):
     for _ in range(50):
       self.assertTrue(only(loop.step(), LFA_ALT)[3])
     assert not loop.lib.get_controls_allowed()
+
+
+class TestIoniq9Longitudinal(unittest.TestCase):
+  """openpilot long (alpha): SCC_CONTROL (0x1A0) inside [-3.5, 2.0], exactly 0 when the panda does not allow accel."""
+
+  def setUp(self):
+    self.loop = Loop(alpha_long=True)
+    assert self.loop.CP.openpilotLongitudinalControl
+    self.loop.set_speed(10.)
+    for _ in range(10):
+      self.loop.step()
+    self.loop.engage()  # SET released: the panda's long mode enters controls on the button
+
+  def drive(self, n, accel, **kw):
+    """n frames engaged asking for accel; every frame accepted. Returns the last SCC_CONTROL (aReqRaw, aReqValue)."""
+    last = None
+    for _ in range(n):
+      args = dict(enabled=True, long_active=True, lat_active=True, angle=12.5, accel=accel) | kw
+      sends = self.loop.step(**args)
+      for addr, bus, dat, allowed in sends:
+        assert allowed, (hex(addr), bus, dat.hex())
+      scc = [s for s in sends if s[0] == SCC_CONTROL]
+      if scc:
+        last = scc_accel(scc[0][2])
+    return last
+
+  def test_messages(self):
+    sends = self.loop.step(enabled=True, long_active=True) + self.loop.step(enabled=True, long_active=True)
+    assert {(a, b) for a, b, _, _ in sends} == {(LFA_ALT, E), (LFA, E), (LFAHDA_CLUSTER, E), (SCC_CONTROL, E), (ADRV_0x160, E)}
+    assert all(allowed for *_, allowed in sends)
+
+  def test_accel_limits(self):
+    assert self.drive(100, 1.0) == (100, 100)
+    assert self.drive(100, 5.0) == (200, 200)    # ACCEL_MAX
+    assert self.drive(300, -10.0) == (-350, -350)  # ACCEL_MIN
+
+  def test_disengaged(self):
+    self.drive(100, 1.5)
+    assert self.drive(2, 1.5, enabled=False, long_active=False) == (0, 0)
+
+  def test_gas_on_this_frame(self):
+    self.drive(100, 1.5)
+    self.loop.bench.values['ACCELERATOR']['ACCELERATOR_PEDAL'] = 1
+    # openpilot has not seen the pedal yet (no override): the frame is 0 anyway, and the panda keeps controls
+    assert self.drive(4, 1.5) == (0, 0)
+    assert self.loop.lib.get_controls_allowed() and self.loop.lib.get_gas_pressed_prev()
+
+  def test_brake_on_this_frame(self):
+    self.drive(100, -1.0)
+    self.loop.bench.values['TCS']['DriverBraking'] = 1
+    assert self.drive(4, -1.0) == (0, 0)
+    assert not self.loop.lib.get_controls_allowed()
+
+  def test_steers_with_openpilot_long(self):
+    # no stock cruise state to wait for: openpilot's own long is on
+    self.loop.bench.cam_values['SCC_CONTROL']['ACCMode'] = 0
+    self.drive(10, 0.5)
+    assert lfa_alt_fields(only(self.loop.step(enabled=True, long_active=True, lat_active=True, angle=12.5), LFA_ALT)[2])['lvl2'] == 2
+
+  def test_refused_accel_while_gas(self):
+    # the harness sees a controller that ignores the pedal: the panda refuses its nonzero accel
+    self.drive(100, 1.5)
+    self.loop.bench.values['ACCELERATOR']['ACCELERATOR_PEDAL'] = 1
+    self.loop.rx()
+    self.loop.rx()
+    _, dat, _ = self.loop.bench.pt.make_can_msg("SCC_CONTROL", E, {"ACCMode": 1, "aReqRaw": 1.5, "aReqValue": 1.5})
+    assert not self.loop.lib.safety_tx_hook(libsafety_py.make_CANPacket(SCC_CONTROL, E, dat))
+
+
+class TestIoniq9Init(unittest.TestCase):
+  def test_no_ecu_disable(self):
+    # camera-SCC harness: the panda blocks the camera's SCC_CONTROL, nothing is switched off by diagnostics
+    from unittest import mock
+    from opendbc.car.hyundai.interface import CarInterface
+    for alpha_long in (False, True):
+      CP = Bench(alpha_long=alpha_long).CP
+      can_send = mock.Mock()
+      CarInterface.init(CP, mock.Mock(return_value=[]), can_send)
+      CarInterface.deinit(CP, mock.Mock(return_value=[]), can_send)
+      can_send.assert_not_called()
 
 
 class TestIoniq9AngleSteeringRefused(unittest.TestCase):

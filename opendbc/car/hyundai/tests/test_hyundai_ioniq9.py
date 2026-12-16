@@ -68,12 +68,20 @@ class TestIoniq9Identification(unittest.TestCase):
 
 class TestIoniq9CarParams(unittest.TestCase):
   def test_receive_only(self):
-    # no angle controller and no angle safety for Hyundai CAN-FD yet: card must stay passive (noOutput)
+    # no angle controller for Hyundai CAN-FD yet: card must stay passive (noOutput)
     for alpha_long in (False, True):
       CP = get_params(alpha_long=alpha_long)
       assert CP.dashcamOnly
-      assert not CP.alphaLongitudinalAvailable
-      assert not CP.openpilotLongitudinalControl and CP.pcmCruise
+
+  def test_longitudinal(self):
+    # openpilot long is alpha (camera SCC: the panda blocks the camera's SCC_CONTROL); stock cruise otherwise
+    CP = get_params(alpha_long=False)
+    assert CP.alphaLongitudinalAvailable and not CP.openpilotLongitudinalControl and CP.pcmCruise
+    assert not CP.safetyConfigs[-1].safetyParam & HyundaiSafetyFlags.LONG
+    CP = get_params(alpha_long=True)
+    assert CP.openpilotLongitudinalControl and not CP.pcmCruise
+    assert CP.safetyConfigs[-1].safetyParam == HyundaiSafetyFlags.EV_GAS | HyundaiSafetyFlags.CAMERA_SCC | \
+                                               HyundaiSafetyFlags.LONG | HyundaiSafetyFlags.CANFD_ANGLE_STEERING  # 1037
     for platform in CAR:
       if platform.config.flags & HyundaiFlags.ANGLE_CONTROL:
         assert CarInterface.get_params(platform, gen_empty_fingerprint(), [], True, False, False).dashcamOnly, platform

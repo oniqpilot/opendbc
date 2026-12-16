@@ -120,7 +120,6 @@ class CarInterface(CarInterfaceBase):
     # the noOutput safety model, so nothing is sent and CI.init (ECU disable) never runs.
     if ret.flags & HyundaiFlags.ANGLE_CONTROL:
       ret.dashcamOnly = True
-      ret.alphaLongitudinalAvailable = False
 
     # Common lateral control setup
 

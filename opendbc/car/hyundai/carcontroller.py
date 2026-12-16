@@ -217,7 +217,12 @@ class CarController(CarControllerBase):
       else:
         can_sends.extend(hyundaicanfd.create_fca_warning_light(self.packer, self.CAN, self.frame))
       if self.frame % 2 == 0:
-        can_sends.append(hyundaicanfd.create_acc_control(self.packer, self.CAN, CC.enabled, self.accel_last, accel, stopping, CC.cruiseControl.override,
+        long_enabled, gas_override = CC.enabled, CC.cruiseControl.override
+        if self.angle_control:
+          # this frame's CAN, as for steering: exactly 0 on the frame the panda stops allowing accel (brake, gas)
+          long_enabled = long_enabled and not CS.out.brakePressed
+          gas_override = gas_override or CS.out.gasPressed
+        can_sends.append(hyundaicanfd.create_acc_control(self.packer, self.CAN, long_enabled, self.accel_last, accel, stopping, gas_override,
                                                          set_speed_in_units, hud_control))
         self.accel_last = accel
     else:
