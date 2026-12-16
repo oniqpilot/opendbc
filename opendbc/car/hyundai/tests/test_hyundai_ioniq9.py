@@ -66,6 +66,55 @@ class TestIoniq9Identification(unittest.TestCase):
     assert match_fw_to_car_fuzzy(build_fw_dict(car_fw(later)), '', FW_VERSIONS) == set()
 
 
+# What stock card logged on our Ioniq 9 (KOR, 2026-12) while it still came up MOCK: every CarFw as recorded, with each
+# entry's request, logging, obdMultiplexing and bus. The radar answers on bus 0 and 1; in one drive only on bus 1.
+LONG, ALT, DATE = bytes.fromhex('22f100'), bytes.fromhex('22f110'), bytes.fromhex('22f18b')
+OBSERVED_FW = [
+  # ecu, address, fwVersion, request, logging, obdMultiplexing, bus
+  (Ecu.adas, 0x730, b'\xf1\x00ME  FBL5 1.00 1.01 250122', LONG, True, True, 0),
+  (Ecu.adas, 0x730, b'\xf1\x8b %\x02\x01', DATE, True, True, 0),
+  (Ecu.combinationMeter, 0x7c6, b'\xf1\x00452', LONG, True, True, 0),
+  (Ecu.combinationMeter, 0x7c6, b'\xf1\x10', ALT, True, True, 0),
+  (Ecu.combinationMeter, 0x7c6, b'\xf1\x8b %\x06\x11', DATE, True, True, 0),
+  (Ecu.cornerRadar, 0x7b7, b"\xf1\x8b %\x05' %\x05' %\x05! %\x05!", DATE, True, True, 0),
+  (Ecu.fwdCamera, 0x7c4, b'\xf1\x00ME  MFC  AT KOR LHD 1.00 1.01 99211-GO000 250103', LONG, False, True, 0),
+  (Ecu.fwdCamera, 0x7c4, b'\xf1\x8b %\x06\x14', DATE, True, True, 0),
+  (Ecu.fwdRadar, 0x7d0, b'\xf1\x00MEev RDR -----      1.00 1.00 99110-GO000         ', LONG, False, False, 1),
+  (Ecu.fwdRadar, 0x7d0, b'\xf1\x00MEev RDR -----      1.00 1.00 99110-GO000         ', LONG, False, True, 0),
+  (Ecu.fwdRadar, 0x7d0, b'\xf1\x8b %\x05\x15', DATE, True, True, 0),
+  (Ecu.hvac, 0x7b3, b"\xf1\x00ME    97255-GO000CONTROL ASS'Y-DATC  1.03.00_v24.05.02        ", LONG, True, True, 0),
+  (Ecu.hvac, 0x7b3, b'\xf1\x10\x07\x00\x00\x00', ALT, True, True, 0),
+  (Ecu.hvac, 0x7b3, b'\xf1\x8b %\x06\x12', DATE, True, True, 0),
+]
+
+
+def observed_car_fw(rows):
+  return [structs.CarParams.CarFw(ecu=ecu, address=addr, subAddress=0, fwVersion=fw, request=[request], brand='hyundai',
+                                  logging=logging, obdMultiplexing=obd, bus=bus)
+          for ecu, addr, fw, request, logging, obd, bus in rows]
+
+
+class TestIoniq9ObservedFw(unittest.TestCase):
+  def test_all_14_responses_match_exactly(self):
+    assert len(OBSERVED_FW) == 14
+    assert match_fw_to_car(observed_car_fw(OBSERVED_FW), '') == (True, {CAR.HYUNDAI_IONIQ_9})
+
+  def test_radar_on_bus_1_only_matches_exactly(self):
+    rows = [r for r in OBSERVED_FW if not (r[0] == Ecu.fwdRadar and r[3] == LONG and r[6] == 0)]
+    assert len(rows) == 13
+    assert match_fw_to_car(observed_car_fw(rows), '') == (True, {CAR.HYUNDAI_IONIQ_9})
+
+  def test_older_camera_still_matches_exactly(self):
+    older = b'\xf1\x00ME  MFC  AT KOR LHD 1.00 1.00 99211-GO000 241007'
+    rows = [(e, a, older if e == Ecu.fwdCamera and r == LONG else fw, r, lg, o, b) for e, a, fw, r, lg, o, b in OBSERVED_FW]
+    assert match_fw_to_car(observed_car_fw(rows), '') == (True, {CAR.HYUNDAI_IONIQ_9})
+
+  def test_unknown_camera_does_not_match_exactly(self):
+    unknown = b'\xf1\x00ME  MFC  AT KOR LHD 1.00 1.02 99211-GO000 250103'
+    rows = [(e, a, unknown if e == Ecu.fwdCamera and r == LONG else fw, r, lg, o, b) for e, a, fw, r, lg, o, b in OBSERVED_FW]
+    assert match_fw_to_car(observed_car_fw(rows), '', allow_fuzzy=False) == (True, set())
+
+
 class TestIoniq9CarParams(unittest.TestCase):
   def test_output_on_the_camera_scc_harness(self):
     for alpha_long in (False, True):
