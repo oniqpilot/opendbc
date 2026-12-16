@@ -323,6 +323,54 @@ class TestIoniq9Longitudinal(unittest.TestCase):
     assert not self.loop.lib.safety_tx_hook(libsafety_py.make_CANPacket(SCC_CONTROL, E, dat))
 
 
+class TestIoniq9Buttons(unittest.TestCase):
+  """CANCEL and RES on CRUISE_BUTTONS (0x1CF) to the camera bus: the panda passes CANCEL only while the stock cruise is
+  on and RES only while it allows controls."""
+
+  def setUp(self):
+    self.loop = Loop()
+    self.loop.set_speed(10.)
+    for _ in range(30):  # past the controller's 0.25 s between presses
+      self.loop.step()
+
+  def press(self, **kw):
+    """Hold a request until the controller sends; returns [(button, bus, allowed)] of that frame."""
+    for _ in range(20):
+      buttons = [(dat[2] & 0x7, bus, allowed) for addr, bus, dat, allowed in self.loop.step(**kw) if addr == CRUISE_BUTTONS]
+      if buttons:
+        return buttons
+    raise AssertionError('no CRUISE_BUTTONS sent')
+
+  def test_cancel_while_cruise_engaged(self):
+    self.loop.engage()
+    assert set(self.press(enabled=True, cancel=True)) == {(Buttons.CANCEL, 2, True)}
+
+  def test_cancel_at_startup_with_cruise_on(self):
+    # openpilot restarted with the stock cruise on: controlsd cancels it, the panda lets the cancel through
+    self.loop.bench.cam_values['SCC_CONTROL']['ACCMode'] = 1
+    self.loop.step()
+    assert not self.loop.lib.get_controls_allowed()
+    assert set(self.press(cancel=True)) == {(Buttons.CANCEL, 2, True)}
+
+  def test_cancel_refused_without_cruise(self):
+    assert set(self.press(cancel=True)) == {(Buttons.CANCEL, 2, False)}
+
+  def test_resume_while_engaged(self):
+    self.loop.engage()
+    assert set(self.press(enabled=True, resume=True)) == {(Buttons.RES_ACCEL, 2, True)}
+
+  def test_resume_refused_without_controls(self):
+    self.loop.bench.cam_values['SCC_CONTROL']['ACCMode'] = 1
+    self.loop.step()
+    assert set(self.press(resume=True)) == {(Buttons.RES_ACCEL, 2, False)}
+
+  def test_no_buttons_with_openpilot_long(self):
+    loop = Loop(alpha_long=True)
+    loop.set_speed(10.)
+    for _ in range(40):
+      assert not [s for s in loop.step(cancel=True) if s[0] == CRUISE_BUTTONS]
+
+
 class TestIoniq9Init(unittest.TestCase):
   def test_no_ecu_disable(self):
     # camera-SCC harness: the panda blocks the camera's SCC_CONTROL, nothing is switched off by diagnostics
