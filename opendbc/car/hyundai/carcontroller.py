@@ -64,6 +64,7 @@ class CarController(CarControllerBase):
     self.angle_limit_counter = 0
 
     self.accel_last = 0
+    self.accel_recovering = True  # angle cars: aReqValue climbs back from 0 (start, re-engage, after gas)
     self.apply_torque_last = 0
     self.car_fingerprint = CP.carFingerprint
     self.last_button_frame = 0
@@ -225,8 +226,7 @@ class CarController(CarControllerBase):
         can_sends.append(hyundaicanfd.create_acc_control(self.packer, self.CAN, long_enabled, self.accel_last, accel, stopping, gas_override,
                                                          set_speed_in_units, hud_control))
         if self.angle_control:
-          # ramp from what was sent: after a pedal override or a disengagement, aReqValue climbs from 0 instead of jumping
-          self.accel_last = hyundaicanfd.acc_accel_value(long_enabled, gas_override, self.accel_last, accel)
+          self.update_accel_last(long_enabled, gas_override, accel)
         else:
           self.accel_last = accel
     else:
@@ -254,6 +254,18 @@ class CarController(CarControllerBase):
             self.last_button_frame = self.frame
 
     return can_sends
+
+  def update_accel_last(self, long_enabled, gas_override, accel):
+    """After a frame that sent 0 (disengaged, brake, gas override from either CarControl or this frame's pedal), aReqValue
+    climbs back from 0 by the jerk step until it reaches the request. Otherwise it follows the request as stock does, so
+    braking, also during that climb, is never held back by the ramp."""
+    sent = hyundaicanfd.acc_accel_value(long_enabled, gas_override, self.accel_last, accel)
+    if not long_enabled or gas_override:
+      self.accel_last, self.accel_recovering = 0., True
+    elif self.accel_recovering and sent < accel:
+      self.accel_last = sent
+    else:
+      self.accel_last, self.accel_recovering = accel, False
 
   def create_angle_steering_msgs(self, CC, CS):
     # steer only while the panda allows it: openpilot engaged and, this frame, no brake (the panda exits on it) and the

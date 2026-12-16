@@ -331,6 +331,30 @@ class TestIoniq9Longitudinal(unittest.TestCase):
     self.loop.bench.values['ACCELERATOR']['ACCELERATOR_PEDAL'] = 0
     self.assert_ramps_from_zero(self.scc_frames(40, 1.5), 150)
 
+  def test_pedal_before_carcontrol_ramps(self):
+    # a short press openpilot never sees (no override in CarControl): the pedal frames are 0, the release climbs from 0
+    self.drive(100, 1.5)
+    self.loop.bench.values['ACCELERATOR']['ACCELERATOR_PEDAL'] = 1
+    assert set(self.scc_frames(10, 1.5)) == {(0, 0)}
+    self.loop.bench.values['ACCELERATOR']['ACCELERATOR_PEDAL'] = 0
+    self.assert_ramps_from_zero(self.scc_frames(40, 1.5), 150)
+
+  def assert_brakes_at_once(self, frames):
+    # stock: the first SCC tick moves at most 0.1 from the previous request, the next one is the request itself
+    assert frames[1:] == [(-350, -350)] * (len(frames) - 1), frames
+
+  def test_braking_follows_the_request(self):
+    assert self.drive(100, 2.0) == (200, 200)
+    frames = self.scc_frames(20, -3.5)
+    assert frames[0] == (190, -350), frames
+    self.assert_brakes_at_once(frames)
+
+  def test_braking_during_the_climb(self):
+    self.drive(100, 1.5)
+    self.scc_frames(10, 1.5, enabled=False, long_active=False, lat_active=False)
+    assert [v for v, _ in self.scc_frames(6, 1.5)] == [10, 20, 30]  # climbing back after the re-engage
+    self.assert_brakes_at_once(self.scc_frames(20, -3.5))
+
   def test_reengage_ramps(self):
     self.drive(100, 1.5)
     assert set(self.scc_frames(10, 1.5, enabled=False, long_active=False, lat_active=False)) == {(0, 0)}
