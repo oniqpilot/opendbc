@@ -59,6 +59,31 @@ def create_steering_messages(packer, CP, CAN, enabled, lat_active, apply_torque)
   return ret
 
 
+def create_angle_steering(packer, CAN, lat_active, apply_angle, gain):
+  # LFA_ALT (0xCB) to the MDPS, which steers to the angle. Not steering: level 1, the measured angle, no gain.
+  # ADAS_ActvACISta, FCA_ESA_ActvSta and FCA_ESA_TqBstGainVal stay 0 (the panda refuses them); counter and checksum by the packer.
+  values = {
+    "ADAS_ActvACILvl2Sta": 2 if lat_active else 1,
+    "ADAS_StrAnglReqVal": apply_angle,
+    "ADAS_ACIAnglTqRedcGainVal": gain if lat_active else 0,
+  }
+  return packer.make_can_msg("LFA_ALT", CAN.ECAN, values)
+
+
+def create_angle_car_lfa(packer, CAN, lat_active):
+  # LFA (0x12A) on an angle car requests nothing: no torque, ActToiSta 0 and nothing in byte 12, which the panda checks.
+  # The rest is the LFA state as the oniqpilot fork sent it on the car.
+  values = {
+    "LKA_RcgSta": 3 if lat_active else 0,
+    "LKA_SysIndReq": 2 if lat_active else 1,
+    "StrTqReqVal": -1024,  # raw 0, as the camera sends
+    "ActToiSta": 0,
+    "LKA_OnOffEquip2Sta": 2,
+    "ELK_SymbDisp": 1,
+  }
+  return packer.make_can_msg("LFA", CAN.ECAN, values)
+
+
 def create_suppress_lfa(packer, CAN, lfa_block_msg, lka_steering_alt):
   suppress_msg = "CAM_0x362" if lka_steering_alt else "CAM_0x2a4"
   msg_bytes = 32 if lka_steering_alt else 24

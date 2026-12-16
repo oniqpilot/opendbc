@@ -1,0 +1,266 @@
+"""Ioniq 9 controller (LFA_ALT angle steering) in a closed loop with the panda's safety code.
+
+Synthetic car frames (Bench) go to both the car port and libsafety (the C safety, ALLOW_DEBUG build, in the mode the
+CarParams ask for); every frame the controller sends goes through the panda's TX hook. A frame the panda refuses never
+reaches the car, so the controller must produce none, whatever openpilot asks for.
+"""
+import math
+import unittest
+
+import numpy as np
+
+from opendbc.car import structs
+from opendbc.car.hyundai.carcontroller import get_safety_CP
+from opendbc.car.hyundai.hyundaicanfd import hkg_can_fd_checksum
+from opendbc.car.hyundai.tests.test_hyundai_ioniq9 import DT, E, Bench
+from opendbc.car.hyundai.values import Buttons, CarControllerParams
+from opendbc.car.lateral import get_max_angle_delta_vm, get_max_angle_vm
+from opendbc.car.vehicle_model import VehicleModel
+from opendbc.safety.tests.libsafety import libsafety_py
+
+LFA_ALT, LFA, LFAHDA_CLUSTER, CRUISE_BUTTONS = 0xCB, 0x12A, 0x1E0, 0x1CF
+GAIN_RAW = 0.004  # ADAS_ACIAnglTqRedcGainVal per bit
+
+
+def s14(v: int) -> int:
+  return v - (1 << 14) if v & (1 << 13) else v
+
+
+def lfa_alt_fields(dat: bytes) -> dict:
+  """0xCB as the panda reads it (hyundai_canfd_lfa_alt_violation)."""
+  return {
+    'lvl2': dat[3] >> 4, 'lvl1': dat[3] & 0xF, 'angle': s14(int.from_bytes(dat[4:6], 'little') & 0x3FFF), 'gain': dat[6],
+    'esa': dat[7] & 0x3, 'boost': dat[8], 'counter': dat[2], 'checksum': int.from_bytes(dat[0:2], 'little'),
+  }
+
+
+class Loop:
+  """Car frames -> car port and panda; CarControl -> controller -> panda TX hook. 100 Hz."""
+
+  def __init__(self, alpha_long=False):
+    self.bench = Bench(alpha_long=alpha_long)
+    self.CP = self.bench.CP
+    self.CI = self.bench.CI
+    self.lib = libsafety_py.libsafety
+    cfg = self.CP.safetyConfigs[-1]
+    assert str(cfg.safetyModel) == 'hyundaiCanfd'
+    assert self.lib.set_safety_hooks(structs.CarParams.SafetyModel.hyundaiCanfd, cfg.safetyParam) == 0
+    self.lib.init_tests()
+    self.t_us = 0
+    self.cs = None
+    self.follow_angle = True  # the MDPS reaches each commanded angle by the next frame
+
+  def rx(self):
+    self.bench.t += DT
+    self.t_us += DT // 1000
+    self.lib.set_timer(self.t_us)
+    frames = self.bench.frames()
+    for f in frames:
+      self.lib.safety_rx_hook(libsafety_py.make_CANPacket(f.address, f.src, f.dat))
+    self.cs = self.CI.update([(self.bench.t, frames)])
+    return self.cs
+
+  def step(self, enabled=False, lat_active=False, angle=0., accel=0., long_active=False, cancel=False, resume=False):
+    """One frame: the car's frames, then the controller's. Returns [(addr, bus, dat, allowed)]."""
+    self.rx()
+    CC = structs.CarControl()
+    CC.enabled = enabled
+    CC.latActive = lat_active
+    CC.longActive = long_active
+    CC.actuators.steeringAngleDeg = angle
+    CC.actuators.accel = accel
+    CC.cruiseControl.cancel = cancel
+    CC.cruiseControl.resume = resume
+    self.actuators, sends = self.CI.apply(CC.as_reader(), self.bench.t)
+    out = []
+    for addr, dat, bus in sends:
+      allowed = bool(self.lib.safety_tx_hook(libsafety_py.make_CANPacket(addr, bus, dat)))
+      out.append((addr, bus, bytes(dat), allowed))
+      if addr == LFA_ALT and allowed and self.follow_angle and lfa_alt_fields(dat)['lvl2'] == 2:
+        self.bench.values['MDPS']['MDPS_EstStrAnglVal'] = lfa_alt_fields(dat)['angle'] / 10
+    return out
+
+  def set_speed(self, v_ms):
+    kph = v_ms * 3.6
+    self.bench.values['WHEEL_SPEEDS'] = {f'WHL_Spd{w}Val': kph for w in ('FL', 'FR', 'RL', 'RR')}
+
+  def engage(self):
+    """The driver presses and releases SET, the stock cruise engages: the panda allows controls."""
+    for button in (Buttons.SET_DECEL, Buttons.SET_DECEL, Buttons.NONE):
+      self.bench.values['CRUISE_BUTTONS']['CRUISE_BUTTONS'] = button
+      self.step()
+    self.bench.cam_values['SCC_CONTROL']['ACCMode'] = 1
+    self.step()
+    assert self.lib.get_controls_allowed()
+
+
+def only(sends, addr):
+  found = [s for s in sends if s[0] == addr]
+  assert len(found) == 1, (hex(addr), found)
+  return found[0]
+
+
+class TestIoniq9AngleSteering(unittest.TestCase):
+  def setUp(self):
+    self.loop = Loop()
+    self.loop.set_speed(10.)
+    for _ in range(10):  # the panda's speed filter fills (6 frames) before anything steers
+      self.loop.step()
+
+  def test_not_steering(self):
+    # LFA_ALT every frame at level 1, the measured angle and no gain; LFA requests nothing
+    for _ in range(5):
+      sends = self.loop.step(angle=30.)
+      addr, bus, dat, allowed = only(sends, LFA_ALT)
+      f = lfa_alt_fields(dat)
+      assert (bus, len(dat), allowed) == (E, 24, True)
+      assert (f['lvl2'], f['lvl1'], f['gain'], f['esa'], f['boost']) == (1, 0, 0, 0, 0)
+      assert f['angle'] == 125  # MDPS_EstStrAnglVal 12.5 deg, not the 30 deg asked for
+      _, bus, dat, allowed = only(sends, LFA)
+      assert (bus, allowed, (dat[6] >> 4) & 3, dat[12]) == (E, True, 0, 0)
+    assert self.loop.actuators.steeringAngleDeg == 12.5
+
+  def test_counter_and_checksum(self):
+    frames = [only(self.loop.step(), addr)[2] for _ in range(300) for addr in (LFA_ALT,)]
+    counters = [lfa_alt_fields(d)['counter'] for d in frames]
+    assert all((b - a) % 256 == 1 for a, b in zip(counters, counters[1:], strict=False))
+    assert {lfa_alt_fields(d)['checksum'] == hkg_can_fd_checksum(LFA_ALT, None, bytearray(d)) for d in frames} == {True}
+
+  def test_steers_inside_the_panda_limits(self):
+    loop = self.loop
+    loop.engage()
+    VM = VehicleModel(get_safety_CP())
+    for v in (0., 1., 3., 8., 15., 25., 35.):
+      loop.set_speed(v)
+      for target in (90., -400., 0.):
+        for _ in range(150):
+          sends = loop.step(enabled=True, lat_active=True, angle=target)
+          for addr, _bus, dat, allowed in sends:
+            assert allowed, (v, target, hex(addr), lfa_alt_fields(dat) if addr == LFA_ALT else dat.hex())
+          f = lfa_alt_fields(only(sends, LFA_ALT)[2])
+          assert f['lvl2'] == 2
+          v_lim = max(v, 1.)
+          assert abs(f['angle']) <= math.ceil(min(get_max_angle_vm(v_lim, VM, CarControllerParams(loop.CP)), 175.) * 10)
+    assert loop.lib.get_controls_allowed()
+
+  def test_reaches_the_target(self):
+    self.loop.engage()
+    for _ in range(300):
+      sends = self.loop.step(enabled=True, lat_active=True, angle=-20.)
+    assert lfa_alt_fields(only(sends, LFA_ALT)[2])['angle'] == -200
+    assert self.loop.actuators.steeringAngleDeg == -20.
+
+  def test_lateral_accel_limit_at_the_wheel_speed(self):
+    # the limit is taken at vEgoRaw (the wheel speed mean, as the panda): held at the limit, not below it
+    loop = self.loop
+    loop.set_speed(25.)
+    loop.engage()
+    for _ in range(400):
+      sends = loop.step(enabled=True, lat_active=True, angle=90.)
+    limit = get_max_angle_vm(25., VehicleModel(get_safety_CP()), CarControllerParams(loop.CP))
+    assert abs(lfa_alt_fields(only(sends, LFA_ALT)[2])['angle'] - limit * 10) <= 1, limit
+
+  def test_eps_angle_limit(self):
+    loop = self.loop
+    loop.set_speed(0.)
+    loop.engage()
+    for _ in range(300):
+      sends = loop.step(enabled=True, lat_active=True, angle=-400.)
+      assert only(sends, LFA_ALT)[3]
+    assert lfa_alt_fields(only(sends, LFA_ALT)[2])['angle'] == -1750  # 175 deg: the panda's max_angle
+
+  def test_low_speed_rate_cap(self):
+    # below ~10 m/s the lateral jerk limit allows more than the EPS should see: MAX_ANGLE_RATE per frame
+    loop = self.loop
+    loop.set_speed(2.)
+    loop.engage()
+    VM = VehicleModel(get_safety_CP())
+    assert get_max_angle_delta_vm(2., VM, CarControllerParams(loop.CP)) > 5 * CarControllerParams.ANGLE_LIMITS.MAX_ANGLE_RATE
+    last = lfa_alt_fields(only(loop.step(enabled=True, lat_active=True, angle=12.5), LFA_ALT)[2])['angle']
+    deltas = []
+    for _ in range(50):
+      angle = lfa_alt_fields(only(loop.step(enabled=True, lat_active=True, angle=150.), LFA_ALT)[2])['angle']
+      deltas.append(angle - last)
+      last = angle
+    assert max(deltas) == 11 and min(deltas) >= 10  # 1.1 deg per frame, the fork's highest low-speed rate
+
+  def test_gain(self):
+    loop = self.loop
+    loop.engage()
+    gains = [lfa_alt_fields(only(loop.step(enabled=True, lat_active=True), LFA_ALT)[2])['gain'] for _ in range(60)]
+    assert gains[0] == round(CarControllerParams.ANGLE_GAIN_MIN / GAIN_RAW)  # 25
+    assert all(0 < b - a <= 5 for a, b in zip(gains, gains[1:], strict=False) if a < 250)
+    assert gains[-1] == 250 == round(CarControllerParams.ANGLE_GAIN_MAX / GAIN_RAW)  # the panda's ceiling
+    # the driver steers: back down to the minimum, never to 0 while steering
+    loop.bench.values['MDPS']['MDPS_StrTqSnsrVal'] = 400
+    gains = [lfa_alt_fields(only(loop.step(enabled=True, lat_active=True), LFA_ALT)[2])['gain'] for _ in range(80)]
+    assert gains[-1] == 25 and min(gains) == 25
+    # not steering: 0 at once
+    assert lfa_alt_fields(only(loop.step(enabled=True), LFA_ALT)[2])['gain'] == 0
+
+  def test_lfa_state(self):
+    self.loop.engage()
+    dat = only(self.loop.step(enabled=True, lat_active=True), LFA)[2]
+    assert (dat[3], dat[4], dat[5], dat[6] & 0x3F, dat[9] & 3, dat[11], dat[12]) == (24, 128, 0, 0, 2, 4, 0)
+    dat = only(self.loop.step(enabled=True), LFA)[2]
+    assert (dat[3], dat[4]) == (0, 64)
+
+
+class TestIoniq9AngleSteeringRefused(unittest.TestCase):
+  """The harness can see a bad controller: each of these is refused by the panda."""
+
+  def setUp(self):
+    self.loop = Loop()
+    self.loop.set_speed(10.)
+    for _ in range(10):
+      self.loop.step()
+
+  def refused_lfa_alt(self, **kw):
+    return not only(self.loop.step(**kw), LFA_ALT)[3]
+
+  def test_steering_without_panda_controls(self):
+    assert not self.loop.lib.get_controls_allowed()
+    assert self.refused_lfa_alt(enabled=True, lat_active=True, angle=12.5)
+
+  def test_unlimited_command(self):
+    self.loop.engage()
+    original = CarControllerParams.ANGLE_LIMITS
+    try:
+      CarControllerParams.ANGLE_LIMITS = type(original)(1000., MAX_LATERAL_ACCEL=100., MAX_LATERAL_JERK=1000.)
+      assert self.refused_lfa_alt(enabled=True, lat_active=True, angle=90.)
+    finally:
+      CarControllerParams.ANGLE_LIMITS = original
+
+  def test_gain_above_the_ceiling(self):
+    self.loop.engage()
+    original = CarControllerParams.ANGLE_GAIN_MAX, CarControllerParams.ANGLE_GAIN_MIN
+    try:
+      CarControllerParams.ANGLE_GAIN_MAX = CarControllerParams.ANGLE_GAIN_MIN = 251 * GAIN_RAW
+      assert self.refused_lfa_alt(enabled=True, lat_active=True, angle=12.5)
+    finally:
+      CarControllerParams.ANGLE_GAIN_MAX, CarControllerParams.ANGLE_GAIN_MIN = original
+
+  def test_inactive_away_from_measured(self):
+    # not steering, the frame carries the measured angle; one that kept the last command is refused
+    self.loop.engage()
+    for _ in range(20):
+      self.loop.step(enabled=True, lat_active=True, angle=12.5)
+    self.loop.bench.values["MDPS"]["MDPS_EstStrAnglVal"] = 30
+    for _ in range(7):  # the panda keeps the last 6 measurements
+      sends = self.loop.step(enabled=True)
+    assert only(sends, LFA_ALT)[3] and lfa_alt_fields(only(sends, LFA_ALT)[2])['angle'] == 300
+    dat = bytearray(only(sends, LFA_ALT)[2])
+    dat[4:6] = (int.from_bytes(dat[4:6], 'little') & ~0x3FFF | 125).to_bytes(2, 'little')
+    assert not self.loop.lib.safety_tx_hook(libsafety_py.make_CANPacket(LFA_ALT, E, bytes(dat)))
+
+
+class TestIoniq9AngleVehicleModel(unittest.TestCase):
+  def test_safety_cp_is_the_panda_model(self):
+    # the controller limits with the same vehicle model as the panda (test_integration_contract pins the C constants)
+    CP = get_safety_CP()
+    assert math.isclose(CP.wheelbase, 3.13, rel_tol=1e-6) and math.isclose(CP.steerRatio, 16.02, rel_tol=1e-6)
+    assert np.isclose(CP.centerToFront, 0.4 * CP.wheelbase)
+
+
+if __name__ == "__main__":
+  unittest.main()

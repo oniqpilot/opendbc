@@ -7,6 +7,7 @@ from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.structs import CarParams
 from opendbc.car.docs_definitions import CarHarness, CarDocs, CarParts
 from opendbc.car.fw_query_definitions import FwQueryConfig, Request, p16
+from opendbc.car.lateral import AngleSteeringLimitsVM
 
 Ecu = CarParams.Ecu
 
@@ -14,6 +15,19 @@ Ecu = CarParams.Ecu
 class CarControllerParams:
   ACCEL_MIN = -3.5 # m/s^2
   ACCEL_MAX = 2.0 # m/s^2
+
+  # HyundaiFlags.ANGLE_CONTROL (LFA_ALT 0xCB): lateral accel and jerk as the panda's steer_angle_cmd_checks_vm
+  ANGLE_LIMITS: AngleSteeringLimitsVM = AngleSteeringLimitsVM(
+    175,  # deg: the panda's max_angle, the MDPS faults above it
+    # deg per 10 ms frame. Below ~10 m/s the jerk limit allows more than this; the panda has no rate cap there.
+    # 1.1 was the oniqpilot fork's highest low-speed rate on the car.
+    MAX_ANGLE_RATE=1.1,
+  )
+  # ADAS_ACIAnglTqRedcGainVal while steering (the panda allows up to 1.0, raw 250, and 0 when not steering).
+  # The fork drove with 1.0, starting each engagement and each driver override at 0.1.
+  ANGLE_GAIN_MAX = 1.0
+  ANGLE_GAIN_MIN = 0.1
+  ANGLE_GAIN_STEP = 0.018  # per frame: 0.1 -> 1.0 in 0.5 s
 
   def __init__(self, CP):
     self.STEER_DELTA_UP = 3
