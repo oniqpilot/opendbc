@@ -116,9 +116,9 @@ class CarInterface(CarInterfaceBase):
       if 0x391 in fingerprint[0]:
         ret.flags |= HyundaiFlags.HAS_LDA_BUTTON.value
 
-    # Receive path only: there is no angle controller for Hyundai CAN-FD yet. dashcamOnly makes card run passive with
-    # the noOutput safety model, so nothing is sent and CI.init (ECU disable) never runs.
-    if ret.flags & HyundaiFlags.ANGLE_CONTROL:
+    # An angle car steers only through the panda's angle mode, which needs the camera-SCC harness. On any other harness
+    # it stays receive-only: dashcamOnly makes card run passive with the noOutput safety model, so nothing is sent.
+    if ret.flags & HyundaiFlags.ANGLE_CONTROL and not ret.safetyConfigs[-1].safetyParam & HyundaiSafetyFlags.CANFD_ANGLE_STEERING:
       ret.dashcamOnly = True
 
     # Common lateral control setup

@@ -67,11 +67,22 @@ class TestIoniq9Identification(unittest.TestCase):
 
 
 class TestIoniq9CarParams(unittest.TestCase):
-  def test_receive_only(self):
-    # no angle controller for Hyundai CAN-FD yet: card must stay passive (noOutput)
+  def test_output_on_the_camera_scc_harness(self):
     for alpha_long in (False, True):
-      CP = get_params(alpha_long=alpha_long)
-      assert CP.dashcamOnly
+      assert not get_params(alpha_long=alpha_long).dashcamOnly
+
+  def test_receive_only_without_the_angle_mode(self):
+    # an LKA steering harness has no camera SCC, so no panda angle mode: card must stay passive (noOutput)
+    for lkas in (0x50, 0x110):
+      fp = fingerprint()
+      fp[CAM][lkas] = 16
+      for alpha_long in (False, True):
+        assert get_params(fp, alpha_long=alpha_long).dashcamOnly
+    # every angle platform without its fingerprint (no camera SCC detected) too
+    for platform in CAR:
+      if platform.config.flags & HyundaiFlags.ANGLE_CONTROL:
+        CP = CarInterface.get_params(platform, gen_empty_fingerprint(), [], True, False, False)
+        assert CP.dashcamOnly == (not CP.safetyConfigs[-1].safetyParam & HyundaiSafetyFlags.CANFD_ANGLE_STEERING), platform
 
   def test_longitudinal(self):
     # openpilot long is alpha (camera SCC: the panda blocks the camera's SCC_CONTROL); stock cruise otherwise
@@ -82,9 +93,6 @@ class TestIoniq9CarParams(unittest.TestCase):
     assert CP.openpilotLongitudinalControl and not CP.pcmCruise
     assert CP.safetyConfigs[-1].safetyParam == HyundaiSafetyFlags.EV_GAS | HyundaiSafetyFlags.CAMERA_SCC | \
                                                HyundaiSafetyFlags.LONG | HyundaiSafetyFlags.CANFD_ANGLE_STEERING  # 1037
-    for platform in CAR:
-      if platform.config.flags & HyundaiFlags.ANGLE_CONTROL:
-        assert CarInterface.get_params(platform, gen_empty_fingerprint(), [], True, False, False).dashcamOnly, platform
 
   def test_angle_safety_param(self):
     # the panda's LFA_ALT angle mode; it needs the camera-SCC harness, which the Ioniq 9 has
