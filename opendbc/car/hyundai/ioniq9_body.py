@@ -9,6 +9,7 @@ FRAME_TIMEOUT_NS or of the wrong length, or when the value is not one seen on th
 """
 from dataclasses import dataclass
 import math
+from typing import Any
 
 from opendbc.can import CANParser
 from opendbc.car.can_definitions import CanData
@@ -86,7 +87,7 @@ class Ioniq9BodyDecoder:
     return self.parser.vl[name]
 
   def decode(self) -> Ioniq9Body:
-    out = {}
+    out: dict[str, Any] = {}
     if (tcs := self._fresh('TCS_BRAKE_LIGHT')) is not None:
       out['tcs_brake_light'] = tcs['BrakeLight'] == 1
 
