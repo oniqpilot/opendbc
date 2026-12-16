@@ -247,7 +247,10 @@ class CarController(CarControllerBase):
     return can_sends
 
   def create_angle_steering_msgs(self, CC, CS):
-    lat_active = CC.latActive
+    # steer only while the panda allows it: openpilot engaged and, this frame, no brake (the panda exits on it) and the
+    # stock cruise on (the panda exits when it goes off). CC comes from the previous loop, CS is this frame's CAN.
+    cruise_on = CS.out.cruiseState.enabled or not self.CP.pcmCruise
+    lat_active = CC.latActive and CC.enabled and cruise_on and not CS.out.brakePressed
     # the speed the panda uses is the wheel speed mean (vEgoRaw), filtered down by 1 m/s: this stays inside its limits
     self.apply_angle_last = apply_steer_angle_limits_vm(CC.actuators.steeringAngleDeg, self.apply_angle_last, CS.out.vEgoRaw,
                                                         CS.out.steeringAngleDeg, lat_active, self.params, self.VM)

@@ -206,6 +206,51 @@ class TestIoniq9AngleSteering(unittest.TestCase):
     assert (dat[3], dat[4]) == (0, 64)
 
 
+class TestIoniq9SteersOnlyWhenAllowed(unittest.TestCase):
+  """openpilot's CarControl lags the CAN by a loop: on the frame the panda exits, the controller must already stop."""
+
+  def setUp(self):
+    self.loop = Loop()
+    self.loop.set_speed(10.)
+    for _ in range(10):
+      self.loop.step()
+    self.loop.engage()
+    for _ in range(20):
+      self.assert_frame(self.loop.step(enabled=True, lat_active=True, angle=15.), lvl2=2)
+
+  def assert_frame(self, sends, lvl2):
+    addr, bus, dat, allowed = only(sends, LFA_ALT)
+    assert allowed and lfa_alt_fields(dat)['lvl2'] == lvl2, (allowed, lfa_alt_fields(dat))
+
+  def test_brake(self):
+    self.loop.bench.values['TCS']['DriverBraking'] = 1
+    for _ in range(5):  # openpilot still asks to steer
+      self.assert_frame(self.loop.step(enabled=True, lat_active=True, angle=15.), lvl2=1)
+    assert not self.loop.lib.get_controls_allowed()
+
+  def test_stock_cruise_off(self):
+    self.loop.bench.cam_values['SCC_CONTROL']['ACCMode'] = 0
+    for _ in range(5):
+      self.assert_frame(self.loop.step(enabled=True, lat_active=True, angle=15.), lvl2=1)
+    assert not self.loop.lib.get_controls_allowed()
+
+  def test_lateral_needs_openpilot_engaged(self):
+    # latActive without enabled (the fork's AlwaysLateral) does not steer, even while the panda would allow it
+    for _ in range(5):
+      self.assert_frame(self.loop.step(enabled=False, lat_active=True, angle=15.), lvl2=1)
+    assert self.loop.lib.get_controls_allowed()
+    self.assert_frame(self.loop.step(enabled=True, lat_active=True, angle=15.), lvl2=2)
+
+  def test_restart_with_cruise_on(self):
+    # openpilot restarts while the stock cruise is on and stays disengaged (no rising edge): nothing steers, all accepted
+    loop = Loop()
+    loop.set_speed(10.)
+    loop.bench.cam_values['SCC_CONTROL']['ACCMode'] = 1
+    for _ in range(50):
+      self.assertTrue(only(loop.step(), LFA_ALT)[3])
+    assert not loop.lib.get_controls_allowed()
+
+
 class TestIoniq9AngleSteeringRefused(unittest.TestCase):
   """The harness can see a bad controller: each of these is refused by the panda."""
 
@@ -219,6 +264,10 @@ class TestIoniq9AngleSteeringRefused(unittest.TestCase):
     return not only(self.loop.step(**kw), LFA_ALT)[3]
 
   def test_steering_without_panda_controls(self):
+    # the stock cruise is on but no driver button came first (openpilot restarted with it on): the panda allows nothing.
+    # openpilot does not engage then (selfdrived sees no rising edge); if it did, every steering frame would be refused.
+    self.loop.bench.cam_values['SCC_CONTROL']['ACCMode'] = 1
+    self.loop.step()
     assert not self.loop.lib.get_controls_allowed()
     assert self.refused_lfa_alt(enabled=True, lat_active=True, angle=12.5)
 
