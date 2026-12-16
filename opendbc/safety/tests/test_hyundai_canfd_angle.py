@@ -13,6 +13,7 @@ from opendbc.car.interfaces import scale_rot_inertia_per_mass, scale_tire_stiffn
 from opendbc.car.structs import CarParams
 from opendbc.car.vehicle_model import VehicleModel, calc_slip_factor
 import opendbc.safety.tests.common as common
+from opendbc.safety.tests.libsafety import libsafety_py
 import opendbc.safety.tests.hyundai_common as hyundai_common
 from opendbc.safety.tests.common import away_round
 from opendbc.safety.tests.hyundai_common import Buttons
@@ -66,6 +67,16 @@ class TestHyundaiCanfdAngleSteeringBase(hyundai_common.HyundaiButtonBase, common
   LATERAL_FREQUENCY = 100  # Hz
 
   cnt_angle_cmd = 0
+
+  # these stock tests steer right after init; a running car has filled the speed filter by then
+  # (test_steering_needs_full_speed_filter covers the empty filter)
+  def test_angle_cmd_when_disabled(self):
+    self._reset_speed_measurement(0)
+    super().test_angle_cmd_when_disabled()
+
+  def test_rt_limits(self):
+    self._reset_speed_measurement(0)
+    super().test_rt_limits()
 
   def _angle_cmd_msg(self, angle: float, enabled: bool, increment_timer: bool = True, gain: float | None = None):
     # host: ADAS_ActvACILvl2Sta 2 while steering, else 1; the torque reduction gain only while steering
@@ -244,6 +255,43 @@ class TestHyundaiCanfdAngleSteeringBase(hyundai_common.HyundaiButtonBase, common
     self.safety.set_controls_allowed(True)
     for bus in (1, 2):
       self.assertFalse(self._tx(self.packer.make_can_msg_safety("LFA_ALT", bus, {"ADAS_ActvACILvl2Sta": 1})))
+
+  def test_lfa_alt_wrong_length(self):
+    # an inactive command that is valid at 24 bytes, refused at 16: the TX list matches the length
+    self._reset_angle_measurement(0)
+    for controls_allowed in (False, True):
+      self.safety.set_controls_allowed(controls_allowed)
+      self.assertTrue(self._tx(self._angle_cmd_msg(0, False, gain=0)))
+      self.assertFalse(self._tx(libsafety_py.make_CANPacket(0xCB, 0, bytes(16))))
+
+  def test_speed_is_the_wheel_average(self):
+    # four different wheel speeds in one frame: the filter holds their mean, not any single wheel
+    wheels = {"FL": 18., "FR": 19., "RL": 21., "RR": 22.}
+    for _ in range(common.MAX_SAMPLE_VALS):
+      self.assertTrue(self._rx(self.packer.make_can_msg_safety("WHEEL_SPEEDS", self.PT_BUS,
+                                                               {f"WHL_Spd{pos}Val": v * 3.6 for pos, v in wheels.items()})))
+    # each wheel is encoded at 0.03125 kph, the mean of the four is 20 m/s within that resolution
+    for value in (self.safety.get_vehicle_speed_min(), self.safety.get_vehicle_speed_max()):
+      self.assertAlmostEqual(20.0, value, delta=0.005)
+
+  def test_steering_needs_full_speed_filter(self):
+    # after init the speed filter holds zeros until MAX_SAMPLE_VALS frames: its minimum would allow the 1 m/s limits
+    self._reset_safety_hooks()
+    self._reset_angle_measurement(0)
+    self.safety.set_controls_allowed(True)
+    for frame in range(1, common.MAX_SAMPLE_VALS + 1):
+      self._rx(self._speed_msg(30))
+      if frame < common.MAX_SAMPLE_VALS:
+        # 20 deg is beyond the 29 m/s lateral accel limit, 0.1 deg is within every limit: both refused
+        self.assertGreater(20, max_angle(29))
+        self.assertFalse(self._tx(self._angle_cmd_msg(20, True)), frame)
+        self.assertFalse(self._tx(self._angle_cmd_msg(0.1, True)), frame)
+        # a refusal restarts the limit from the measured angle
+        self.assertEqual(0, self._desired_angle_last())
+        # not steering is still allowed
+        self.assertTrue(self._tx(self._angle_cmd_msg(0, False)), frame)
+    self.assertTrue(self._tx(self._angle_cmd_msg(0.1, True)))
+    self.assertFalse(self._tx(self._angle_cmd_msg(20, True)))
 
   def test_accel_never_grants_controls(self):
     # a sent SCC_CONTROL never grants controls (stock, kept for the angle config)

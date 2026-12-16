@@ -124,6 +124,7 @@ static void hyundai_canfd_rx_hook(const CANPacket_t *msg) {
     if (safety_setup.hyundai_canfd_angle_steering) {
       const float wheel_speed_sum = (float)fl + (float)fr + (float)rl + (float)rr;
       UPDATE_VEHICLE_SPEED((wheel_speed_sum / 4.0f) * 0.03125f * KPH_TO_MS);
+      safety.hyundai_canfd_speed_samples = safety_min_uint8(safety.hyundai_canfd_speed_samples + 1U, (uint8_t)MAX_SAMPLE_VALS);
     }
   }
 
@@ -165,8 +166,10 @@ static bool hyundai_canfd_lfa_alt_violation(const CANPacket_t *msg) {
   if (!violation) {
     violation = steer_angle_cmd_checks_vm(desired_angle, steer_req, HYUNDAI_CANFD_ANGLE_LIMITS, HYUNDAI_CANFD_ANGLE_PARAMS);
 
-    // the lateral accel limit allows more than the MDPS at low speed, the absolute limit applies always
-    if (safety_max_limit_check(desired_angle, HYUNDAI_CANFD_ANGLE_LIMITS.max_angle, -HYUNDAI_CANFD_ANGLE_LIMITS.max_angle)) {
+    // the lateral accel limit allows more than the MDPS at low speed, the absolute limit applies always.
+    // until the speed filter holds MAX_SAMPLE_VALS frames its minimum is the zero of init, which would allow the 1 m/s limits
+    const bool speed_unknown = steer_req && (safety.hyundai_canfd_speed_samples < (uint8_t)MAX_SAMPLE_VALS);
+    if (speed_unknown || safety_max_limit_check(desired_angle, HYUNDAI_CANFD_ANGLE_LIMITS.max_angle, -HYUNDAI_CANFD_ANGLE_LIMITS.max_angle)) {
       violation = true;
       safety.desired_angle_last = safety_clamp_int(safety.angle_meas.values[0], -HYUNDAI_CANFD_ANGLE_LIMITS.max_angle,
                                                    HYUNDAI_CANFD_ANGLE_LIMITS.max_angle);

@@ -327,6 +327,7 @@ typedef struct {
   bool honda_fwd_brake;
 
   uint8_t hyundai_last_button_interaction;  // button messages since the user pressed an enable button
+  uint8_t hyundai_canfd_speed_samples;      // wheel speed frames since init, up to MAX_SAMPLE_VALS: angle steering needs a full speed filter
 
   bool tesla_stock_aeb;
   // Only rising edges while controls are not allowed are considered for these systems:
