@@ -66,8 +66,9 @@ class TestIoniq9Identification(unittest.TestCase):
     assert match_fw_to_car_fuzzy(build_fw_dict(car_fw(later)), '', FW_VERSIONS) == set()
 
 
-# What stock card logged on our Ioniq 9 (KOR, 2026-12) while it still came up MOCK: every CarFw as recorded, with each
-# entry's request, logging, obdMultiplexing and bus. The radar answers on bus 0 and 1; in one drive only on bus 1.
+# What the FW query logged on our Ioniq 9 (KOR, first drives 2026-12-06, fork 0.11.1, which came up MOCK; stock v1.0 got
+# the same camera and radar answers): every CarFw as recorded, with each entry's request, logging, obdMultiplexing and bus.
+# The radar answers on bus 0 and 1; in one drive only on bus 1.
 LONG, ALT, DATE = bytes.fromhex('22f100'), bytes.fromhex('22f110'), bytes.fromhex('22f18b')
 OBSERVED_FW = [
   # ecu, address, fwVersion, request, logging, obdMultiplexing, bus
@@ -113,6 +114,21 @@ class TestIoniq9ObservedFw(unittest.TestCase):
     unknown = b'\xf1\x00ME  MFC  AT KOR LHD 1.00 1.02 99211-GO000 250103'
     rows = [(e, a, unknown if e == Ecu.fwdCamera and r == LONG else fw, r, lg, o, b) for e, a, fw, r, lg, o, b in OBSERVED_FW]
     assert match_fw_to_car(observed_car_fw(rows), '', allow_fuzzy=False) == (True, set())
+
+  def test_fuzzy_window_spans_the_known_camera_dates(self):
+    # Hyundai fuzzy matching accepts a camera with the Ioniq 9 platform code and part number (ME, 99211-GO000) whose date
+    # lies between the oldest and newest known camera dates, now 241007..250103. Intended: an unseen software revision of
+    # the same camera still identifies the car. The radar must still be the Ioniq 9 one (MEev 99110-GO000).
+    def with_camera(fw):
+      return [(e, a, fw if e == Ecu.fwdCamera and r == LONG else v, r, lg, o, b) for e, a, v, r, lg, o, b in OBSERVED_FW]
+
+    inside = b'\xf1\x00ME  MFC  AT KOR LHD 1.00 1.02 99211-GO000 241201'
+    assert match_fw_to_car(observed_car_fw(with_camera(inside)), '') == (False, {CAR.HYUNDAI_IONIQ_9})
+    for date in (b'241006', b'250104'):
+      outside = inside.replace(b'241201', date)
+      assert match_fw_to_car(observed_car_fw(with_camera(outside)), '') == (True, set()), date
+    other_part = inside.replace(b'99211-GO000', b'99211-GO100')
+    assert match_fw_to_car(observed_car_fw(with_camera(other_part)), '') == (True, set())
 
 
 class TestIoniq9CarParams(unittest.TestCase):
