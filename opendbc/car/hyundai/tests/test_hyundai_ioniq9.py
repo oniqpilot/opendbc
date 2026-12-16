@@ -1,7 +1,9 @@
 """Ioniq 9 receive path: identification, CarParams, CarState and radar decoding, body decoder. Synthetic frames only.
 
-Frames are built with the same DBCs the parsers read, so these tests check the wiring (bus, message, rule, validity),
-not the bit layout. The bit layout was checked by replaying recorded drives against the fork's decoded output.
+Most frames are built with the same DBCs the parsers read: those tests check the wiring (bus, message, rule, validity).
+The bit layout of what we added is pinned by raw frames written byte by byte (TestIoniq9RawLayout), so moving a signal in
+a DBC fails here. That layout is the one the fork decoded on the car, checked by replaying recorded drives against the
+fork's decoded output.
 """
 import math
 import unittest
@@ -11,6 +13,7 @@ from opendbc.car import Bus, gen_empty_fingerprint, structs
 from opendbc.car.can_definitions import CanData
 from opendbc.car.fw_versions import build_fw_dict, match_fw_to_car
 from opendbc.car.hyundai.fingerprints import FW_VERSIONS
+from opendbc.car.hyundai.hyundaicanfd import hkg_can_fd_checksum
 from opendbc.car.hyundai.interface import CarInterface
 from opendbc.car.hyundai.ioniq9_body import BODY_DBC, FRAME_TIMEOUT_NS, Ioniq9BodyDecoder, Tires, supported
 from opendbc.car.hyundai.radar_interface import RADAR_CANFD_MSG_COUNT, RADAR_CANFD_START_ADDR
@@ -100,6 +103,24 @@ class TestIoniq9CarParams(unittest.TestCase):
     assert get_params(fp).radarUnavailable
 
 
+def set_bits(dat, bits, checksum_addr=None):
+  """Frame bytes with the given absolute bits set (bit n = byte n // 8, bit n % 8), CAN-FD checksum redone if asked."""
+  d = bytearray(dat)
+  for n in bits:
+    d[n // 8] |= 1 << (n % 8)
+  if checksum_addr is not None:
+    d[0:2] = hkg_can_fd_checksum(checksum_addr, None, d).to_bytes(2, 'little')
+  return bytes(d)
+
+
+def raw(length, bits=(), byte_values=None):
+  """A frame written by hand: zeros, the given absolute bits set, then whole bytes overwritten."""
+  d = bytearray(set_bits(bytes(length), bits))
+  for i, v in (byte_values or {}).items():
+    d[i] = v
+  return bytes(d)
+
+
 class Bench:
   """Packs synthetic frames of the Ioniq 9 harness and feeds them to CarInterface / RadarInterface at 100 Hz."""
 
@@ -129,10 +150,16 @@ class Bench:
     }
     self.tracks = {}  # slot -> signals
     self.silent_slots = set()  # slots whose frame is not sent
+    self.raw_bits = {}  # pt message name -> absolute bit indexes set in the packed frame, checksum redone
 
   def frames(self):
     self.counter += 1  # the packer keeps the message counters
-    out = [self.pt.make_can_msg(name, E, v) for name, v in self.values.items()]
+    out = []
+    for name, v in self.values.items():
+      addr, dat, bus = self.pt.make_can_msg(name, E, v)
+      if name in self.raw_bits:
+        dat = set_bits(dat, self.raw_bits[name], checksum_addr=addr)
+      out.append((addr, dat, bus))
     out += [self.pt.make_can_msg(name, CAM, v) for name, v in self.cam_values.items()]
     if self.counter % 5 == 0:  # radar at 20 Hz, all 32 slots, last one triggers the RadarData
       for slot in sorted(set(range(RADAR_CANFD_MSG_COUNT)) - self.silent_slots):
@@ -184,6 +211,16 @@ class TestIoniq9CarState(unittest.TestCase):
     bench.values['TCS']['ESC_PrkBrkActvSta'] = 2  # any other state is not "applied"
     cs, _ = bench.step()
     assert not cs.parkingBrake
+
+  def test_parking_brake_bit_on_the_wire(self):
+    # TCS 0x175: ESC_PrkBrkActvSta is bits 86-87 (byte 10, bits 6-7), 1 = applied
+    bench = Bench()
+    bench.raw_bits['TCS'] = {86}
+    cs, _ = bench.step(10)
+    assert cs.parkingBrake and cs.canValid
+    bench.raw_bits['TCS'] = {87}  # state 2
+    cs, _ = bench.step()
+    assert not cs.parkingBrake and cs.canValid
 
   def test_invalid_without_e_can(self):
     bench = Bench()
@@ -270,6 +307,62 @@ class TestIoniq9Body(unittest.TestCase):
     assert self.feed([(addr, dat, A)]).stop_lamp is None
     assert self.feed([(addr, dat + b'\x00' * 8, E)]).stop_lamp is None
     assert self.feed([(addr, dat, E)]).stop_lamp
+
+
+class TestIoniq9RawLayout(unittest.TestCase):
+  """Body frames written byte by byte as they appear on E-CAN, independent of the body DBC."""
+
+  def setUp(self):
+    self.decoder = Ioniq9BodyDecoder(get_params())
+    self.t = 0
+
+  def feed(self, *frames):
+    self.t += DT
+    return self.decoder.update([(self.t, [CanData(addr, dat, E) for addr, dat in frames])])
+
+  def test_stop_lamp_is_bit_50(self):
+    assert self.feed((0x412, raw(8, {50}))).stop_lamp
+    assert self.feed((0x412, raw(8, {51}))).stop_lamp is False
+    assert self.feed((0x412, raw(8, {49}))).stop_lamp is False
+
+  def test_tcs_brake_light_is_bits_74_75(self):
+    assert self.feed((0x175, raw(24, {74}))).tcs_brake_light
+    assert self.feed((0x175, raw(24, {75}))).tcs_brake_light is False  # 2 is not "on"
+    assert self.feed((0x175, raw(24, {73}))).tcs_brake_light is False
+
+  def test_tpms_bytes_and_unit(self):
+    # 0x3A0, 16 B: pressures in bytes 4-7 (FL, FR, RL, RR), unit in bits 3-4 of byte 8
+    pressures = {4: 50, 5: 51, 6: 52, 7: 53}
+    assert self.feed((0x3a0, raw(16, byte_values=pressures))).tires == Tires(50, 51, 52, 53)
+    tires = self.feed((0x3a0, raw(16, byte_values=pressures | {8: 1 << 3}))).tires  # UNIT 1: raw x 0.725
+    assert all(math.isclose(got, want) for got, want in zip((tires.fl, tires.fr, tires.rl, tires.rr),
+                                                            (36.25, 36.975, 37.7, 38.425), strict=True))
+    # the status bits below the unit (bits 0-2 of byte 8) do not change the unit
+    assert self.feed((0x3a0, raw(16, byte_values=pressures | {8: 0x7}))).tires == Tires(50, 51, 52, 53)
+
+  def test_doors_and_locks(self):
+    # 0x411: doors at bits 24 (driver), 34 (passenger), 52 (driver rear), 56 (passenger rear); unlocked at 22, 28, 30
+    doors = self.feed((0x411, raw(8, {24, 56})))
+    assert doors.front_left_door_open and doors.rear_right_door_open
+    assert doors.front_right_door_open is False and doors.rear_left_door_open is False and doors.locked
+    doors = self.feed((0x411, raw(8, {34, 52, 28})))
+    assert doors.front_right_door_open and doors.rear_left_door_open and doors.locked is False
+    assert doors.front_left_door_open is False and doors.rear_right_door_open is False
+    for bit in (22, 30):
+      assert self.feed((0x411, raw(8, {bit}))).locked is False
+
+  def test_tailgate_is_upper_nibble_of_byte_5(self):
+    assert self.feed((0x3a6, raw(8, byte_values={5: 0x50}))).tailgate_open
+    assert self.feed((0x3a6, raw(8, byte_values={5: 0x30}))).tailgate_open is False
+    assert self.feed((0x3a6, raw(8, byte_values={5: 0x05}))).tailgate_open is None  # lower nibble: not the state
+
+  def test_headlamp_is_byte_5(self):
+    lamps = self.feed((0x41a, raw(8, byte_values={5: 0x45})))
+    assert lamps.low_beam and lamps.high_beam
+    lamps = self.feed((0x41a, raw(8, byte_values={5: 0x41})))
+    assert lamps.low_beam and lamps.high_beam is False
+    lamps = self.feed((0x41a, raw(8, byte_values={5: 0x40})))
+    assert lamps.low_beam is False and lamps.high_beam is False
 
 
 if __name__ == "__main__":
