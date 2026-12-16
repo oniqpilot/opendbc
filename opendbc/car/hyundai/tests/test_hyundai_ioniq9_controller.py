@@ -198,15 +198,35 @@ class TestIoniq9AngleSteering(unittest.TestCase):
     assert gains[0] == round(CarControllerParams.ANGLE_GAIN_MIN / GAIN_RAW)  # 25
     assert all(0 < b - a <= 5 for a, b in zip(gains, gains[1:], strict=False) if a < 250)
     assert gains[-1] == 250 == round(CarControllerParams.ANGLE_GAIN_MAX / GAIN_RAW)  # the panda's ceiling
-    # the driver steers: ramps back down to the minimum (ANGLE_GAIN_STEP per frame, not at once), never to 0 while steering
+    # the driver steers: gives way fast, as the fork drove (20 raw a frame on steeringPressed, which the MDPS took
+    # without fault), down to the minimum and never to 0 while steering. steeringPressed itself lags the torque by
+    # its 5-frame debounce, so the drop starts on the 6th frame.
     loop.bench.values['MDPS']['MDPS_StrTqSnsrVal'] = 400
-    gains = [lfa_alt_fields(only(loop.step(enabled=True, lat_active=True), LFA_ALT)[2])['gain'] for _ in range(80)]
-    assert gains[-1] == 25 and min(gains) == 25
-    assert all(0 <= a - b <= 5 for a, b in zip(gains, gains[1:], strict=False)), gains
-    steps = (CarControllerParams.ANGLE_GAIN_MAX - CarControllerParams.ANGLE_GAIN_MIN) / CarControllerParams.ANGLE_GAIN_STEP
-    assert sum(25 < g < 250 for g in gains) >= math.floor(steps) - 1, gains  # 0.9 / 0.018: about 50 frames between
+    gains = [lfa_alt_fields(only(loop.step(enabled=True, lat_active=True), LFA_ALT)[2])['gain'] for _ in range(30)]
+    assert gains[-1] == 25 and min(gains) == 25, gains
+    assert all(0 <= a - b <= 20 for a, b in zip(gains, gains[1:], strict=False)), gains  # never up, never a jump
+    first_drop = next(i for i, g in enumerate(gains) if g < 250)
+    assert first_drop <= 6 and gains.index(25) - first_drop <= 11, gains  # 250 -> 25 in 12 frames (0.12 s)
+    # the driver lets go: climbs back at the engagement rate (ANGLE_GAIN_STEP_UP, 0.5 s to full)
+    loop.bench.values['MDPS']['MDPS_StrTqSnsrVal'] = 0
+    gains = [lfa_alt_fields(only(loop.step(enabled=True, lat_active=True), LFA_ALT)[2])['gain'] for _ in range(60)]
+    assert all(0 <= b - a <= 5 for a, b in zip(gains, gains[1:], strict=False)), gains
+    steps = (CarControllerParams.ANGLE_GAIN_MAX - CarControllerParams.ANGLE_GAIN_MIN) / CarControllerParams.ANGLE_GAIN_STEP_UP
+    assert sum(25 < g < 250 for g in gains) >= math.floor(steps) - 1 and gains[-1] == 250, gains  # about 50 frames
     # not steering: 0 at once
     assert lfa_alt_fields(only(loop.step(enabled=True), LFA_ALT)[2])['gain'] == 0
+
+  def test_gain_gives_way_mid_climb(self):
+    # the driver steers while the gain is still climbing (just engaged): it turns down at once, never climbs on
+    loop = self.loop
+    loop.engage()
+    gains = [lfa_alt_fields(only(loop.step(enabled=True, lat_active=True), LFA_ALT)[2])['gain'] for _ in range(20)]
+    assert 25 < gains[-1] < 250, gains
+    loop.bench.values['MDPS']['MDPS_StrTqSnsrVal'] = 400
+    for _ in range(5):  # steeringPressed debounce: still climbing
+      loop.step(enabled=True, lat_active=True)
+    gains = [lfa_alt_fields(only(loop.step(enabled=True, lat_active=True), LFA_ALT)[2])['gain'] for _ in range(10)]
+    assert all(b < a or b == 25 for a, b in zip(gains, gains[1:], strict=False)) and gains[-1] == 25, gains
 
   def test_lfa_state(self):
     self.loop.engage()

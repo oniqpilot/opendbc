@@ -18,7 +18,10 @@ class CarControllerParams:
 
   # HyundaiFlags.ANGLE_CONTROL (LFA_ALT 0xCB): lateral accel and jerk as the panda's steer_angle_cmd_checks_vm
   ANGLE_LIMITS: AngleSteeringLimitsVM = AngleSteeringLimitsVM(
-    175,  # deg: the panda's max_angle, the MDPS faults above it
+    # deg, the panda's max_angle: the fork's clamp, which its drives (2026-12-06..13) held hands-off with the MDPS's
+    # level-2 angle control ACTIVE and no fault. Nothing above it was ever sent. The OEM camera caps its own requests
+    # at 119.9 (the DBC comment); that is not an MDPS limit. The field holds +-819.1 and the packer wraps beyond.
+    175,
     # deg per 10 ms frame. Below ~10 m/s the jerk limit allows more than this; the panda has no rate cap there.
     # 1.1 was the oniqpilot fork's highest low-speed rate on the car.
     MAX_ANGLE_RATE=1.1,
@@ -27,7 +30,10 @@ class CarControllerParams:
   # The fork drove with 1.0, starting each engagement and each driver override at 0.1.
   ANGLE_GAIN_MAX = 1.0
   ANGLE_GAIN_MIN = 0.1
-  ANGLE_GAIN_STEP = 0.018  # per frame: 0.1 -> 1.0 in 0.5 s
+  ANGLE_GAIN_STEP_UP = 0.018  # per frame: 0.1 -> 1.0 in 0.5 s
+  # per frame while the driver steers: 1.0 -> 0.1 in 0.12 s. The fork dropped 20 raw (0.08) per frame on steeringPressed
+  # and the MDPS took it without fault (steps up to 43 raw in its drives); giving way fast is the safe direction.
+  ANGLE_GAIN_STEP_DOWN = 0.08
 
   def __init__(self, CP):
     self.STEER_DELTA_UP = 3

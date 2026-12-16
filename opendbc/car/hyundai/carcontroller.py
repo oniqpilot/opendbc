@@ -283,7 +283,8 @@ class CarController(CarControllerBase):
       self.angle_gain = self.params.ANGLE_GAIN_MIN
     else:
       target = self.params.ANGLE_GAIN_MIN if CS.out.steeringPressed else self.params.ANGLE_GAIN_MAX
-      self.angle_gain = float(np.clip(target, self.angle_gain - self.params.ANGLE_GAIN_STEP, self.angle_gain + self.params.ANGLE_GAIN_STEP))
+      self.angle_gain = float(np.clip(target, self.angle_gain - self.params.ANGLE_GAIN_STEP_DOWN,
+                                      self.angle_gain + self.params.ANGLE_GAIN_STEP_UP))
 
     return [
       hyundaicanfd.create_angle_steering(self.packer, self.CAN, lat_active, self.apply_angle_last, self.angle_gain),

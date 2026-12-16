@@ -142,7 +142,7 @@ static void hyundai_canfd_rx_hook(const CANPacket_t *msg) {
 // reduction gain, emergency steering and its torque boost) are never requested by openpilot.
 static bool hyundai_canfd_lfa_alt_violation(const CANPacket_t *msg) {
   const AngleSteeringLimits HYUNDAI_CANFD_ANGLE_LIMITS = {
-    .max_angle = 1750,  // 175.0 deg, the MDPS faults above it
+    .max_angle = 1750,  // 175.0 deg: the fork's clamp, held on the car without fault; 119.9 is the OEM camera's own cap
     .angle_deg_to_can = 10.0f,
     .frequency = 100U,
   };
