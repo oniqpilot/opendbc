@@ -6,12 +6,6 @@ from opendbc.car.hyundai.values import HyundaiFlags
 
 MDPS_LEN = 24  # 0xEA DBC length; the parser can accept a shorter payload whose checksum/counter pass, which we must not mirror
 
-# The camera request is fresh while it was seen within the same window the panda accepts a copy: HYUNDAI_CAMERA_LV2_FRESH_FRAMES
-# (10) real MDPS frames at 100 Hz = 100 ms. Measuring (mdps_ts - camera_lfa_alt_ts) in the parser's rx clock, the controller
-# mirrors for the exact span the panda accepts, so it is never stricter than the panda while the real MDPS is blocked (r4 #1).
-MDPS_FRAME_NANOS = 10_000_000             # 0xEA at 100 Hz
-MDPS_CAMERA_REQ_FRESH_NANOS = 10 * MDPS_FRAME_NANOS
-
 
 class CanBus(CanBusBase):
   def __init__(self, CP, fingerprint=None, lka_steering=None) -> None:

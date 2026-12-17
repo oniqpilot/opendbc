@@ -354,9 +354,11 @@ class TestHyundaiCanfdAngleSteeringBase(hyundai_common.HyundaiButtonBase, common
     self.assertTrue(self._rx(self.camera_packer.make_can_msg_safety("LFA_ALT", 2, {"ADAS_ActvACILvl2Sta": lv2})))
 
   @staticmethod
-  def _copy(real, lv2, counter=7, flip_bit=None, checksum=True):
+  def _copy(real, lv2, counter=None, flip_bit=None, checksum=True):
+    # the real frame with the camera's request in the Lv2 nibble, keeping the real counter unless one is given
     dat = bytearray(real)
-    dat[2] = counter
+    if counter is not None:
+      dat[2] = counter
     dat[18] = (dat[18] & 0xF0) | lv2
     if flip_bit is not None:
       dat[flip_bit // 8] ^= 1 << (flip_bit % 8)
@@ -380,18 +382,19 @@ class TestHyundaiCanfdAngleSteeringBase(hyundai_common.HyundaiButtonBase, common
       self.assertTrue(self._tx(self._copy(real, 1)))
 
   def test_mdps_copy_every_bit(self):
-    # any counter; checksum, and every other bit but the Lv2 nibble, as the real frame
+    # the real counter (a copy cannot invent one), checksum, and every other bit but the Lv2 nibble, as the real frame
     self._camera_lfa_alt(1)
     real = self._real_mdps(lv2=2, angle=-3.7, torque=40)
     for counter in (0, 1, 128, 255):
-      self.assertTrue(self._tx(self._copy(real, 1, counter=counter)))
-      self._real_mdps(lv2=2, angle=-3.7, torque=40)
+      if counter != real[2]:
+        self.assertFalse(self._tx(self._copy(real, 1, counter=counter)), f"{counter=}")
     self.assertFalse(self._tx(self._copy(real, 1, checksum=False)))
-    for bit in range(24, 24 * 8):
+    for bit in range(16, 24 * 8):
       if 144 <= bit < 148:
         continue
+      self._reset_safety_hooks()  # one real frame in history, so a flipped counter cannot match an earlier frame
       self._camera_lfa_alt(1)
-      self._real_mdps(lv2=2, angle=-3.7, torque=40)
+      real = self._real_mdps(lv2=2, angle=-3.7, torque=40)
       self.assertFalse(self._tx(self._copy(real, 1, flip_bit=bit)), f"{bit=}")
       self.assertTrue(self._tx(self._copy(real, 1)), f"{bit=}")  # the same frame unflipped
 
@@ -476,6 +479,47 @@ class TestHyundaiCanfdAngleSteeringBase(hyundai_common.HyundaiButtonBase, common
     for _ in range(OP_LFA_ACTIVE_FRAMES):
       self._real_mdps(lv2=1)
     self.assertTrue(self._camera_gets_real_mdps())             # un-blocked only after the steer request aged out
+
+  def _unblocked_without_copies(self):
+    # copies lapsed (no camera request mirrored), openpilot not steering, the MDPS benign at 0 deg: the real MDPS forwards
+    self._camera_lfa_alt(1)
+    for _ in range(MDPS_FWD_UNBLOCK_FRAMES + 1):
+      self._real_mdps(lv2=1, angle=0)
+    self.assertTrue(self._camera_gets_real_mdps())
+
+  def test_mdps_inactive_request_keeps_the_steer_guard(self):
+    # review r5 #4: openpilot requests a steer (lvl2 2), then no steer (lvl2 1) before the EPS's first ACTIVE answer to the
+    # earlier request reaches the panda. The stored real Lv2 is still 1, so only the steer guard keeps that ACTIVE frame from
+    # the camera (which requested 1): an accepted inactive request must not clear it; only real MDPS frames age it out.
+    self.safety.set_controls_allowed(True)
+    self._reset_speed_measurement(10)
+    self._reset_angle_measurement(0)
+    self._unblocked_without_copies()
+    self.assertTrue(self._tx(self._angle_cmd_msg(0, True)))   # steer request accepted
+    self.assertTrue(self._tx(self._angle_cmd_msg(0, False)))  # no-steer request accepted right after
+    self.assertFalse(self._camera_gets_real_mdps())           # the next real frame (the EPS's ACTIVE answer) stays blocked
+    for _ in range(OP_LFA_ACTIVE_FRAMES - 1):
+      self._real_mdps(lv2=2, angle=0)                         # the EPS answers the earlier steer request
+      self.assertFalse(self._camera_gets_real_mdps())
+    for _ in range(3):
+      self._real_mdps(lv2=1, angle=0)                         # the EPS releases; the guard has aged out by now
+    self.assertTrue(self._camera_gets_real_mdps())
+
+  def test_mdps_late_copy_after_a_forwarded_frame(self):
+    # review r5 #3: in the fallback the panda forwards real N, then real N+1, and only then openpilot's copy of N arrives.
+    # Accepting it would show the camera N, N+1, N. After a forwarded real frame only that frame may be copied: the late copy
+    # is refused, the copy of N+1 is accepted (a single repeat, documented) and blocks the real MDPS again.
+    self._unblocked_without_copies()
+    self._camera_lfa_alt(1)
+    frame_n = self._real_mdps(lv2=1)
+    self.assertTrue(self._camera_gets_real_mdps())            # N+1 forwards too
+    frame_n1 = self._real_mdps(lv2=1)
+    self.assertFalse(self._tx(self._copy(frame_n, 1)))       # late copy of N: the camera's counter would step back
+    self.assertTrue(self._tx(self._copy(frame_n1, 1)))       # copy of the last forwarded frame: accepted
+    self.assertFalse(self._camera_gets_real_mdps())           # mirroring resumed: the real MDPS is blocked again
+    frame_n2 = self._real_mdps(lv2=1)
+    self.assertTrue(self._tx(self._copy(frame_n1, 1)))       # blocked again: a lagging copy of a recent frame is fine
+    self.assertTrue(self._tx(self._copy(frame_n2, 1)))
 
   def test_mdps_copy_reset_by_init(self):
     # init clears the copy state (camera request, real-frame history, un-block counter): a copy is refused until both the

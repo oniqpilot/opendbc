@@ -73,15 +73,17 @@ static uint32_t hyundai_canfd_get_checksum(const CANPacket_t *msg) {
 // seeing "ACTIVE" for an angle request it never sent (openpilot's), it latched FCA / LCA / DAS faults within 0.54 s (Ioniq 9,
 // 2026-12-17). openpilot sends it the real MDPS frame with only that nibble set to the camera's own request, as the oniqpilot
 // fork did on the car. The copy keeps the real frame's own counter (byte 2), so the camera's 0xEA counter is the real MDPS
-// counter whether it reads a copy or the real frame. The panda blocks the real 0xEA from the camera while openpilot is
-// mirroring (hyundai_canfd_fwd_hook), so during steering the camera sees only copies (Lv2 = its own request, not
-// openpilot's). The block holds, and the real MDPS is forwarded again, only when it is safe to show the camera a real frame:
+// counter whether it reads a copy or the real frame (best effort: a gap skips counters, a recovery may repeat one). The panda
+// blocks the real 0xEA from the camera while openpilot is mirroring (hyundai_canfd_mdps_blocked), so during steering the
+// camera sees only copies (Lv2 = its own request, not openpilot's). The block holds, and the real MDPS is forwarded again,
+// only when it is safe to show the camera a real frame:
 //   - openpilot's copies have stopped for HYUNDAI_MDPS_FWD_UNBLOCK_FRAMES real frames (controller stall / crash), AND
 //   - the last real MDPS was not ACTIVE (2) — a controller crash mid-steer keeps the block until the EPS releases angle
 //     control and the MDPS falls back to 1 (so the fault frame is never forwarded; the gap is bounded by that decay), AND
 //   - openpilot has not requested a steer (LFA_ALT lvl2==2) within HYUNDAI_OP_LFA_ACTIVE_FRAMES real frames — this closes
 //     the one-frame leak where the MDPS is about to go ACTIVE but the last stored real Lv2 is still 1 (steering without a
-//     fresh camera request to mirror). The request ages out in MDPS frames, so a crash cannot hold the block on it.
+//     fresh camera request to mirror). Only real MDPS frames age the request out: a later inactive request does not clear
+//     it, since the EPS may still answer the earlier steer request. A crash cannot hold the block on it.
 // A crash that leaves pandad alive keeps the panda in angle mode (pandad sends the heartbeat every loop, independent of the
 // controller), so this fallback — not the relay — is what prevents a permanent MDPS gap at the camera. Counts are in real
 // MDPS frames (100 Hz).
@@ -91,7 +93,21 @@ static uint32_t hyundai_canfd_get_checksum(const CANPacket_t *msg) {
 #define HYUNDAI_OP_LFA_ACTIVE_FRAMES 5U        // real frames openpilot's last steer request (lvl2==2) keeps the real blocked
 #define HYUNDAI_MDPS_LV2_ACTIVE 2U             // MDPS_ADASAciActvSta_Lv2 "ACTIVE": the fault value, never forwarded
 
+// true while the real MDPS 0xEA is kept from the camera (see above). The fwd hook sees no payload and runs before the RX hook,
+// so a frame is forwarded on the state its predecessors left; the Lv2 and op-LFA terms cover that one-frame lag.
+static bool hyundai_canfd_mdps_blocked(void) {
+  return (safety.hyundai_mdps_rx_since_copy < HYUNDAI_MDPS_FWD_UNBLOCK_FRAMES) ||
+         (safety.hyundai_mdps_last_lv2 == HYUNDAI_MDPS_LV2_ACTIVE) ||
+         (safety.hyundai_op_lfa_active > 0U);
+}
+
 static void hyundai_canfd_mdps_rx(const CANPacket_t *msg) {
+  if (!hyundai_canfd_mdps_blocked()) {
+    // the camera got this real frame (the fwd hook ran first, on this same state): only it may be copied now, so a late copy
+    // of an older frame cannot step the camera's counter back
+    safety.hyundai_mdps_rx_count = 0U;
+    safety.hyundai_mdps_rx_next = 0U;
+  }
   for (uint32_t i = 0U; i < HYUNDAI_MDPS_LEN; i++) {
     safety.hyundai_mdps_rx[safety.hyundai_mdps_rx_next][i] = msg->data[i];
   }
@@ -122,7 +138,8 @@ static void hyundai_canfd_camera_lfa_alt_rx(const CANPacket_t *msg) {
   safety.hyundai_camera_lv2_fresh = HYUNDAI_CAMERA_LV2_FRESH_FRAMES;
 }
 
-// The copy is a recent real MDPS frame (the last few, fresh) with a valid checksum, any counter, and in byte 18 bits 0-3
+// The copy is a recent real MDPS frame (the last few, fresh; only the last one once a real frame was forwarded), its counter
+// included, with a valid checksum, and in byte 18 bits 0-3
 // (MDPS_ADASAciActvSta_Lv2) one of the camera's last requests. Anything else would show the camera an MDPS that is not there.
 static bool hyundai_canfd_mdps_copy_violation(const CANPacket_t *msg) {
   bool violation = (safety.hyundai_mdps_rx_count == 0U) || (safety.hyundai_mdps_tx_since_rx >= HYUNDAI_MDPS_MAX_COPIES_PER_RX) ||
@@ -139,7 +156,7 @@ static bool hyundai_canfd_mdps_copy_violation(const CANPacket_t *msg) {
     bool real_frame = false;
     for (uint32_t j = 0U; j < safety.hyundai_mdps_rx_count; j++) {
       bool same = true;
-      for (uint32_t i = 3U; i < HYUNDAI_MDPS_LEN; i++) {
+      for (uint32_t i = 2U; i < HYUNDAI_MDPS_LEN; i++) {
         const uint8_t mask = (i == 18U) ? 0xF0U : 0xFFU;
         same = same && ((msg->data[i] & mask) == (safety.hyundai_mdps_rx[j][i] & mask));
       }
@@ -315,9 +332,7 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *msg) {
       tx = false;
     } else if ((msg->data[3] >> 4) == HYUNDAI_MDPS_LV2_ACTIVE) {
       // openpilot is steering: the real MDPS is about to report ACTIVE, so keep it from the camera even if copies lapse
-      safety.hyundai_op_lfa_active = HYUNDAI_OP_LFA_ACTIVE_FRAMES;
-    } else {
-      safety.hyundai_op_lfa_active = 0U;  // openpilot is not steering: the real MDPS stays benign
+      safety.hyundai_op_lfa_active = HYUNDAI_OP_LFA_ACTIVE_FRAMES;  // aged out by real MDPS frames only, never cleared here
     }
   }
 
@@ -592,24 +607,11 @@ static safety_config hyundai_canfd_init(uint16_t param) {
   return ret;
 }
 
-// In angle mode the real MDPS 0xEA is kept from the camera while openpilot is mirroring, so during steering the camera sees
-// only the copies (Lv2 = its own request, not openpilot's). The copy carries the real frame's own counter, so the camera's
-// 0xEA counter is continuous whether it reads a copy or the real frame. The block is released — the real MDPS forwarded —
-// only when every reason to hide it is gone:
-//   - openpilot's copies have stopped for HYUNDAI_MDPS_FWD_UNBLOCK_FRAMES real frames (an accepted copy resets the count), and
-//   - the last real MDPS was not ACTIVE (a crash mid-steer holds the block until the EPS releases and Lv2 falls to 1), and
-//   - openpilot has not requested a steer within HYUNDAI_OP_LFA_ACTIVE_FRAMES real frames (closes the one-frame leak at a
-//     1->2 transition, where the stored real Lv2 still lags at 1).
-// This is a bounded fallback — only benign (Lv2 != ACTIVE) real frames ever reach the camera — rather than the permanent gap
-// a whole-mode block gives on a controller stall or crash (pandad, not the controller, sends the panda heartbeat, so a
-// controller crash alone leaves the panda in angle mode and does not open the relay). The fwd hook sees no payload, so the
-// forwarded frame is one real MDPS frame behind these state updates; the Lv2 and op-LFA gates are set so no ACTIVE frame
-// slips through that lag (see tests test_*_unblock*).
+// In angle mode the real MDPS 0xEA is kept from the camera while openpilot is mirroring (hyundai_canfd_mdps_blocked): a
+// bounded fallback — only benign (Lv2 != ACTIVE) real frames ever reach the camera — rather than the permanent gap a
+// whole-mode block gives on a controller stall or crash (see the copy comment at the top; tests test_mdps_forwarding*).
 static bool hyundai_canfd_fwd_hook(int bus_num, int addr) {
-  const bool mirroring = (safety.hyundai_mdps_rx_since_copy < HYUNDAI_MDPS_FWD_UNBLOCK_FRAMES) ||
-                         (safety.hyundai_mdps_last_lv2 == HYUNDAI_MDPS_LV2_ACTIVE) ||
-                         (safety.hyundai_op_lfa_active > 0U);
-  return (bus_num == 0) && (addr == 0xEA) && safety_setup.hyundai_canfd_angle_steering && mirroring;
+  return (bus_num == 0) && (addr == 0xEA) && safety_setup.hyundai_canfd_angle_steering && hyundai_canfd_mdps_blocked();
 }
 
 static const safety_hooks hyundai_canfd_hooks = {

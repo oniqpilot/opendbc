@@ -76,9 +76,8 @@ class CarController(CarControllerBase):
       self.apply_angle_last = 0.
       self.angle_gain = 0  # raw counts of ANGLE_GAIN_SCALE
       # The MDPS copy carries the real frame's own counter (hyundaicanfd.create_mdps_copy), so the camera's 0xEA counter is
-      # the real MDPS counter — continuous whether the camera reads a copy or (when the copies stop and the panda un-blocks)
-      # the real frame itself. The controller owns no counter state; it mirrors each new real frame while the camera request
-      # is fresh within the panda's own window (aligned, so neither stricter nor looser than the panda). mdps_last_copy_ts
+      # the real MDPS counter whether the camera reads a copy or (when the copies stop and the panda un-blocks) the real frame
+      # itself. The controller owns no counter state and no freshness rule: the panda alone judges each copy. mdps_last_copy_ts
       # avoids re-mirroring a frozen/stale MDPS frame (which would repeat a counter and burn a panda copy slot).
       self.mdps_last_copy_ts = 0
 
@@ -299,17 +298,16 @@ class CarController(CarControllerBase):
       hyundaicanfd.create_angle_car_lfa(self.packer, self.CAN, lat_active),
     ]
 
-    # Mirror each new real MDPS frame to the camera with only the Lv2 nibble set to the camera's own LFA_ALT request; the copy
-    # keeps the real frame's counter, so the camera's 0xEA counter is the real MDPS counter. We mirror while a camera request
-    # is fresh within the panda's own freshness window (MDPS_CAMERA_REQ_FRESH_NANOS, aligned to HYUNDAI_CAMERA_LV2_FRESH_FRAMES)
-    # and the real frame is new (its rx time advanced, so a frozen/stale frame is not re-mirrored, which would repeat a counter
-    # and burn a panda copy slot). Aligning to the panda's window keeps the controller from being stricter than the panda while
-    # the real MDPS is blocked (which would blank the camera, r4 #1) and from being looser (sending copies the panda rejects).
-    # A short MDPS frame (the parser can accept a sub-DBC payload whose checksum/counter pass) is not one we can mirror.
+    # Mirror each new real MDPS frame to the camera with only the Lv2 nibble set to the camera's own (latest) LFA_ALT request;
+    # the copy keeps the real frame's counter. Whether the request is still fresh is the panda's call alone (it counts real
+    # MDPS frames, which the parser's batch timestamps cannot reproduce): a second, controller-side judge would drop copies
+    # the panda accepts while it blocks the real MDPS. A copy the panda refuses never reaches the camera. The real frame must be
+    # new (its rx time advanced), so a frozen/stale frame is not re-mirrored, which would repeat a counter and burn a panda
+    # copy slot. A short MDPS frame (the parser can accept a sub-DBC payload whose checksum/counter pass) is not one we can
+    # mirror.
     camera_req = len(CS.camera_lfa_alt_dat) >= 4
-    fresh = 0 <= (CS.mdps_ts - CS.camera_lfa_alt_ts) < hyundaicanfd.MDPS_CAMERA_REQ_FRESH_NANOS
     new_frame = CS.mdps_ts != self.mdps_last_copy_ts
-    if len(CS.mdps_dat) == hyundaicanfd.MDPS_LEN and camera_req and fresh and new_frame:
+    if len(CS.mdps_dat) == hyundaicanfd.MDPS_LEN and camera_req and new_frame:
       self.mdps_last_copy_ts = CS.mdps_ts
       msgs.append(hyundaicanfd.create_mdps_copy(self.CAN, CS.mdps_dat, CS.camera_lfa_alt_dat[3] >> 4))
     return msgs

@@ -56,12 +56,10 @@ class CarState(CarStateBase):
     self.buttons_counter = 0
 
     # angle control: the last real MDPS frame and the camera's own LFA_ALT request, for the MDPS copy to the camera, plus the
-    # MDPS rx time (mirror each new real frame once; a frozen/stale frame is not re-mirrored) and the camera request's rx time
-    # (mirror only while it is fresh within the panda's window, so the controller is neither stricter nor looser than the panda).
+    # MDPS rx time (mirror each new real frame once; a frozen/stale frame is not re-mirrored).
     self.mdps_dat = b""
     self.camera_lfa_alt_dat = b""
     self.mdps_ts = 0
-    self.camera_lfa_alt_ts = 0
 
     self.cruise_info = {}
 
@@ -258,13 +256,12 @@ class CarState(CarStateBase):
     if self.CP.flags & HyundaiFlags.ANGLE_CONTROL:
       # raw frames for the MDPS copy to the camera (plus the MDPS rx time, to mirror each new frame once); LFA_ALT is
       # registered at nan frequency (see get_can_parsers_canfd) so a missing/stale camera request never invalidates
-      # CarState.canValid — the copy just stops.
+      # CarState.canValid — the panda refuses a copy on a stale request.
       mdps_state = cp.message_states[0xEA]
       camera_lfa_alt_state = cp_cam.message_states[0xCB]
       self.mdps_dat = mdps_state.dat
       self.camera_lfa_alt_dat = camera_lfa_alt_state.dat
       self.mdps_ts = mdps_state.timestamps[-1] if mdps_state.timestamps else 0
-      self.camera_lfa_alt_ts = camera_lfa_alt_state.timestamps[-1] if camera_lfa_alt_state.timestamps else 0
 
     # TODO: alt signal usage may be described by cp.vl['BLINKERS']['USE_ALT_LAMP']
     left_blinker_sig, right_blinker_sig = "LEFT_LAMP", "RIGHT_LAMP"
