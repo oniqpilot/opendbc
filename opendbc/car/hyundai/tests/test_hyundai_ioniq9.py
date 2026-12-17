@@ -409,6 +409,49 @@ class TestIoniq9CarState(unittest.TestCase):
     cs, _ = bench.step(10)
     assert cs.canValid and bench.CI.CS.camera_lfa_alt_dat
 
+  def test_long_cruise_available_needs_the_camera_main(self):
+    # openpilot longitudinal: the panda allows controls only while the camera's MAIN is on (hyundai_canfd.h), so cruise is
+    # available only then, and while the TCS allows ACC
+    bench = Bench(alpha_long=True)
+    for main, acc_enable, available in ((0, 0, False), (1, 0, True), (1, 1, False), (0, 0, False), (1, 0, True)):
+      bench.cam_values['SCC_CONTROL']['MainMode_ACC'] = main
+      bench.values['TCS']['ACCEnable'] = acc_enable
+      cs, _ = bench.step(5)
+      assert cs.cruiseState.available == available, (main, acc_enable)
+      assert cs.canValid
+
+  def test_stock_long_cruise_available_ignores_the_camera_main(self):
+    # with the camera's own longitudinal its SCC is the cruise state; availability stays the TCS's
+    bench = Bench()
+    bench.cam_values['SCC_CONTROL']['MainMode_ACC'] = 0
+    cs, _ = bench.step(5)
+    assert cs.cruiseState.available
+
+  def test_long_needs_a_live_camera_scc(self):
+    # the camera's SCC_CONTROL gates longitudinal: missing from startup or dropping out invalidates the CAN state, so a
+    # stale MAIN can never keep cruise available
+    bench = Bench(alpha_long=True)
+    del bench.cam_values['SCC_CONTROL']
+    cs, _ = bench.step(200)
+    assert not cs.canValid
+    bench = Bench(alpha_long=True)
+    bench.cam_values['SCC_CONTROL']['MainMode_ACC'] = 1
+    cs, _ = bench.step(200)
+    assert cs.canValid and cs.cruiseState.available
+    del bench.cam_values['SCC_CONTROL']
+    cs, _ = bench.step(50)
+    assert not cs.canValid
+    bench.cam_values['SCC_CONTROL'] = {'ACCMode': 0, 'VSetDis': 0, 'MainMode_ACC': 1}
+    cs, _ = bench.step(10)
+    assert cs.canValid and cs.cruiseState.available
+    # two frames and silence: its 50 Hz is known from the start, not learned from the frames it never sent
+    bench = Bench(alpha_long=True)
+    bench.cam_values['SCC_CONTROL']['MainMode_ACC'] = 1
+    bench.step(2)
+    del bench.cam_values['SCC_CONTROL']
+    cs, _ = bench.step(50)
+    assert not cs.canValid
+
 
 class TestIoniq9Radar(unittest.TestCase):
   def test_front_tracks(self):

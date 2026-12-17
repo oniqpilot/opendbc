@@ -282,6 +282,11 @@ class CarState(CarStateBase):
     # cruise state
     # CAN FD cars enable on main button press, set available if no TCS faults preventing engagement
     ret.cruiseState.available = cp.vl["TCS"]["ACCEnable"] == 0
+    if self.CP.openpilotLongitudinalControl and self.CP.flags & HyundaiFlags.ANGLE_CONTROL:
+      # the camera keeps its own SCC and MAIN: it boots with MAIN off and turns it on at the driver's MAIN press. The panda
+      # allows controls only while the camera's MAIN is on (hyundai_canfd.h), so cruise is available only then (registered
+      # at its rate: a missing or stale camera SCC_CONTROL invalidates canValid)
+      ret.cruiseState.available = ret.cruiseState.available and cp_cam.vl["SCC_CONTROL"]["MainMode_ACC"] == 1
     if self.CP.openpilotLongitudinalControl:
       # These are not used for engage/disengage since openpilot keeps track of state using the buttons
       ret.cruiseState.enabled = cp.vl["TCS"]["ACC_REQ"] == 1
@@ -335,6 +340,8 @@ class CarState(CarStateBase):
       # (message_states[0xCB].dat); nan frequency marks it ignore_alive so a missing/stale camera request never
       # invalidates CarState.canValid.
       cam_msgs += [("LFA_ALT", float("nan"))]
+      if CP.openpilotLongitudinalControl:
+        cam_msgs += [("SCC_CONTROL", 50)]  # the camera's own SCC: its MAIN gates openpilot longitudinal
     return {
       Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], msgs, CanBus(CP).ECAN),
       Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], cam_msgs, CanBus(CP).CAM),

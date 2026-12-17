@@ -63,6 +63,7 @@ class Loop:
     self.cs = None
     self.follow_angle = True  # the MDPS reaches each commanded angle by the next frame
     self.bench.values['MDPS']['MDPS_ADASAciActvSta_Lv2'] = 1  # INACTIVE; follows the accepted LFA_ALT request
+    self.bench.cam_values['SCC_CONTROL']['MainMode_ACC'] = 1  # the driver pressed MAIN: with openpilot long it gates controls
     self.camera = []  # the MDPS frames the camera receives, in order: ('real', dat) forwarded or ('copy', dat) from openpilot
 
   def rx(self, dt=DT, cam_delay=None):
@@ -122,6 +123,26 @@ class Loop:
     self.bench.cam_values['SCC_CONTROL']['ACCMode'] = 1
     self.step()
     assert self.lib.get_controls_allowed()
+
+
+class TestIoniq9LongitudinalCameraMain(unittest.TestCase):
+  def test_set_needs_the_camera_main(self):
+    # the camera boots with MAIN off: SET engages nothing (panda) and cruise is not available (openpilot's no-entry) until the
+    # driver's MAIN press turns the camera's MAIN on
+    loop = Loop(alpha_long=True)
+    loop.bench.cam_values['SCC_CONTROL']['MainMode_ACC'] = 0
+    loop.set_speed(10.)
+    for _ in range(10):
+      loop.step()
+    assert not loop.cs.cruiseState.available
+    for button in (Buttons.SET_DECEL, Buttons.SET_DECEL, Buttons.NONE):
+      loop.bench.values['CRUISE_BUTTONS']['CRUISE_BUTTONS'] = button
+      loop.step()
+    assert not loop.lib.get_controls_allowed()
+    loop.bench.cam_values['SCC_CONTROL']['MainMode_ACC'] = 1
+    loop.step()
+    assert loop.cs.cruiseState.available
+    loop.engage()
 
 
 def only(sends, addr):
@@ -359,6 +380,18 @@ class TestIoniq9Longitudinal(unittest.TestCase):
     sends = self.loop.step(enabled=True, long_active=True) + self.loop.step(enabled=True, long_active=True)
     assert {(a, b) for a, b, _, _ in sends} == {(LFA_ALT, E), (LFA, E), (LFAHDA_CLUSTER, E), (SCC_CONTROL, E), (MDPS, CAM)}
     assert all(allowed for *_, allowed in sends)
+
+  def test_camera_main_off_exits(self):
+    # the driver switches MAIN off while engaged: the panda exits on the camera's frame and cruise is no longer available
+    # (openpilot disengages on it); our next SCC_CONTROL, disengaged, is accepted
+    self.drive(20, 0.5)
+    self.loop.bench.cam_values['SCC_CONTROL'].update({'MainMode_ACC': 0, 'ACCMode': 0})
+    self.loop.step(enabled=True, long_active=True, lat_active=True, angle=12.5, accel=0.5)
+    assert not self.loop.lib.get_controls_allowed()
+    assert not self.loop.cs.cruiseState.available
+    sends = self.loop.step() + self.loop.step()  # SCC_CONTROL goes out every second frame
+    assert only(sends, SCC_CONTROL)[3]
+    assert scc_accel(only(sends, SCC_CONTROL)[2]) == (0, 0)
 
   def test_camera_fca_not_replaced(self):
     # no "AEB off" ADRV_0x160: the panda forwards the camera's own frame (its FCA / AEB), engaged or not
