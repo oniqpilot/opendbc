@@ -74,7 +74,7 @@ class CarController(CarControllerBase):
     if self.angle_control:
       self.VM = VehicleModel(get_safety_CP())
       self.apply_angle_last = 0.
-      self.angle_gain = 0.
+      self.angle_gain = 0  # raw counts of ANGLE_GAIN_SCALE
 
   def update(self, CC, CS, now_nanos):
     actuators = CC.actuators
@@ -276,17 +276,19 @@ class CarController(CarControllerBase):
     self.apply_angle_last = apply_steer_angle_limits_vm(CC.actuators.steeringAngleDeg, self.apply_angle_last, CS.out.vEgoRaw,
                                                         CS.out.steeringAngleDeg, lat_active, self.params, self.VM)
 
-    # torque reduction gain: 0 when not steering; starts at ANGLE_GAIN_MIN, ramps to ANGLE_GAIN_MAX, back down while the driver steers
+    # torque reduction gain, in whole raw counts: 0 when not steering; starts at ANGLE_GAIN_MIN, ramps to ANGLE_GAIN_MAX,
+    # back down while the driver steers
     if not lat_active:
-      self.angle_gain = 0.
-    elif self.angle_gain == 0.:
+      self.angle_gain = 0
+    elif self.angle_gain == 0:
       self.angle_gain = self.params.ANGLE_GAIN_MIN
     else:
       target = self.params.ANGLE_GAIN_MIN if CS.out.steeringPressed else self.params.ANGLE_GAIN_MAX
-      self.angle_gain = float(np.clip(target, self.angle_gain - self.params.ANGLE_GAIN_STEP_DOWN,
-                                      self.angle_gain + self.params.ANGLE_GAIN_STEP_UP))
+      self.angle_gain = min(max(target, self.angle_gain - self.params.ANGLE_GAIN_STEP_DOWN),
+                            self.angle_gain + self.params.ANGLE_GAIN_STEP_UP)
 
     return [
-      hyundaicanfd.create_angle_steering(self.packer, self.CAN, lat_active, self.apply_angle_last, self.angle_gain),
+      hyundaicanfd.create_angle_steering(self.packer, self.CAN, lat_active, self.apply_angle_last,
+                                         self.angle_gain * self.params.ANGLE_GAIN_SCALE),
       hyundaicanfd.create_angle_car_lfa(self.packer, self.CAN, lat_active),
     ]

@@ -26,14 +26,16 @@ class CarControllerParams:
     # 1.1 was the oniqpilot fork's highest low-speed rate on the car.
     MAX_ANGLE_RATE=1.1,
   )
-  # ADAS_ACIAnglTqRedcGainVal while steering (the panda allows up to 1.0, raw 250, and 0 when not steering).
-  # The fork drove with 1.0, starting each engagement and each driver override at 0.1.
-  ANGLE_GAIN_MAX = 1.0
-  ANGLE_GAIN_MIN = 0.1
-  ANGLE_GAIN_STEP_UP = 0.018  # per frame: 0.1 -> 1.0 in 0.5 s
-  # per frame while the driver steers: 1.0 -> 0.1 in 0.12 s. The fork dropped 20 raw (0.08) per frame on steeringPressed
-  # and the MDPS took it without fault (steps up to 43 raw in its drives); giving way fast is the safe direction.
-  ANGLE_GAIN_STEP_DOWN = 0.08
+  # ADAS_ACIAnglTqRedcGainVal while steering, in raw CAN counts of 0.004 (the panda allows up to 250 = 1.0, and 0 when
+  # not steering). The controller ramps in whole counts, so a step on the wire is exactly the step here.
+  # The fork drove with 250, starting each engagement and each driver override at 25.
+  ANGLE_GAIN_SCALE = 0.004
+  ANGLE_GAIN_MAX = 250
+  ANGLE_GAIN_MIN = 25
+  ANGLE_GAIN_STEP_UP = 4  # per frame: 25 -> 250 in 57 frames (0.57 s)
+  # per frame while the driver steers: 250 -> 25 in 12 frames (0.12 s). The fork dropped 20 counts per frame on
+  # steeringPressed and the MDPS took it without fault (steps up to 43 in its drives); giving way fast is the safe direction.
+  ANGLE_GAIN_STEP_DOWN = 20
 
   def __init__(self, CP):
     self.STEER_DELTA_UP = 3

@@ -9,6 +9,7 @@ import unittest
 
 import numpy as np
 
+from opendbc.can.packer import CANPacker
 from opendbc.car import structs
 from opendbc.car.hyundai.carcontroller import get_safety_CP
 from opendbc.car.hyundai.hyundaicanfd import hkg_can_fd_checksum
@@ -19,7 +20,6 @@ from opendbc.car.vehicle_model import VehicleModel
 from opendbc.safety.tests.libsafety import libsafety_py
 
 LFA_ALT, LFA, LFAHDA_CLUSTER, CRUISE_BUTTONS, SCC_CONTROL, ADRV_0x160 = 0xCB, 0x12A, 0x1E0, 0x1CF, 0x1A0, 0x160
-GAIN_RAW = 0.004  # ADAS_ACIAnglTqRedcGainVal per bit
 
 
 def s14(v: int) -> int:
@@ -194,10 +194,10 @@ class TestIoniq9AngleSteering(unittest.TestCase):
   def test_gain(self):
     loop = self.loop
     loop.engage()
-    gains = [lfa_alt_fields(only(loop.step(enabled=True, lat_active=True), LFA_ALT)[2])['gain'] for _ in range(60)]
-    assert gains[0] == round(CarControllerParams.ANGLE_GAIN_MIN / GAIN_RAW)  # 25
+    gains = [lfa_alt_fields(only(loop.step(enabled=True, lat_active=True), LFA_ALT)[2])['gain'] for _ in range(70)]
+    assert gains[0] == CarControllerParams.ANGLE_GAIN_MIN == 25
     assert all(0 < b - a <= 5 for a, b in zip(gains, gains[1:], strict=False) if a < 250)
-    assert gains[-1] == 250 == round(CarControllerParams.ANGLE_GAIN_MAX / GAIN_RAW)  # the panda's ceiling
+    assert gains[-1] == 250 == CarControllerParams.ANGLE_GAIN_MAX  # the panda's ceiling
     # the driver steers: gives way fast, as the fork drove (20 raw a frame on steeringPressed, which the MDPS took
     # without fault), down to the minimum and never to 0 while steering. steeringPressed itself lags the torque by
     # its 5-frame debounce, so the drop starts on the 6th frame.
@@ -207,12 +207,12 @@ class TestIoniq9AngleSteering(unittest.TestCase):
     assert all(0 <= a - b <= 20 for a, b in zip(gains, gains[1:], strict=False)), gains  # never up, never a jump
     first_drop = next(i for i, g in enumerate(gains) if g < 250)
     assert first_drop <= 6 and gains.index(25) - first_drop <= 11, gains  # 250 -> 25 in 12 frames (0.12 s)
-    # the driver lets go: climbs back at the engagement rate (ANGLE_GAIN_STEP_UP, 0.5 s to full)
+    # the driver lets go: climbs back at the engagement rate (ANGLE_GAIN_STEP_UP, 4 counts: 0.57 s to full)
     loop.bench.values['MDPS']['MDPS_StrTqSnsrVal'] = 0
-    gains = [lfa_alt_fields(only(loop.step(enabled=True, lat_active=True), LFA_ALT)[2])['gain'] for _ in range(60)]
+    gains = [lfa_alt_fields(only(loop.step(enabled=True, lat_active=True), LFA_ALT)[2])['gain'] for _ in range(70)]
     assert all(0 <= b - a <= 5 for a, b in zip(gains, gains[1:], strict=False)), gains
     steps = (CarControllerParams.ANGLE_GAIN_MAX - CarControllerParams.ANGLE_GAIN_MIN) / CarControllerParams.ANGLE_GAIN_STEP_UP
-    assert sum(25 < g < 250 for g in gains) >= math.floor(steps) - 1 and gains[-1] == 250, gains  # about 50 frames
+    assert sum(25 < g < 250 for g in gains) >= math.floor(steps) - 1 and gains[-1] == 250, gains  # about 56 frames
     # not steering: 0 at once
     assert lfa_alt_fields(only(loop.step(enabled=True), LFA_ALT)[2])['gain'] == 0
 
@@ -227,6 +227,33 @@ class TestIoniq9AngleSteering(unittest.TestCase):
       loop.step(enabled=True, lat_active=True)
     gains = [lfa_alt_fields(only(loop.step(enabled=True, lat_active=True), LFA_ALT)[2])['gain'] for _ in range(10)]
     assert all(b < a or b == 25 for a, b in zip(gains, gains[1:], strict=False)) and gains[-1] == 25, gains
+
+  def test_gain_step_whatever_the_climb(self):
+    # review r1 B1: the step limit holds on the wire, in raw counts, wherever in the climb the driver takes over. With a
+    # float gain, a press after 7 or 9 climbing frames sent 75 -> 54 (21 counts) through the packer's rounding.
+    for climbing in range(1, 70):
+      loop = Loop()
+      loop.set_speed(10.)
+      for _ in range(10):
+        loop.step()
+      loop.engage()
+      sends = [loop.step(enabled=True, lat_active=True) for _ in range(climbing)]
+      loop.bench.values['MDPS']['MDPS_StrTqSnsrVal'] = 400
+      sends += [loop.step(enabled=True, lat_active=True) for _ in range(20)]
+      frames = [only(s, LFA_ALT) for s in sends]
+      assert all(f[3] for f in frames), climbing  # the panda takes every frame
+      gains = [lfa_alt_fields(f[2])['gain'] for f in frames]
+      steps = [b - a for a, b in zip(gains, gains[1:], strict=False)]
+      assert all(-CarControllerParams.ANGLE_GAIN_STEP_DOWN <= d <= CarControllerParams.ANGLE_GAIN_STEP_UP for d in steps), \
+        (climbing, gains)
+      assert CarControllerParams.ANGLE_GAIN_STEP_DOWN == 20 and gains[-1] == 25, (climbing, gains)  # the fork's 20 counts
+
+  def test_gain_counts_reach_the_wire(self):
+    # the controller's whole counts are the counts on the wire: the packer's scaling never rounds one to its neighbour
+    packer = CANPacker('hyundai_canfd_generated')
+    for raw in range(251):
+      dat = packer.make_can_msg('LFA_ALT', 0, {'ADAS_ACIAnglTqRedcGainVal': raw * CarControllerParams.ANGLE_GAIN_SCALE})[1]
+      assert lfa_alt_fields(dat)['gain'] == raw
 
   def test_lfa_state(self):
     self.loop.engage()
@@ -503,7 +530,7 @@ class TestIoniq9AngleSteeringRefused(unittest.TestCase):
     self.loop.engage()
     original = CarControllerParams.ANGLE_GAIN_MAX, CarControllerParams.ANGLE_GAIN_MIN
     try:
-      CarControllerParams.ANGLE_GAIN_MAX = CarControllerParams.ANGLE_GAIN_MIN = 251 * GAIN_RAW
+      CarControllerParams.ANGLE_GAIN_MAX = CarControllerParams.ANGLE_GAIN_MIN = 251
       assert self.refused_lfa_alt(enabled=True, lat_active=True, angle=12.5)
     finally:
       CarControllerParams.ANGLE_GAIN_MAX, CarControllerParams.ANGLE_GAIN_MIN = original
