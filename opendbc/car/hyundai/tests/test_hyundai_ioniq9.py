@@ -391,7 +391,7 @@ class TestIoniq9CarState(unittest.TestCase):
 
   def test_camera_request_never_gates_canvalid(self):
     # LFA_ALT (0xCB) is the camera's own request, mirrored into the MDPS copy. It must not be a required input for
-    # CarState.canValid: if it is absent or drops out the copy just stops and the panda forwards the real MDPS.
+    # CarState.canValid: if it is absent or drops out the copy just stops (the camera gets a gap, not a fault frame).
     # never seen: absent from startup must not invalidate the camera bus (the strongest check — an aliveness-gating
     # registration would fail here immediately)
     bench = Bench()

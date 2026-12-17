@@ -55,9 +55,13 @@ class CarState(CarStateBase):
     self.is_metric = False
     self.buttons_counter = 0
 
-    # angle control: the last real MDPS frame and the camera's own LFA_ALT request, for the MDPS copy to the camera
+    # angle control: the last real MDPS frame and the camera's own LFA_ALT request, with their rx times, for the MDPS copy
+    # to the camera. The rx times gate the copy on data (the camera request is recent relative to the MDPS frame) rather
+    # than on a controller-side frame counter, so there is no clock that can drift out of step with the panda's check.
     self.mdps_dat = b""
     self.camera_lfa_alt_dat = b""
+    self.mdps_ts = 0
+    self.camera_lfa_alt_ts = 0
 
     self.cruise_info = {}
 
@@ -252,10 +256,14 @@ class CarState(CarStateBase):
     ret.steeringPressed = self.update_steering_pressed(abs(ret.steeringTorque) > self.params.STEER_THRESHOLD, 5)
     ret.steerFaultTemporary = cp.vl["MDPS"]["MDPS_LkaFailSta"] != 0
     if self.CP.flags & HyundaiFlags.ANGLE_CONTROL:
-      # raw frames for the MDPS copy to the camera; LFA_ALT is registered at nan frequency (see get_can_parsers_canfd) so a
-      # missing/stale camera request never invalidates CarState.canValid — the copy just stops and the panda forwards the real MDPS
-      self.mdps_dat = cp.message_states[0xEA].dat
-      self.camera_lfa_alt_dat = cp_cam.message_states[0xCB].dat
+      # raw frames (and their rx times) for the MDPS copy to the camera; LFA_ALT is registered at nan frequency (see
+      # get_can_parsers_canfd) so a missing/stale camera request never invalidates CarState.canValid — the copy just stops.
+      mdps_state = cp.message_states[0xEA]
+      cam_lfa_alt_state = cp_cam.message_states[0xCB]
+      self.mdps_dat = mdps_state.dat
+      self.camera_lfa_alt_dat = cam_lfa_alt_state.dat
+      self.mdps_ts = mdps_state.timestamps[-1] if mdps_state.timestamps else 0
+      self.camera_lfa_alt_ts = cam_lfa_alt_state.timestamps[-1] if cam_lfa_alt_state.timestamps else 0
 
     # TODO: alt signal usage may be described by cp.vl['BLINKERS']['USE_ALT_LAMP']
     left_blinker_sig, right_blinker_sig = "LEFT_LAMP", "RIGHT_LAMP"

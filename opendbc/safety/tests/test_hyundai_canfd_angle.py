@@ -57,7 +57,7 @@ class TestHyundaiCanfdAngleSteeringBase(hyundai_common.HyundaiButtonBase, common
 
   TX_MSGS = [[0x12A, 0], [0x1A0, 0], [0x1CF, 2], [0x1E0, 0], [0x160, 0], [0xCB, 0], [0xEA, 2]]
   RELAY_MALFUNCTION_ADDRS = {0: (0x12A, 0x1E0, 0xCB)}  # LFA, LFAHDA_CLUSTER, LFA_ALT
-  FWD_BLACKLISTED_ADDRS = {2: [0x12A, 0x1E0, 0xCB]}
+  FWD_BLACKLISTED_ADDRS = {0: [0xEA], 2: [0x12A, 0x1E0, 0xCB]}  # 0xEA: real MDPS never reaches the camera in angle mode
 
   STANDSTILL_THRESHOLD = 12  # 0.375 kph
   PT_BUS = 0
@@ -314,8 +314,8 @@ class TestHyundaiCanfdAngleSteeringBase(hyundai_common.HyundaiButtonBase, common
 
   # *** MDPS copy to the camera (0xEA on bus 2) ***
   # The camera faulted (FCA / LCA / DAS) seeing the MDPS report angle control for openpilot's request. It gets the real MDPS
-  # frame with MDPS_ADASAciActvSta_Lv2 (byte 18 bits 0-3) its own LFA_ALT request, and the real one only when openpilot
-  # stops sending.
+  # frame with MDPS_ADASAciActvSta_Lv2 (byte 18 bits 0-3) its own LFA_ALT request; the panda blocks the real MDPS 0xEA from
+  # the camera for the whole angle mode (hyundai_canfd_fwd_hook), so openpilot's copies are the camera's only 0xEA stream.
 
   def test_rx_reads_only_signal_bits(self):
     # the copy must equal a real MDPS frame in every bit, so the safety keeps whole real MDPS frames (hyundai_mdps_rx);
@@ -427,30 +427,29 @@ class TestHyundaiCanfdAngleSteeringBase(hyundai_common.HyundaiButtonBase, common
         self.assertEqual(lv2 in allowed, self._tx(self._copy(real, lv2)), f"{requests=} {lv2=}")
 
   def test_mdps_forwarding(self):
-    # the real MDPS reaches the camera until openpilot sends a copy, and again 3 real frames after the last copy
+    # the real MDPS never reaches the camera in angle mode: blocked from the start, whether or not openpilot sends a copy,
+    # so a real frame is never interleaved with the copies. Neighbouring addresses and the camera's own 0xEA still forward.
     self._camera_lfa_alt(1)
     real = self._real_mdps()
-    self.assertTrue(self._camera_gets_real_mdps())
-    self.assertFalse(self._tx(self._copy(real, 2)))
-    self.assertTrue(self._camera_gets_real_mdps())  # a refused copy blocks nothing
+    self.assertFalse(self._camera_gets_real_mdps())  # blocked before any copy
     self.assertTrue(self._tx(self._copy(real, 1)))
-    for _ in range(3):
-      self.assertFalse(self._camera_gets_real_mdps())  # the panda decides forwarding before the RX hook
-      self.assertEqual(0, self.safety.safety_fwd_hook(2, 0xEA))
-      self.assertEqual(2, self.safety.safety_fwd_hook(0, 0xEB))
+    for _ in range(5):
+      self.assertFalse(self._camera_gets_real_mdps())  # still blocked, copy or not
+      self.assertEqual(0, self.safety.safety_fwd_hook(2, 0xEA))  # the camera's own 0xEA still reaches the MDPS bus
+      self.assertEqual(2, self.safety.safety_fwd_hook(0, 0xEB))  # a neighbouring address forwards as usual
       real = self._real_mdps()
-    self.assertTrue(self._camera_gets_real_mdps())
-    self.assertTrue(self._tx(self._copy(real, 1)))
     self.assertFalse(self._camera_gets_real_mdps())
 
   def test_mdps_copy_reset_by_init(self):
+    # init clears the copy state (camera request and real-frame history): a copy is refused until both are seen again. The
+    # real MDPS stays blocked from the camera across init — the fwd hook blocks it for the whole angle mode.
     self._camera_lfa_alt(1)
     real = self._real_mdps()
     self.assertTrue(self._tx(self._copy(real, 1)))
     self.assertFalse(self._camera_gets_real_mdps())
     self._reset_safety_hooks()
-    self.assertTrue(self._camera_gets_real_mdps())
-    self.assertFalse(self._tx(self._copy(real, 1)))
+    self.assertFalse(self._camera_gets_real_mdps())  # still blocked after init
+    self.assertFalse(self._tx(self._copy(real, 1)))  # state cleared: refused until the camera request and a real frame return
 
   def test_mdps_copy_lapsed_request_not_revived(self):
     # a camera request that went stale (10 real MDPS frames with no LFA_ALT) must not be made eligible again by the next
@@ -476,7 +475,7 @@ class TestHyundaiCanfdAngleSteeringLong(hyundai_common.HyundaiLongitudinalBase, 
   SAFETY_PARAM = HyundaiSafetyFlags.EV_GAS | HyundaiSafetyFlags.CAMERA_SCC | HyundaiSafetyFlags.LONG | ANGLE_STEERING
 
   RELAY_MALFUNCTION_ADDRS = {0: (0x12A, 0x1E0, 0x1A0, 0x160, 0xCB)}
-  FWD_BLACKLISTED_ADDRS = {2: [0x12A, 0x1E0, 0x1A0, 0x160, 0xCB]}
+  FWD_BLACKLISTED_ADDRS = {0: [0xEA], 2: [0x12A, 0x1E0, 0x1A0, 0x160, 0xCB]}  # 0xEA: real MDPS never reaches the camera
 
   DISABLED_ECU_UDS_MSG = (0x7D0, 0)
 

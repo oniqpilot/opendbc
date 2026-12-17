@@ -5,7 +5,10 @@ from opendbc.car.crc import CRC16_XMODEM
 from opendbc.car.hyundai.values import HyundaiFlags
 
 MDPS_LEN = 24  # 0xEA DBC length; the parser can accept a shorter payload whose checksum/counter pass, which we must not mirror
-MDPS_FWD_BLOCK_FRAMES = 3  # real MDPS frames the panda stops forwarding 0xEA to the camera after a copy; must match the panda (HYUNDAI_MDPS_FWD_BLOCK_FRAMES)
+# A copy is emitted only when the camera's own LFA_ALT (0xCB) was received within this of the real MDPS frame being mirrored.
+# Tighter than the panda's freshness window (HYUNDAI_CAMERA_LV2_FRESH_FRAMES real frames, ~100 ms at 100 Hz) so the controller
+# never emits a copy the panda would reject on freshness.
+MDPS_CAMERA_REQ_FRESH = 0.05  # s
 
 
 class CanBus(CanBusBase):
@@ -75,9 +78,10 @@ def create_angle_steering(packer, CAN, lat_active, apply_angle, gain):
 
 
 def create_mdps_copy(CAN, mdps_dat: bytes, camera_lv2: int, counter: int) -> CanData:
-  # MDPS (0xEA) to the camera, which then reads the MDPS from openpilot only (the panda stops forwarding the real one): the
-  # real frame, unrepacked, with MDPS_ADASAciActvSta_Lv2 (byte 18 bits 0-3) set to the camera's own LFA_ALT request. Seeing
-  # the MDPS report angle control it did not request (openpilot's), the camera latched FCA, LCA and DAS faults (2026-12-17).
+  # MDPS (0xEA) to the camera, which reads the MDPS from openpilot only (the panda blocks the real one for the whole angle
+  # mode): the real frame, unrepacked, with MDPS_ADASAciActvSta_Lv2 (byte 18 bits 0-3) set to the camera's own LFA_ALT
+  # request and the counter (byte 2) owned by the controller. Seeing the MDPS report angle control it did not request
+  # (openpilot's), the camera latched FCA, LCA and DAS faults (2026-12-17).
   dat = bytearray(mdps_dat)
   dat[2] = counter & 0xFF
   dat[18] = (dat[18] & 0xF0) | (camera_lv2 & 0xF)

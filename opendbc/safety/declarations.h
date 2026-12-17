@@ -338,7 +338,6 @@ typedef struct {
   uint8_t hyundai_mdps_rx_next;            // next ring slot
   uint8_t hyundai_mdps_rx_count;           // filled ring slots
   uint8_t hyundai_mdps_tx_since_rx;        // copies sent since the last real MDPS frame
-  uint8_t hyundai_mdps_fwd_block;          // real MDPS frames still kept from the camera after the last copy
   uint8_t hyundai_camera_lv2[HYUNDAI_CAMERA_LV2_HISTORY];  // the camera's own LFA_ALT ADAS_ActvACILvl2Sta, ring
   uint8_t hyundai_camera_lv2_next;
   uint8_t hyundai_camera_lv2_count;

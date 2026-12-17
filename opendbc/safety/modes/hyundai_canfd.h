@@ -72,8 +72,9 @@ static uint32_t hyundai_canfd_get_checksum(const CANPacket_t *msg) {
 // Angle steering, MDPS copy to the camera. The camera checks the MDPS's ADASAciActvSta_Lv2 against its own LFA_ALT request:
 // seeing "ACTIVE" for an angle request it never sent (openpilot's), it latched FCA / LCA / DAS faults within 0.54 s (Ioniq 9,
 // 2026-12-17). openpilot sends it the real MDPS frame with only that nibble set to the camera's own request, as the oniqpilot
-// fork did on the car. Counts are in real MDPS frames (100 Hz).
-#define HYUNDAI_MDPS_FWD_BLOCK_FRAMES 3U       // ~30 ms: the camera gets the real MDPS back once openpilot stops sending
+// fork did on the car. The panda blocks the real 0xEA from the camera for the whole mode (hyundai_canfd_fwd_hook), so the
+// camera's 0xEA stream is exclusively openpilot's copies: it never sees a real frame interleaved, and the copy's rolling
+// counter (owned by the controller) is the only counter the camera reads. Counts are in real MDPS frames (100 Hz).
 #define HYUNDAI_MDPS_MAX_COPIES_PER_RX 3U      // copies between two real frames: openpilot catches up after a lag (logs)
 #define HYUNDAI_CAMERA_LV2_FRESH_FRAMES 10U    // ~100 ms without the camera's LFA_ALT: its request is unknown
 
@@ -84,9 +85,6 @@ static void hyundai_canfd_mdps_rx(const CANPacket_t *msg) {
   safety.hyundai_mdps_rx_next = (uint8_t)((safety.hyundai_mdps_rx_next + 1U) % HYUNDAI_MDPS_RX_HISTORY);
   safety.hyundai_mdps_rx_count = safety_min_uint8(safety.hyundai_mdps_rx_count + 1U, (uint8_t)HYUNDAI_MDPS_RX_HISTORY);
   safety.hyundai_mdps_tx_since_rx = 0U;
-  if (safety.hyundai_mdps_fwd_block > 0U) {
-    safety.hyundai_mdps_fwd_block--;
-  }
   if (safety.hyundai_camera_lv2_fresh > 0U) {
     safety.hyundai_camera_lv2_fresh--;
   }
@@ -303,7 +301,6 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *msg) {
     if (hyundai_canfd_mdps_copy_violation(msg)) {
       tx = false;
     } else {
-      safety.hyundai_mdps_fwd_block = HYUNDAI_MDPS_FWD_BLOCK_FRAMES;
       safety.hyundai_mdps_tx_since_rx = safety_min_uint8(safety.hyundai_mdps_tx_since_rx + 1U, 255U);
     }
   }
@@ -406,8 +403,8 @@ static safety_config hyundai_canfd_init(uint16_t param) {
     HYUNDAI_CANFD_SCC_CONTROL_COMMON_TX_MSGS(0, (longitudinal)) \
     {0x160, 0, 16, .check_relay = (longitudinal)}, /* ADRV_0x160 */ \
 
-  // the camera's LFA_ALT is blocked and openpilot's replaces it. The camera gets openpilot's copy of the MDPS, which the
-  // fwd hook keeps the real one from only while openpilot sends it (hyundai_canfd_mdps_copy_violation)
+  // the camera's LFA_ALT is blocked and openpilot's replaces it. The camera gets openpilot's copy of the MDPS (0xEA on bus
+  // 2); the fwd hook blocks the real MDPS 0xEA from the camera for the whole angle mode (hyundai_canfd_fwd_hook)
 #define HYUNDAI_CANFD_LFA_STEERING_CAMERA_SCC_ANGLE_TX_MSGS(longitudinal) \
     HYUNDAI_CANFD_LFA_STEERING_CAMERA_SCC_TX_MSGS(longitudinal) \
     {0xCB, 0, 24, .check_relay = true}, /* LFA_ALT */ \
@@ -569,9 +566,11 @@ static safety_config hyundai_canfd_init(uint16_t param) {
   return ret;
 }
 
-// while openpilot sends the camera its MDPS copy, the real MDPS is not forwarded to it
+// In angle mode the real MDPS 0xEA is never forwarded to the camera: openpilot's copies are the camera's only 0xEA stream,
+// so the camera never sees a real frame interleaved with the copies (which would break the copy's counter continuity).
+// If openpilot stops providing copies the camera gets a gap, not the real Lv2=2 frame that caused the original fault.
 static bool hyundai_canfd_fwd_hook(int bus_num, int addr) {
-  return (bus_num == 0) && (addr == 0xEA) && (safety.hyundai_mdps_fwd_block > 0U);
+  return (bus_num == 0) && (addr == 0xEA) && safety_setup.hyundai_canfd_angle_steering;
 }
 
 static const safety_hooks hyundai_canfd_hooks = {
