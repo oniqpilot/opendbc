@@ -549,6 +549,9 @@ class TestHyundaiCanfdAngleSteering(TestHyundaiCanfdAngleSteeringBase):
   pass
 
 
+CAMERA_SCC_PERIOD_US = 20000  # the camera's SCC_CONTROL, 50 Hz
+
+
 class TestHyundaiCanfdAngleSteeringLong(hyundai_common.HyundaiLongitudinalBase, TestHyundaiCanfdAngleSteeringBase):
 
   SAFETY_PARAM = HyundaiSafetyFlags.EV_GAS | HyundaiSafetyFlags.CAMERA_SCC | HyundaiSafetyFlags.LONG | ANGLE_STEERING
@@ -565,16 +568,38 @@ class TestHyundaiCanfdAngleSteeringLong(hyundai_common.HyundaiLongitudinalBase, 
     # and recent, and the stock tests set controls and steer for many frames); None: the test sends the camera's SCC_CONTROL
     self.camera_main: int | None = 1
     self.camera_scc_packer = common.CANPackerSafety(self.DBC)  # its own counter: our SCC_CONTROL shares the address
+    self.camera_t: int | None = None  # safety clock of the live camera's last frame
+    self.__class__.cnt_angle_cmd = 0  # the commands' clock starts with each test, not where the last test left it
     super().setUp()
 
   def _camera_scc(self, main, acc_mode=0):
     msg = self.camera_scc_packer.make_can_msg_safety("SCC_CONTROL", 2, {"MainMode_ACC": main, "ACCMode": acc_mode})
     return self.safety.safety_rx_hook(msg)
 
+  def _live_camera(self):
+    # a live camera sends every 20 ms: the stock tests move the clock with their commands and set_timer, so the frames the
+    # camera sent meanwhile are delivered first, each on its own time (the check reads the gap from the previous one)
+    if self.camera_main is None:
+      return
+    now = self.safety.microsecond_timer_get()
+    if self.camera_t is not None and self.camera_t <= now:
+      t = self.camera_t + CAMERA_SCC_PERIOD_US
+      while t < now:
+        self.safety.set_timer(t)
+        self._camera_scc(self.camera_main)
+        t += CAMERA_SCC_PERIOD_US
+      self.safety.set_timer(now)
+    self._camera_scc(self.camera_main)
+    self.camera_t = now
+
   def _rx(self, msg):
-    if self.camera_main is not None and msg.bus == self.PT_BUS:
-      self._camera_scc(self.camera_main)
+    if msg.bus == self.PT_BUS:
+      self._live_camera()
     return super()._rx(msg)
+
+  def _tx(self, msg):
+    self._live_camera()
+    return super()._tx(msg)
 
   # these compare the state an RX frame leaves with and without a change to it: no camera frame in between
   def test_rx_checksum(self):
@@ -728,6 +753,29 @@ class TestHyundaiCanfdAngleSteeringLong(hyundai_common.HyundaiLongitudinalBase, 
     self._camera_scc(1)
     self._press_set()
     self.assertTrue(self.safety.get_controls_allowed())
+
+  def test_receive_gap_exits_whichever_frame_ends_it(self):
+    # review r2: after a gap past HYUNDAI_CAMERA_MAIN_MAX_AGE_US with no frames at all, the first frame back exits controls,
+    # the camera's own MAIN-on SCC_CONTROL as well as an MDPS frame; the camera's frame only re-arms MAIN for the next SET
+    max_age_us = 100000
+    self.camera_main = None
+    for first_back in ('camera', 'mdps'):
+      for gap_us, exits in ((max_age_us, False), (max_age_us + 1, True), (150000, True)):
+        self._reset_safety_hooks()
+        self.safety.set_timer(1000)
+        self.assertTrue(self._camera_scc(1))
+        self._press_set()
+        self.assertTrue(self.safety.get_controls_allowed())
+        self.safety.set_timer(1000 + gap_us)
+        if first_back == 'camera':
+          self.assertTrue(self._camera_scc(1))
+        else:
+          self.assertTrue(self._rx(self._angle_meas_msg(0)))
+        self.assertEqual(not exits, self.safety.get_controls_allowed(), (first_back, gap_us))
+        if first_back == 'camera':
+          self.assertTrue(self.safety.get_acc_main_on(), "the late frame re-arms MAIN")
+          self._press_set()
+          self.assertTrue(self.safety.get_controls_allowed(), (first_back, gap_us))
 
   def test_camera_main_is_read_on_bus_2_only(self):
     # our own SCC_CONTROL (MainMode_ACC 1, bus 0) never stands in for the camera's

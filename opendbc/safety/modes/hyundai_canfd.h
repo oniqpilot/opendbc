@@ -138,8 +138,9 @@ static void hyundai_canfd_mdps_rx(const CANPacket_t *msg) {
   }
 }
 
-// Runs on every valid RX frame, before any use of MAIN: the camera's MAIN stands only while its SCC_CONTROL check is valid
-// (an invalid frame does not reach the RX hook, so it cannot clear MAIN itself) and its last valid frame is recent.
+// Runs on every valid RX frame first, before any refresh or use of MAIN: the camera's MAIN stands only while its SCC_CONTROL
+// check is valid (an invalid frame does not reach the RX hook, so it cannot clear MAIN itself) and its last valid frame is
+// recent. The camera's own frame is checked against the previous one's time, so a gap exits controls whichever frame ends it.
 static void hyundai_canfd_camera_main_check(void) {
   bool check_valid = false;
   const safety_config *cfg = &safety_setup.current_safety_config;
@@ -211,12 +212,13 @@ static void hyundai_canfd_rx_hook(const CANPacket_t *msg) {
   const unsigned pt_bus = safety_setup.hyundai_canfd_lka_steer_msg ? 1U : 0U;
   const unsigned int scc_bus = safety_setup.hyundai_camera_scc ? 2U : pt_bus;
 
-  // the camera's own SCC_CONTROL first (it is the MAIN the check reads), then the check, before any frame uses MAIN
+  // the check first, on every frame against the MAIN the frames before left (the camera's SCC_CONTROL too: after a gap its
+  // late frame must not refresh MAIN before the check sees the gap), then the camera's frame may re-arm MAIN, not controls
   if (safety_setup.hyundai_camera_main_gate) {
+    hyundai_canfd_camera_main_check();
     if (msg_matches(msg, 0x1a0U, 2U)) {
       hyundai_canfd_camera_main_rx(msg);
     }
-    hyundai_canfd_camera_main_check();
   }
 
   // driver torque
