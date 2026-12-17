@@ -14,7 +14,7 @@ import numpy as np
 from opendbc.can.packer import CANPacker
 from opendbc.car import structs
 from opendbc.car.can_definitions import CanData
-from opendbc.car import gen_empty_fingerprint
+from opendbc.car import DT_CTRL, gen_empty_fingerprint
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.hyundai.carcontroller import get_safety_CP
 from opendbc.car.hyundai.interface import CarInterface
@@ -582,11 +582,12 @@ class TestIoniq9LowSpeedGate(unittest.TestCase):
       self.loop.step()
     self.loop.engage()
 
-  def drive(self, kph, frames, angle=0.):
-    """To kph at 2.8 m/s^2 (a step would make vEgo's filter overshoot by ~1 km/h), then frames there, openpilot asking to
+  def drive(self, kph, frames, angle=0., accel=2.8):
+    """To kph at accel m/s^2 (a step would make vEgo's filter overshoot by ~1 km/h), then frames there, openpilot asking to
     steer to angle: [(LFA_ALT fields, low_speed_gate)] from the ramp's start, every frame allowed"""
     now = self.loop.bench.values['WHEEL_SPEEDS']['WHL_SpdFLVal']
-    ramp = [now + (kph - now) * i / n for n in [max(1, math.ceil(abs(kph - now) / 0.1))] for i in range(1, n + 1)]
+    step = accel * 3.6 * DT_CTRL  # km/h a frame
+    ramp = [now + (kph - now) * i / n for n in [max(1, math.ceil(abs(kph - now) / step))] for i in range(1, n + 1)]
     out = []
     for v in ramp + [kph] * frames:
       self.loop.set_speed(v * KPH)
@@ -613,14 +614,14 @@ class TestIoniq9LowSpeedGate(unittest.TestCase):
       assert self.loop.CI.CS.low_speed_gate == gate == self.loop.cs.lowSpeedAlert, kph
 
   def test_release(self):
-    # steering at 20 km/h, then below the gate while the model asks for more: the command goes to the measured angle (the
-    # driver holds the wheel at -20) at the usual rate and the gain down 20 a frame to 25 (the lowest the fork steered with),
-    # then level 1 with gain 0, the step every disengagement makes. Nothing after that.
+    # steering at 20 km/h, then slowing gently (0.5 m/s^2) below the gate while the model asks for more: the command goes to
+    # the measured angle (the driver holds the wheel at -20) at the usual rate and the gain down 20 a frame to 25 (the lowest
+    # the fork steered with), then level 1 with gain 0, the step every disengagement makes. Nothing after that.
     steady = self.drive(20, 100, angle=-30.)[-1][0]
     assert (steady['lvl2'], steady['gain'], steady['angle']) == (2, 250, -300)
     self.loop.follow_angle = False
     self.loop.bench.values['MDPS']['MDPS_EstStrAnglVal'] = -20.
-    frames = self.drive(12.5, 100, angle=-60.)
+    frames = self.drive(12.5, 100, angle=-60., accel=0.5)
     first = next(i for i, (_, gate) in enumerate(frames) if gate)
     before, gated = frames[first - 1][0], [f for f, _ in frames[first:]]
     assert all(gate for _, gate in frames[first:])
@@ -635,6 +636,50 @@ class TestIoniq9LowSpeedGate(unittest.TestCase):
     assert all(10 <= b - a <= 11 for a, b in zip(angles, angles[1:], strict=False)), angles  # at the rate limit, not the model
     assert all((f['lvl2'], f['gain'], f['angle']) == (1, 0, -200) for f in gated[len(release):])
     assert steady['gain'] == 250
+
+  def test_deceleration_through_the_floor(self):
+    # review r1 B1/B4: slowing through 13 and 12 km/h at any rate, with latActive as controlsd sends it (from the previous
+    # loop's vEgo, so a frame late): never level 2 at or below minSteerSpeed (12 km/h on this frame's vEgo), level 1 and gain 0
+    # from the first such frame on. Up to 8 m/s^2 the release ends with the gain at 25, the step every disengagement makes;
+    # each ramp step stays within 20 counts or what the speed ceiling asks for that frame's drop in vEgo (225 counts over
+    # 0.7 km/h), never up.
+    floor = self.loop.CP.minSteerSpeed
+    for accel in (0.5, 1., 2., 3.5, 6., 8., 12.):
+      self.setUp()
+      self.drive(20, 100, angle=-30.)
+      last = self.drive(13.2, 0, angle=-30., accel=accel)[-1][0]
+      step = accel * 3.6 * DT_CTRL
+      prev_v, frames = self.loop.cs.vEgo, []
+      start_v, start_gain = prev_v, last['gain'] if last['lvl2'] == 2 else 0
+      assert start_gain > CarControllerParams.ANGLE_GAIN_MIN, (accel, last)  # still steering at 13.2 km/h
+      for i in range(1, int(4 / step) + 1):  # 13.2 -> 9.2 km/h
+        self.loop.set_speed((13.2 - i * step) * KPH)
+        sends = self.loop.step(enabled=True, lat_active=prev_v > floor, angle=-30.)  # controlsd: vEgo <= minSteerSpeed
+        assert all(allowed for *_, allowed in sends), accel
+        prev_v = self.loop.cs.vEgo
+        frames.append((lfa_alt_fields(only(sends, LFA_ALT)[2]), self.loop.cs.vEgo))
+      below = next(i for i, (_, v) in enumerate(frames) if v <= floor)
+      assert all((f['lvl2'], f['gain']) == (1, 0) for f, _ in frames[below:]), (accel, frames[below])
+      steering = [f['gain'] for f, _ in frames[:below] if f['lvl2'] == 2]
+      assert steering and steering == sorted(steering, reverse=True) and min(steering) >= 25, (accel, steering)
+      assert all(f['lvl2'] == 1 for f, _ in frames[len(steering):]), accel  # stopped once, never back
+      vs = [start_v] + [v for _, v in frames[:len(steering)]]
+      for k, (a, b) in enumerate(zip([start_gain] + steering, steering, strict=False)):
+        ceiling_drop = (225 / 0.7) * (vs[k] - vs[k + 1]) / KPH
+        assert a - b <= max(CarControllerParams.ANGLE_GAIN_STEP_DOWN, ceiling_drop + 1), (accel, k, steering)
+      if accel <= 8.:
+        assert steering[-1] == CarControllerParams.ANGLE_GAIN_MIN, (accel, steering)
+
+  def test_speed_jumps_through_the_floor(self):
+    # the speed reading drops past the gate and the floor in one frame (vEgo's filter resets on a jump over 2 m/s) while
+    # controlsd's latActive, a loop late, still says steer: level 1 and gain 0 on that frame, also at exactly 12.0 km/h
+    for kph in (12.0, 11.5):
+      self.setUp()
+      self.drive(20, 100, angle=-30.)
+      self.loop.set_speed(kph * KPH)
+      f = lfa_alt_fields(only(self.loop.step(enabled=True, lat_active=True, angle=-30.), LFA_ALT)[2])
+      assert abs(self.loop.cs.vEgo - kph * KPH) < 1e-6 and self.loop.CI.CS.low_speed_gate, kph
+      assert (f['lvl2'], f['gain']) == (1, 0), (kph, f)
 
   def test_engaged_below_the_gate(self):
     # engaged and crawling: openpilot asks to steer, the controller never does; the camera still gets its copies
@@ -667,7 +712,8 @@ class TestIoniq9LowSpeedGate(unittest.TestCase):
   def test_brake_during_release(self):
     # the brake mid-release: level 1 on that frame (the panda exits controls on it), not the rest of the ramp
     self.drive(20, 100, angle=-30.)
-    self.loop.set_speed(12.5 * KPH)
+    self.drive(13.2, 0, angle=-30., accel=0.5)
+    self.loop.set_speed(12.9 * KPH)
     gains = []
     for _ in range(100):
       f = lfa_alt_fields(only(self.loop.step(enabled=True, lat_active=True, angle=-30.), LFA_ALT)[2])

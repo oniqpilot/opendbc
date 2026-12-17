@@ -36,10 +36,17 @@ class CarControllerParams:
   # per frame while the driver steers: 250 -> 25 in 12 frames (0.12 s). The fork dropped 20 counts per frame on
   # steeringPressed and the MDPS took it without fault (steps up to 43 in its drives); giving way fast is the safe direction.
   ANGLE_GAIN_STEP_DOWN = 20
-  # Angle cars with a minSteerSpeed (the Ioniq 9) do not steer slowly: controlsd stops lateral at minSteerSpeed, abruptly and
-  # without hysteresis, so the port starts first. Below minSteerSpeed + LOW_SPEED_RELEASE_MARGIN the controller tracks the
-  # measured angle and takes the gain down by ANGLE_GAIN_STEP_DOWN a frame to ANGLE_GAIN_MIN (250 -> 25 in 12 frames, 0.4 km/h
-  # at 1 m/s^2), then stops; it steers again only from minSteerSpeed + LOW_SPEED_RESUME_MARGIN, so a steady crawl at the gate does not chatter.
+  # Angle cars with a minSteerSpeed (the Ioniq 9) do not steer slowly. controlsd stops lateral at minSteerSpeed abruptly, without
+  # hysteresis and a loop late, so the port starts first and also stops on this frame's speed:
+  #   - below minSteerSpeed + LOW_SPEED_RELEASE_MARGIN (13 km/h) the controller tracks the measured angle and takes the gain
+  #     down by ANGLE_GAIN_STEP_DOWN a frame (250 -> 25 in 12 frames, 0.4 km/h at 1 m/s^2), and faster if the car slows faster:
+  #     the gain never exceeds a ceiling falling with speed from ANGLE_GAIN_MAX there to ANGLE_GAIN_MIN at minSteerSpeed +
+  #     LOW_SPEED_FLOOR_MARGIN (12.3 km/h). From ANGLE_GAIN_MIN it stops (level 1, gain 0, as every disengagement). So any
+  #     deceleration up to 0.3 km/h a frame (8.3 m/s^2; the brake exits at once anyway) reaches minSteerSpeed at gain 25 or
+  #     less; the steepest ceiling step is about 11.6 counts per m/s^2 (40 at 3.5 m/s^2; the fork's drives took 43);
+  #   - at or below minSteerSpeed it never steers, whatever the previous loop asked;
+  #   - it steers again only from minSteerSpeed + LOW_SPEED_RESUME_MARGIN (15 km/h): a steady crawl at the gate does not chatter.
+  LOW_SPEED_FLOOR_MARGIN = 0.3 * CV.KPH_TO_MS
   LOW_SPEED_RELEASE_MARGIN = 1. * CV.KPH_TO_MS
   LOW_SPEED_RESUME_MARGIN = 3. * CV.KPH_TO_MS
 
