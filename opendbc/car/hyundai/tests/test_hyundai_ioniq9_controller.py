@@ -569,13 +569,28 @@ class TestIoniq9MdpsCopy(unittest.TestCase):
     cs = [c for c, _ in seen]
     assert all((b - a) % 256 >= 1 for a, b in zip(cs, cs[1:], strict=False)), cs  # strictly forward, never a repeat
 
-  def test_frozen_mdps_frame_is_not_re_mirrored(self):
-    # the controller runs again before a new real MDPS frame arrives (its rx time has not advanced), the camera request still
-    # fresh: re-mirroring the same frame would show the camera its counter twice. The new-frame gate (not freshness) blocks
-    # it. A second apply() on the same car state with no rx between isolates this (step() would rx a fresh real frame).
-    self.loop.step()  # a copy of the current real frame; self.CI.CC.mdps_last_copy_ts = its rx time
-    _, sends = self.loop.CI.apply(structs.CarControl().as_reader(), self.loop.bench.t)
-    assert not [a for a, _, _ in sends if a == MDPS]  # same frame, same rx time: not re-mirrored
+  def test_camera_only_update_does_not_re_mirror(self):
+    # review r6: idle with no camera request, so the panda forwards the real MDPS and the camera has counter N. The MDPS
+    # stops for 100 ms, then the camera's first LFA_ALT arrives before the MDPS resumes: that update carries no new MDPS
+    # frame, so openpilot must not copy the cached frame N (the camera would get N again with stale steering data). Only
+    # the next real MDPS frame is mirrored.
+    loop = Loop()
+    loop.set_speed(10.)
+    cam_values = loop.bench.cam_values.pop('LFA_ALT')
+    for _ in range(20):
+      assert not [s for s in loop.step() if s[0] == MDPS]
+    kind, last = loop.camera[-1]
+    assert kind == 'real'
+    frames = loop.bench.frames
+    loop.bench.frames = lambda: [f for f in frames() if f.address != MDPS]
+    for _ in range(10):
+      assert not [s for s in loop.step() if s[0] == MDPS]   # the MDPS has stopped, no camera request yet
+    loop.bench.cam_values['LFA_ALT'] = cam_values
+    assert not [s for s in loop.step() if s[0] == MDPS]     # camera-only update: the cached MDPS frame is not new
+    assert loop.camera[-1] == ('real', last)                  # the camera got nothing after N
+    loop.bench.frames = frames
+    _, bus, dat, allowed = only(loop.step(), MDPS)           # the MDPS resumes: its new frame is mirrored
+    assert allowed and dat[2] == loop.bench.CI.CS.mdps_dat[2] != last[2]
 
   def test_camera_never_sees_openpilot_steering(self):
     # steering: the real MDPS reports ACTIVE (2), the camera requests nothing (1) and reads 1, from its first copy on

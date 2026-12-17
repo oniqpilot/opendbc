@@ -55,11 +55,12 @@ class CarState(CarStateBase):
     self.is_metric = False
     self.buttons_counter = 0
 
-    # angle control: the last real MDPS frame and the camera's own LFA_ALT request, for the MDPS copy to the camera, plus the
-    # MDPS rx time (mirror each new real frame once; a frozen/stale frame is not re-mirrored).
+    # angle control: the last real MDPS frame and the camera's own LFA_ALT request, for the MDPS copy to the camera, and
+    # whether this update delivered a new real MDPS frame (only such a frame is mirrored; its rx time is the marker).
     self.mdps_dat = b""
     self.camera_lfa_alt_dat = b""
     self.mdps_ts = 0
+    self.mdps_new = False
 
     self.cruise_info = {}
 
@@ -254,14 +255,16 @@ class CarState(CarStateBase):
     ret.steeringPressed = self.update_steering_pressed(abs(ret.steeringTorque) > self.params.STEER_THRESHOLD, 5)
     ret.steerFaultTemporary = cp.vl["MDPS"]["MDPS_LkaFailSta"] != 0
     if self.CP.flags & HyundaiFlags.ANGLE_CONTROL:
-      # raw frames for the MDPS copy to the camera (plus the MDPS rx time, to mirror each new frame once); LFA_ALT is
+      # raw frames for the MDPS copy to the camera (and whether the MDPS frame is new in this update); LFA_ALT is
       # registered at nan frequency (see get_can_parsers_canfd) so a missing/stale camera request never invalidates
       # CarState.canValid — the panda refuses a copy on a stale request.
       mdps_state = cp.message_states[0xEA]
       camera_lfa_alt_state = cp_cam.message_states[0xCB]
       self.mdps_dat = mdps_state.dat
       self.camera_lfa_alt_dat = camera_lfa_alt_state.dat
-      self.mdps_ts = mdps_state.timestamps[-1] if mdps_state.timestamps else 0
+      mdps_ts = mdps_state.timestamps[-1] if mdps_state.timestamps else 0
+      self.mdps_new = mdps_ts != self.mdps_ts  # a camera-only update leaves the cached MDPS frame as it is: not new
+      self.mdps_ts = mdps_ts
 
     # TODO: alt signal usage may be described by cp.vl['BLINKERS']['USE_ALT_LAMP']
     left_blinker_sig, right_blinker_sig = "LEFT_LAMP", "RIGHT_LAMP"
