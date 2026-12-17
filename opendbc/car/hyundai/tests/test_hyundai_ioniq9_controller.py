@@ -116,6 +116,18 @@ class Loop:
         self.camera.append(('copy', bytes(dat)))
     return out
 
+  def measured(self):
+    return self.bench.values['MDPS']['MDPS_EstStrAnglVal']
+
+  def start_steering(self, window=True, **kw):
+    """Engaged, openpilot asking for the measured angle: a start is held (level 1) for START_AGREE_FRAMES - 1 frames and
+    steers from the next. With window, steers on past START_WINDOW_FRAMES, after which a request far from the wheel no
+    longer holds it again (the steering tests below then ask for what they test)."""
+    for i in range(CarControllerParams.START_AGREE_FRAMES - 1 + (CarControllerParams.START_WINDOW_FRAMES + 1 if window else 0)):
+      sends = self.step(enabled=True, lat_active=True, angle=self.measured(), **kw)
+      f = lfa_alt_fields(only(sends, LFA_ALT)[2])
+      assert all(allowed for *_, allowed in sends) and f['lvl2'] == (1 if i < CarControllerParams.START_AGREE_FRAMES - 1 else 2), (i, f)
+
   def set_speed(self, v_ms):
     kph = v_ms * 3.6
     self.bench.values['WHEEL_SPEEDS'] = {f'WHL_Spd{w}Val': kph for w in ('FL', 'FR', 'RL', 'RR')}
@@ -188,8 +200,10 @@ class TestIoniq9AngleSteering(unittest.TestCase):
     VM = VehicleModel(get_safety_CP())
     for v in (0., 1., 3., 4.5, 8., 15., 25., 35.):
       loop.set_speed(v)
-      for _ in range(50):  # vEgo settles, across the low-speed gate both ways (the release ramp, the restart)
-        assert all(allowed for *_, allowed in loop.step(enabled=True, lat_active=True)), v
+      # vEgo settles, across the low-speed gate both ways (the release ramp, the restart), openpilot asking for the measured
+      # angle so that it steers again past the start window when above the gate
+      for _ in range(50 + CarControllerParams.START_AGREE_FRAMES + CarControllerParams.START_WINDOW_FRAMES):
+        assert all(allowed for *_, allowed in loop.step(enabled=True, lat_active=True, angle=loop.measured())), v
       for target in (90., -400., 0.):
         for _ in range(150):
           sends = loop.step(enabled=True, lat_active=True, angle=target)
@@ -203,6 +217,7 @@ class TestIoniq9AngleSteering(unittest.TestCase):
 
   def test_reaches_the_target(self):
     self.loop.engage()
+    self.loop.start_steering()
     for _ in range(300):
       sends = self.loop.step(enabled=True, lat_active=True, angle=-20.)
     assert lfa_alt_fields(only(sends, LFA_ALT)[2])['angle'] == -200
@@ -213,6 +228,7 @@ class TestIoniq9AngleSteering(unittest.TestCase):
     loop = self.loop
     loop.set_speed(25.)
     loop.engage()
+    loop.start_steering()
     for _ in range(400):
       sends = loop.step(enabled=True, lat_active=True, angle=90.)
     limit = get_max_angle_vm(25., VehicleModel(get_safety_CP()), CarControllerParams(loop.CP))
@@ -222,6 +238,7 @@ class TestIoniq9AngleSteering(unittest.TestCase):
     loop = self.loop
     loop.set_speed(4.5)  # just above the low-speed gate: the lateral accel limit allows far more than 175 deg
     loop.engage()
+    loop.start_steering()
     for _ in range(300):
       sends = loop.step(enabled=True, lat_active=True, angle=-400.)
       assert only(sends, LFA_ALT)[3]
@@ -232,9 +249,10 @@ class TestIoniq9AngleSteering(unittest.TestCase):
     loop = self.loop
     loop.set_speed(4.5)  # just above the low-speed gate
     loop.engage()
+    loop.start_steering()
     VM = VehicleModel(get_safety_CP())
     assert get_max_angle_delta_vm(4.5, VM, CarControllerParams(loop.CP)) > 4 * CarControllerParams.ANGLE_LIMITS.MAX_ANGLE_RATE
-    last = lfa_alt_fields(only(loop.step(enabled=True, lat_active=True, angle=12.5), LFA_ALT)[2])['angle']
+    last = lfa_alt_fields(only(loop.step(enabled=True, lat_active=True, angle=loop.measured()), LFA_ALT)[2])['angle']
     deltas = []
     for _ in range(50):
       angle = lfa_alt_fields(only(loop.step(enabled=True, lat_active=True, angle=150.), LFA_ALT)[2])['angle']
@@ -245,6 +263,7 @@ class TestIoniq9AngleSteering(unittest.TestCase):
   def test_gain(self):
     loop = self.loop
     loop.engage()
+    loop.start_steering(window=False)
     gains = [lfa_alt_fields(only(loop.step(enabled=True, lat_active=True), LFA_ALT)[2])['gain'] for _ in range(70)]
     assert gains[0] == CarControllerParams.ANGLE_GAIN_MIN == 25
     assert all(0 < b - a <= 5 for a, b in zip(gains, gains[1:], strict=False) if a < 250)
@@ -271,6 +290,7 @@ class TestIoniq9AngleSteering(unittest.TestCase):
     # the driver steers while the gain is still climbing (just engaged): it turns down at once, never climbs on
     loop = self.loop
     loop.engage()
+    loop.start_steering(window=False)
     gains = [lfa_alt_fields(only(loop.step(enabled=True, lat_active=True), LFA_ALT)[2])['gain'] for _ in range(20)]
     assert 25 < gains[-1] < 250, gains
     loop.bench.values['MDPS']['MDPS_StrTqSnsrVal'] = 400
@@ -288,6 +308,7 @@ class TestIoniq9AngleSteering(unittest.TestCase):
       for _ in range(10):
         loop.step()
       loop.engage()
+      loop.start_steering(window=False)
       sends = [loop.step(enabled=True, lat_active=True) for _ in range(climbing)]
       loop.bench.values['MDPS']['MDPS_StrTqSnsrVal'] = 400
       sends += [loop.step(enabled=True, lat_active=True) for _ in range(20)]
@@ -308,6 +329,7 @@ class TestIoniq9AngleSteering(unittest.TestCase):
 
   def test_lfa_state(self):
     self.loop.engage()
+    self.loop.start_steering(window=False)
     dat = only(self.loop.step(enabled=True, lat_active=True), LFA)[2]
     assert (dat[3], dat[4], dat[5], dat[6] & 0x3F, dat[9] & 3, dat[11], dat[12]) == (24, 128, 0, 0, 2, 4, 0)
     dat = only(self.loop.step(enabled=True), LFA)[2]
@@ -323,6 +345,7 @@ class TestIoniq9SteersOnlyWhenAllowed(unittest.TestCase):
     for _ in range(10):
       self.loop.step()
     self.loop.engage()
+    self.loop.start_steering(window=False)
     for _ in range(20):
       self.assert_frame(self.loop.step(enabled=True, lat_active=True, angle=15.), lvl2=2)
 
@@ -347,6 +370,8 @@ class TestIoniq9SteersOnlyWhenAllowed(unittest.TestCase):
     for _ in range(5):
       self.assert_frame(self.loop.step(enabled=False, lat_active=True, angle=15.), lvl2=1)
     assert self.loop.lib.get_controls_allowed()
+    for _ in range(CarControllerParams.START_AGREE_FRAMES - 1):  # engaged again: a new start, held by the start check
+      self.assert_frame(self.loop.step(enabled=True, lat_active=True, angle=15.), lvl2=1)
     self.assert_frame(self.loop.step(enabled=True, lat_active=True, angle=15.), lvl2=2)
 
   def test_restart_with_cruise_on(self):
@@ -495,7 +520,7 @@ class TestIoniq9Longitudinal(unittest.TestCase):
   def test_steers_with_openpilot_long(self):
     # no stock cruise state to wait for: openpilot's own long is on
     self.loop.bench.cam_values['SCC_CONTROL']['ACCMode'] = 0
-    self.drive(10, 0.5)
+    self.drive(CarControllerParams.START_AGREE_FRAMES - 1, 0.5)  # openpilot asks for the measured 12.5: held, then steers
     assert lfa_alt_fields(only(self.loop.step(enabled=True, long_active=True, lat_active=True, angle=12.5), LFA_ALT)[2])['lvl2'] == 2
 
   def test_refused_accel_while_gas(self):
@@ -581,6 +606,7 @@ class TestIoniq9LowSpeedGate(unittest.TestCase):
     for _ in range(10):
       self.loop.step()
     self.loop.engage()
+    self.loop.start_steering()  # past the start check, so the tests below ask for what they test
 
   def drive(self, kph, frames, angle=0., accel=2.8):
     """To kph at accel m/s^2 (a step would make vEgo's filter overshoot by ~1 km/h), then frames there, openpilot asking to
@@ -697,7 +723,7 @@ class TestIoniq9LowSpeedGate(unittest.TestCase):
     for _ in range(15):
       for kph in (12.5, 14.6):
         assert {f['lvl2'] for f, _ in self.drive(kph, 20, angle=-30.)} == {1}, kph
-    gains = [f['gain'] for f, _ in self.drive(15.5, 100, angle=-30.) if f['lvl2'] == 2]
+    gains = [f['gain'] for f, _ in self.drive(15.5, 100, angle=self.loop.measured()) if f['lvl2'] == 2]
     assert gains[0] == CarControllerParams.ANGLE_GAIN_MIN and gains[-1] == CarControllerParams.ANGLE_GAIN_MAX, gains
     assert all(0 <= b - a <= CarControllerParams.ANGLE_GAIN_STEP_UP for a, b in zip(gains, gains[1:], strict=False)), gains
 
@@ -735,7 +761,7 @@ class TestIoniq9LowSpeedGate(unittest.TestCase):
     loop.engage()
     self.loop = loop
     assert {f['lvl2'] for f, _ in self.drive(14, 200, angle=-30.)} == {1}
-    assert 2 in {f['lvl2'] for f, _ in self.drive(15.5, 50, angle=-30.)}
+    assert 2 in {f['lvl2'] for f, _ in self.drive(15.5, 50, angle=loop.measured())}
 
   def test_camera_across_the_gate(self):
     # through steering, the release, the crawl and steering again, the camera reads only copies with its own request (1):
@@ -747,6 +773,254 @@ class TestIoniq9LowSpeedGate(unittest.TestCase):
     seen = self.loop.camera[start:]
     assert len(seen) == n and {kind for kind, _ in seen} == {'copy'} and {mdps_lv2(d) for _, d in seen} == {1}
     assert all((b[2] - a[2]) % 256 == 1 for (_, a), (_, b) in zip(seen, seen[1:], strict=False))
+
+
+# route 08 (2026-12-17), openpilot's request (carControl.actuators.steeringAngleDeg) and the wheel speed from latActive on,
+# 10 Hz: (km/h, request deg). 06:35:24.49, the wheel at +3.0: the port answered with -7.3 at gain 57 0.1 s later and drove
+# the wheel to -9 against the driver.
+ROUTE08_0635 = [
+  (14.8, -6.2), (14.7, -78.4), (14.7, -72.8), (14.6, -74.9), (14.6, -70.7), (14.7, -68.5), (14.8, -62.8), (15.1, -64.2),
+  (15.2, -61.5), (15.4, -61.0), (15.6, -56.7), (15.9, -55.9), (16.3, -50.0), (16.6, -49.9), (16.9, -48.1), (17.3, -46.6),
+  (17.8, -43.4), (18.3, -41.6), (18.7, -41.0), (19.0, -38.9), (19.4, -39.0), (19.7, -38.4), (20.0, -38.3), (20.3, -35.5),
+  (20.5, -33.4), (20.8, -31.8), (20.9, -30.9), (21.1, -31.3), (21.2, -29.9), (21.4, -27.3), (21.7, -23.1), (22.0, -21.7),
+  (22.1, -21.8), (22.3, -21.1), (22.5, -17.1), (22.7, -14.0), (22.8, -11.6), (23.0, -11.5), (23.2, -8.8), (23.3, -6.8),
+  (23.3, -2.7),
+]
+# 06:37:51.28, 20 Hz, the wheel held at +27.6: the port turned it to +70 in 0.45 s
+ROUTE08_0637 = [
+  (14.1, 57.2), (14.0, 105.8), (14.0, 100.5), (14.0, 105.0), (14.0, 92.9), (14.0, 91.4), (14.0, 90.0), (14.0, 82.9),
+  (14.0, 77.1), (14.0, 74.3), (14.1, 71.9), (14.2, 74.0), (14.3, 69.2), (14.3, 64.0), (14.4, 57.4), (14.5, 54.7),
+  (14.6, 50.8), (14.7, 47.8), (14.8, 46.6), (14.9, 43.8), (15.1, 42.6), (15.2, 41.3), (15.4, 37.0), (15.6, 33.0),
+  (15.8, 29.2), (15.9, 26.3), (16.0, 23.3), (16.2, 19.3), (16.3, 21.4), (16.6, 19.9), (16.8, 21.4), (17.1, 20.1),
+  (17.3, 19.9), (17.5, 17.8), (17.7, 15.2),
+]
+
+
+class TestIoniq9StartAgreement(unittest.TestCase):
+  """Every start is held until openpilot's request agrees with the wheel (CarControllerParams.START_*).
+
+  2026-12-17, route 08: at 06:35:24 openpilot engaged at 14.8 km/h asking for -78 deg with the wheel at +3, and at 06:37:51
+  it asked for 100 with the wheel at +28 and turned it to +70 in 0.45 s. The port sent level 2 on the first frame of both."""
+
+  ENTER, EXIT = CarControllerParams.START_AGREE_ENTER, CarControllerParams.START_AGREE_EXIT
+  AGREE, WINDOW = CarControllerParams.START_AGREE_FRAMES, CarControllerParams.START_WINDOW_FRAMES
+  HOLD_MAX = CarControllerParams.START_HOLD_MAX_FRAMES
+
+  def setUp(self):
+    self.loop = Loop()
+    self.loop.set_speed(20 * KPH)
+    for _ in range(10):
+      self.loop.step()
+    self.loop.engage()
+    self.loop.follow_angle = False  # the wheel stays where the test puts it (the driver holds it)
+    self.wheel(0.)
+
+  def wheel(self, deg):
+    self.loop.bench.values['MDPS']['MDPS_EstStrAnglVal'] = deg
+
+  def frame(self, request, kph=None, **kw):
+    """One frame engaged, openpilot asking for request (deg): the LFA_ALT fields, every frame allowed"""
+    if kph is not None:
+      self.loop.set_speed(kph * KPH)
+    args = dict(enabled=True, lat_active=True, angle=request) | kw
+    sends = self.loop.step(**args)
+    assert all(allowed for *_, allowed in sends), sends
+    return lfa_alt_fields(only(sends, LFA_ALT)[2])
+
+  def to_speed(self, kph, **kw):
+    """Not engaged, to kph at 2.8 m/s^2 (vEgo's filter follows), then 50 frames there"""
+    now = self.loop.bench.values['WHEEL_SPEEDS']['WHL_SpdFLVal']
+    n = max(1, math.ceil(abs(kph - now) / (2.8 * 3.6 * DT_CTRL)))
+    for v in [now + (kph - now) * i / n for i in range(1, n + 1)] + [kph] * 50:
+      self.loop.set_speed(v * KPH)
+      self.loop.step(**kw)
+
+  def held(self, f, wheel):
+    return (f['lvl2'], f['gain'], f['angle']) == (1, 0, round(wheel * 10))
+
+  def replay(self, rows, frames_per_row, wheel, tail=0):
+    """route 08 rows from latActive on, the wheel held where it was; then tail frames on the last request"""
+    self.to_speed(rows[0][0])
+    self.wheel(wheel)
+    out = []
+    for kph, request in rows + [rows[-1]] * tail:
+      for _ in range(frames_per_row if len(out) < len(rows) * frames_per_row else 1):
+        out.append((request, self.frame(request, kph)))
+    return out
+
+  def test_route08_0637(self):
+    # the request runs to 105.8 with the wheel at +27.6: no level 2 frame, the command stays at the wheel, until the request
+    # has been within 15 deg of it for 0.2 s; then it starts as an engagement does (gain 25, the usual rate)
+    out = self.replay(ROUTE08_0637, 5, 27.6)
+    first = next(i for i, (_, f) in enumerate(out) if f['lvl2'] == 2)
+    assert all(self.held(f, 27.6) for _, f in out[:first]), out[:first]
+    wheel = self.loop.cs.steeringAngleDeg  # +27.6 as the car port reads it
+    agree = [abs(r - wheel) < self.EXIT for r, _ in out[:first + 1]]
+    assert agree[-self.AGREE:] == [True] * self.AGREE and not agree[-self.AGREE - 1], (first, agree)
+    assert max(abs(r - 27.6) for r, _ in out[:first]) > 78  # the excursion was held
+    assert out[first][1]['gain'] == CarControllerParams.ANGLE_GAIN_MIN and abs(out[first][1]['angle'] - 276) <= 11
+    assert {f['lvl2'] for _, f in out[first:]} == {2}  # then steers on, the request near the wheel
+
+  def test_route08_0635(self):
+    # the request at -78 with the wheel at +3.0 and coming back slowly: held for START_HOLD_MAX_FRAMES (3 s) with no level 2
+    # frame, then it starts anyway, the command moving to the request by at most START_SLOW_RATE (0.1 deg) a frame
+    out = self.replay(ROUTE08_0635, 10, 3.0, tail=100)
+    first = next(i for i, (_, f) in enumerate(out) if f['lvl2'] == 2)
+    assert first == self.HOLD_MAX - 1, first  # the 300th frame of the start
+    assert all(self.held(f, 3.0) for _, f in out[:first]), out[:first]
+    assert max(abs(r - 3.0) for r, _ in out[:first]) > 81 and abs(out[first][0] - 3.0) > self.EXIT
+    angles = [30] + [f['angle'] for _, f in out[first:]]
+    caught = next(i for i, (r, f) in enumerate(out[first:]) if abs(f['angle'] / 10 - r) < CarControllerParams.START_SLOW_CAUGHT)
+    assert caught > 30 and all(abs(b - a) <= 1 for a, b in zip(angles[:caught + 1], angles[1:caught + 2], strict=False)), angles
+    assert out[first + 49][1]['angle'] == 30 - 50  # 0.5 s in: 5 deg from where the wheel was
+    assert {f['lvl2'] for _, f in out[first:]} == {2}
+
+  def test_route08_gate_openings(self):
+    # the low-speed gate opening at 15 km/h is a start. Route 08's engaged openings: 10.2 deg (06:36:04.75, a curve the
+    # driver led) and 13.0 (06:39:54.49) steer after 0.2 s; 28.7 (06:38:56.03) is held while it stays that far
+    for wheel, request, steers in ((0.2, -10.0, True), (0.9, 13.9, True), (1.1, 29.8, False)):
+      self.setUp()
+      self.to_speed(12.5)
+      assert self.loop.CI.CS.low_speed_gate
+      self.wheel(wheel)
+      frames = []
+      for _ in range(200):
+        f = self.frame(request, 15.5)
+        frames.append((self.loop.CI.CS.low_speed_gate, f))  # the gate as this frame's controller saw it
+      opened = next(i for i, (gate, _) in enumerate(frames) if not gate)
+      lvl2 = [f['lvl2'] for _, f in frames]
+      if steers:
+        first = lvl2.index(2)
+        assert all(self.held(f, wheel) for _, f in frames[:first]) and set(lvl2[first:]) == {2}, (wheel, lvl2)
+        assert first - opened == self.AGREE - 1, (wheel, opened, first)
+      else:
+        assert set(lvl2) == {1}, (wheel, lvl2)
+
+  def test_agreement_thresholds(self):
+    # held at 16 deg, steers at 14 after 0.2 s; a request flicking between 14 and 16 every 10 frames never steers (the 0.2 s
+    # are in a row); none of these reach the 3 s cap
+    for pattern, steers_at in (([16.] * 250, None), ([14.] * 250, self.AGREE - 1), (([14.] * 10 + [16.] * 10) * 12, None)):
+      self.setUp()
+      lvl2 = [self.frame(r)['lvl2'] for r in pattern]
+      assert (lvl2.index(2) if 2 in lvl2 else None) == steers_at, (pattern[:20], lvl2)
+
+  def start(self, request=0.):
+    for _ in range(self.AGREE - 1):
+      assert self.held(self.frame(request), 0.)
+    f = self.frame(request)
+    assert (f['lvl2'], f['gain']) == (2, CarControllerParams.ANGLE_GAIN_MIN), f
+
+  def test_window_rehold(self):
+    # in the first second of steering the request jumps 31 deg from the wheel: handed back as the low-speed gate does (the
+    # command to the wheel at the usual rate, the gain down 20 a frame to 25, then level 1), held until it agrees again for
+    # 0.2 s, then a new start (gain 25). A jump of 29 does not hold it.
+    self.start()
+    for _ in range(60):
+      self.frame(0.)
+    assert self.frame(29.)['lvl2'] == 2
+    before = self.frame(0.)
+    out = [self.frame(31.) for _ in range(30)]
+    release = [f for f in out if f['lvl2'] == 2]
+    assert out[:len(release)] == release and release and all(self.held(f, 0.) for f in out[len(release):]), out
+    gains = [before['gain']] + [f['gain'] for f in release]
+    assert gains[0] > 200 and all(0 < a - b <= 20 for a, b in zip(gains, gains[1:], strict=False)) and gains[-1] == 25, gains
+    assert all(abs(f['angle']) <= abs(before['angle']) for f in release)  # toward the wheel, never toward the request
+    out = [self.frame(0.) for _ in range(self.AGREE + 5)]
+    assert [f['lvl2'] for f in out].index(2) == self.AGREE - 1 and out[self.AGREE - 1]['gain'] == 25
+
+  def test_window_ends(self):
+    # past START_WINDOW_FRAMES a request far from the wheel is steered to as before (no hold)
+    self.start()
+    for _ in range(self.WINDOW):
+      self.frame(0.)
+    out = [self.frame(60.) for _ in range(100)]
+    assert {f['lvl2'] for f in out} == {2} and out[-1]['angle'] > out[0]['angle']
+
+  def test_cap(self):
+    # the request 60 deg off for good: level 1 for 299 frames, then steering at 0.1 deg a frame until within 1 deg of the
+    # request, then at the usual rate; no window check after a capped start (a jump of 40 does not hold it)
+    out = [self.frame(60.) for _ in range(self.HOLD_MAX - 1)]
+    assert all(self.held(f, 0.) for f in out)
+    out = [self.frame(60.) for _ in range(700)]
+    angles = [0] + [f['angle'] for f in out]
+    assert {f['lvl2'] for f in out} == {2} and out[0]['gain'] == CarControllerParams.ANGLE_GAIN_MIN
+    reached = angles.index(600)
+    assert all(b - a == 1 for a, b in zip(angles[:reached - 1], angles[1:reached], strict=False)), angles[:reached]  # 0.1 deg/frame
+    assert angles[reached - 1] >= 590 and set(angles[reached:]) == {600}  # within 1 deg: the usual rate (1.1 deg) to the request
+    out = [self.frame(60. - 40.) for _ in range(30)]  # past the cap, a jump of 40: steered to at the usual 1.1 deg a frame
+    assert {f['lvl2'] for f in out} == {2} and all(10 <= a['angle'] - b['angle'] <= 11 for a, b in zip(out, out[1:], strict=False))
+
+  def test_clock_only_while_allowed(self):
+    # 5 s engaged below the gate with the request 70 deg off: the clock does not run, so the gate opening is a fresh start
+    # (held until the cap, not capped at once). Likewise a frame disengaged ends the start and its clock.
+    self.to_speed(12.5)
+    for _ in range(500):
+      assert self.frame(70., 12.5)['lvl2'] == 1
+    lvl2 = [self.frame(70., 15.5)['lvl2'] for _ in range(400)]
+    assert lvl2.index(2) >= self.HOLD_MAX - 5, lvl2.index(2)
+    self.setUp()
+    for _ in range(200):
+      self.frame(70.)
+    self.frame(70., enabled=False)
+    lvl2 = [self.frame(70.)['lvl2'] for _ in range(400)]
+    assert lvl2.index(2) == self.HOLD_MAX - 1, lvl2.index(2)
+
+  def test_one_clock_per_start(self):
+    # agree -> steer -> the request jumps -> held again, over and over: the 3 s clock runs from the start, not from each hold,
+    # so from the 300th frame on it steers and is never held again while it stays allowed
+    lvl2 = []
+    while len(lvl2) < 600:
+      lvl2 += [self.frame(r)['lvl2'] for r in [0.] * 25 + [40.] * 25]
+    rises = [i for i in range(1, len(lvl2)) if lvl2[i] == 2 and lvl2[i - 1] == 1]
+    assert rises == [19, 69, 119, 169, 219, 269, self.HOLD_MAX - 1] and set(lvl2[self.HOLD_MAX - 1:]) == {2}, (rises, lvl2)
+
+  def test_hard_floor_and_gate_while_held(self):
+    # held, then slowing below the gate and the floor: level 1 throughout (nothing to release), and back above 15 km/h a
+    # fresh start, held 0.2 s even with the request at the wheel
+    for _ in range(50):
+      assert self.held(self.frame(50.), 0.)
+    for kph in np.linspace(20, 10, 150).tolist() + [10.] * 50:
+      assert self.held(self.frame(50., kph), 0.)
+    assert self.loop.cs.vEgo < self.loop.CP.minSteerSpeed
+    out = []
+    for kph in np.linspace(10, 16, 150).tolist() + [16.] * 100:
+      f = self.frame(0., kph)
+      out.append((self.loop.CI.CS.low_speed_gate, f))
+    lvl2 = [f['lvl2'] for _, f in out]
+    first, opened = lvl2.index(2), next(i for i, (gate, _) in enumerate(out) if not gate)
+    assert set(lvl2[:first]) == {1} and first - opened == self.AGREE - 1, (first, opened)
+
+  def test_capped_steering_through_the_gate(self):
+    # steering on a capped start, slowing below the gate: the gate's release (ramp down, never level 2 at 12 km/h)
+    for _ in range(self.HOLD_MAX + 100):
+      self.frame(60.)
+    out = []
+    for kph in np.linspace(20, 11, 330).tolist():
+      f = self.frame(60., kph)
+      out.append((self.loop.cs.vEgo, self.loop.CI.CS.low_speed_gate, f))
+    steering = [f for _, _, f in out if f['lvl2'] == 2]
+    assert [f for _, _, f in out[:len(steering)]] == steering  # contiguous, then level 1 for good
+    assert all(v > self.loop.CP.minSteerSpeed for v, _, _ in out[:len(steering)])
+    gated = [f['gain'] for _, gate, f in out[:len(steering)] if gate]
+    before = [f['gain'] for _, gate, f in out[:len(steering)] if not gate][-1]
+    assert before == CarControllerParams.ANGLE_GAIN_MAX and gated[-1] == CarControllerParams.ANGLE_GAIN_MIN, gated
+    assert all(0 < a - b <= 20 for a, b in zip([before] + gated, gated, strict=False)), gated
+
+  def test_brake_while_held(self):
+    # the brake while held: level 1 as before (the panda exits on it); nothing carries over
+    for _ in range(100):
+      self.frame(50.)
+    self.loop.bench.values['TCS']['DriverBraking'] = 1
+    assert self.held(self.frame(50.), 0.)
+    assert not self.loop.lib.get_controls_allowed()
+
+  def test_camera_while_held(self):
+    # a held start sends the same frames as not steering: the camera reads only copies with its own request (1)
+    start = len(self.loop.camera)
+    for r in [70.] * 150 + [0.] * 10:
+      assert self.held(self.frame(r), 0.)
+    seen = self.loop.camera[start:]
+    assert len(seen) == 160 and {kind for kind, _ in seen} == {'copy'} and {mdps_lv2(d) for _, d in seen} == {1}
 
 
 class TestIoniq9MdpsCopy(unittest.TestCase):
@@ -1236,10 +1510,13 @@ class TestIoniq9AngleSteeringRefused(unittest.TestCase):
     self.loop.bench.cam_values['SCC_CONTROL']['ACCMode'] = 1
     self.loop.step()
     assert not self.loop.lib.get_controls_allowed()
+    for _ in range(CarControllerParams.START_AGREE_FRAMES - 1):  # held by the start check: not steering, allowed
+      assert not self.refused_lfa_alt(enabled=True, lat_active=True, angle=12.5)
     assert self.refused_lfa_alt(enabled=True, lat_active=True, angle=12.5)
 
   def test_unlimited_command(self):
     self.loop.engage()
+    self.loop.start_steering()
     original = CarControllerParams.ANGLE_LIMITS
     try:
       CarControllerParams.ANGLE_LIMITS = type(original)(1000., MAX_LATERAL_ACCEL=100., MAX_LATERAL_JERK=1000.)
@@ -1249,6 +1526,7 @@ class TestIoniq9AngleSteeringRefused(unittest.TestCase):
 
   def test_gain_above_the_ceiling(self):
     self.loop.engage()
+    self.loop.start_steering(window=False)
     original = CarControllerParams.ANGLE_GAIN_MAX, CarControllerParams.ANGLE_GAIN_MIN
     try:
       CarControllerParams.ANGLE_GAIN_MAX = CarControllerParams.ANGLE_GAIN_MIN = 251
