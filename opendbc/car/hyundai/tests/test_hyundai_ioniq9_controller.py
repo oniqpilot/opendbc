@@ -811,7 +811,7 @@ class TestIoniq9CameraFaultReplay(unittest.TestCase):
       cls.frames = [(t, addr, src, bytes.fromhex(dat)) for t, addr, src, dat in json.load(f)['frames']]
 
   def replay(self, copies: bool):
-    # openpilot's own logged frames (src 128) are skipped: the recording holds only 0xEA and the two 0xCB streams, no wheel
+    # openpilot's own logged frames (src 128) are skipped: the logged frames hold only 0xEA and the two 0xCB streams, no wheel
     # speeds, so the panda refuses the logged steer commands (its speed filter never fills). The real MDPS already reacts to
     # them. The op_lfa gate is therefore exercised with full context in the controller and safety suites, not here; this
     # replay drives the real-frame history and the Lv2 gate on the actual fault data.
@@ -850,7 +850,7 @@ class TestIoniq9CameraFaultReplay(unittest.TestCase):
     assert first_op_active < first_mdps_active, (first_op_active, first_mdps_active)
 
   def test_without_copies_forwards_only_the_lv2_transition(self):
-    # with no copies and no steer context in the recording (so op_lfa cannot be set), the panda's Lv2 gate alone keeps every
+    # with no copies and no steer context in the logged frames (so op_lfa cannot be set), the panda's Lv2 gate alone keeps every
     # sustained-ACTIVE frame from the camera: of the real frames it forwards, exactly one is ACTIVE — the 1->2 transition,
     # where the stored real Lv2 still lags at 1 (the leak the op_lfa gate closes on the car; see test_fixture). This replay
     # does NOT prove the leak closed — it pins the Lv2 gate in isolation; op_lfa is proven in the closed-loop suites.
