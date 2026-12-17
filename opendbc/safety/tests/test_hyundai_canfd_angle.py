@@ -60,7 +60,7 @@ class TestHyundaiCanfdAngleSteeringBase(hyundai_common.HyundaiButtonBase, common
   SAFETY_MODEL = CarParams.SafetyModel.hyundaiCanfd
   SAFETY_PARAM = HyundaiSafetyFlags.EV_GAS | HyundaiSafetyFlags.CAMERA_SCC | ANGLE_STEERING
 
-  TX_MSGS = [[0x12A, 0], [0x1A0, 0], [0x1CF, 2], [0x1E0, 0], [0x160, 0], [0xCB, 0], [0xEA, 2]]
+  TX_MSGS = [[0x12A, 0], [0x1A0, 0], [0x1CF, 2], [0x1E0, 0], [0xCB, 0], [0xEA, 2]]  # no ADRV_0x160: the camera's FCA passes
   RELAY_MALFUNCTION_ADDRS = {0: (0x12A, 0x1E0, 0xCB)}  # LFA, LFAHDA_CLUSTER, LFA_ALT
   FWD_BLACKLISTED_ADDRS = {0: [0xEA], 2: [0x12A, 0x1E0, 0xCB]}  # 0xEA: real MDPS never reaches the camera in angle mode
 
@@ -553,8 +553,8 @@ class TestHyundaiCanfdAngleSteeringLong(hyundai_common.HyundaiLongitudinalBase, 
 
   SAFETY_PARAM = HyundaiSafetyFlags.EV_GAS | HyundaiSafetyFlags.CAMERA_SCC | HyundaiSafetyFlags.LONG | ANGLE_STEERING
 
-  RELAY_MALFUNCTION_ADDRS = {0: (0x12A, 0x1E0, 0x1A0, 0x160, 0xCB)}
-  FWD_BLACKLISTED_ADDRS = {0: [0xEA], 2: [0x12A, 0x1E0, 0x1A0, 0x160, 0xCB]}  # 0xEA: real MDPS never reaches the camera
+  RELAY_MALFUNCTION_ADDRS = {0: (0x12A, 0x1E0, 0x1A0, 0xCB)}
+  FWD_BLACKLISTED_ADDRS = {0: [0xEA], 2: [0x12A, 0x1E0, 0x1A0, 0xCB]}  # 0xEA: real MDPS never reaches the camera
 
   DISABLED_ECU_UDS_MSG = (0x7D0, 0)
 
@@ -565,6 +565,23 @@ class TestHyundaiCanfdAngleSteeringLong(hyundai_common.HyundaiLongitudinalBase, 
   def test_tester_present_allowed(self, ecu_disable: bool = True):
     # the camera-SCC harness disables no ECU
     super().test_tester_present_allowed(ecu_disable=False)
+
+  def test_camera_fca_forwarded(self):
+    # ADRV_0x160 carries the camera's FCA (AEB) stage and fault bit on the Ioniq 9: with openpilot longitudinal the camera's
+    # frame still reaches the car, whatever the controls state, and openpilot cannot replace or block it
+    for controls_allowed in (False, True):
+      self.safety.set_controls_allowed(controls_allowed)
+      self.assertEqual(0, self.safety.safety_fwd_hook(2, 0x160))
+      for bus in range(4):
+        self.assertFalse(self._tx(common.make_msg(bus, 0x160, 16)), (controls_allowed, bus))
+    self.assertEqual(-1, self.safety.safety_fwd_hook(2, 0x1A0))  # SCC_CONTROL stays openpilot's
+
+  def test_camera_fca_seen_on_the_car_bus_is_not_a_relay_fault(self):
+    # the forwarded frame is not relay-checked any more; SCC_CONTROL still is
+    self._rx(common.make_msg(0, 0x160, 16))
+    self.assertFalse(self.safety.get_relay_malfunction())
+    self._rx(common.make_msg(0, 0x1A0, 32))
+    self.assertTrue(self.safety.get_relay_malfunction())
 
 
 class TestHyundaiCanfdAngleFlagIgnoredBase(common.SafetyTestBase):

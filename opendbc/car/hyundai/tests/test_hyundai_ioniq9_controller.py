@@ -357,9 +357,17 @@ class TestIoniq9Longitudinal(unittest.TestCase):
 
   def test_messages(self):
     sends = self.loop.step(enabled=True, long_active=True) + self.loop.step(enabled=True, long_active=True)
-    assert {(a, b) for a, b, _, _ in sends} == {(LFA_ALT, E), (LFA, E), (LFAHDA_CLUSTER, E), (SCC_CONTROL, E), (ADRV_0x160, E),
-                                               (MDPS, CAM)}
+    assert {(a, b) for a, b, _, _ in sends} == {(LFA_ALT, E), (LFA, E), (LFAHDA_CLUSTER, E), (SCC_CONTROL, E), (MDPS, CAM)}
     assert all(allowed for *_, allowed in sends)
+
+  def test_camera_fca_not_replaced(self):
+    # no "AEB off" ADRV_0x160: the panda forwards the camera's own frame (its FCA / AEB), engaged or not
+    sends = []
+    for enabled in (False, True, False):
+      for _ in range(50):
+        sends += self.loop.step(enabled=enabled, long_active=enabled)
+    assert {a for a, *_ in sends} >= {SCC_CONTROL, LFA_ALT}
+    assert ADRV_0x160 not in {a for a, *_ in sends}
 
   def test_accel_limits(self):
     assert self.drive(100, 1.0) == (100, 100)
@@ -1048,6 +1056,24 @@ class TestIoniq9AngleVehicleModel(unittest.TestCase):
     CP = get_safety_CP()
     assert math.isclose(CP.wheelbase, 3.13, rel_tol=1e-6) and math.isclose(CP.steerRatio, 16.02, rel_tol=1e-6)
     assert np.isclose(CP.centerToFront, 0.4 * CP.wheelbase)
+
+
+class TestOtherCameraSccCarsKeepTheAebOffFrame(unittest.TestCase):
+  """Only the angle (Ioniq 9) mode forwards the camera's ADRV_0x160: other CAN-FD camera-SCC cars keep upstream's frame."""
+
+  def test_aeb_off_frame_sent_and_allowed(self):
+    from opendbc.car.hyundai.interface import CarInterface
+    from opendbc.car.hyundai.values import CAR, HyundaiFlags
+    fingerprint = {b: {} for b in range(8)}
+    fingerprint[0], fingerprint[2] = {0x1cf: 8, 0x130: 32}, {0x1a0: 32}
+    CP = CarInterface.get_params(CAR.KIA_EV6, fingerprint, [], True, False, False)
+    assert CP.openpilotLongitudinalControl and CP.flags & HyundaiFlags.CANFD_CAMERA_SCC and not CP.flags & HyundaiFlags.ANGLE_CONTROL
+    lib = libsafety_py.libsafety
+    assert lib.set_safety_hooks(structs.CarParams.SafetyModel.hyundaiCanfd, CP.safetyConfigs[-1].safetyParam) == 0
+    _, sends = CarInterface(CP).apply(structs.CarControl().as_reader(), 0)
+    fca = [s for s in sends if s[0] == ADRV_0x160]
+    assert len(fca) == 1 and lib.safety_tx_hook(libsafety_py.make_CANPacket(fca[0][0], fca[0][2], fca[0][1]))
+    assert lib.safety_fwd_hook(2, ADRV_0x160) == -1
 
 
 if __name__ == "__main__":

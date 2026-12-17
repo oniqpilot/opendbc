@@ -431,17 +431,23 @@ static safety_config hyundai_canfd_init(uint16_t param) {
     {0x7D0, 0, 8, .check_relay = false},  // tester present for radar ECU disable
   };
 
-  // ADRV_0x160 is checked for relay malfunction
-#define HYUNDAI_CANFD_LFA_STEERING_CAMERA_SCC_TX_MSGS(longitudinal) \
+#define HYUNDAI_CANFD_LFA_STEERING_CAMERA_SCC_BASE_TX_MSGS(longitudinal) \
     HYUNDAI_CANFD_CRUISE_BUTTON_TX_MSGS(2) \
     HYUNDAI_CANFD_LFA_STEERING_COMMON_TX_MSGS(0) \
     HYUNDAI_CANFD_SCC_CONTROL_COMMON_TX_MSGS(0, (longitudinal)) \
+
+  // ADRV_0x160 is checked for relay malfunction
+#define HYUNDAI_CANFD_LFA_STEERING_CAMERA_SCC_TX_MSGS(longitudinal) \
+    HYUNDAI_CANFD_LFA_STEERING_CAMERA_SCC_BASE_TX_MSGS(longitudinal) \
     {0x160, 0, 16, .check_relay = (longitudinal)}, /* ADRV_0x160 */ \
 
   // the camera's LFA_ALT is blocked and openpilot's replaces it. The camera gets openpilot's copy of the MDPS (0xEA on bus
   // 2); the fwd hook blocks the real MDPS 0xEA from the camera for the whole angle mode (hyundai_canfd_fwd_hook)
+  // ADRV_0x160 is not in this list, so openpilot can never send it and the camera's own frame always reaches the car, with
+  // openpilot longitudinal too: on the Ioniq 9 it carries the camera's FCA (AEB) warning / intervention stage and the FCA
+  // fault bit (logs 2026-12-12 / 12-17), so stock AEB stays with the camera instead of an "AEB off" frame from openpilot.
 #define HYUNDAI_CANFD_LFA_STEERING_CAMERA_SCC_ANGLE_TX_MSGS(longitudinal) \
-    HYUNDAI_CANFD_LFA_STEERING_CAMERA_SCC_TX_MSGS(longitudinal) \
+    HYUNDAI_CANFD_LFA_STEERING_CAMERA_SCC_BASE_TX_MSGS(longitudinal) \
     {0xCB, 0, 24, .check_relay = true}, /* LFA_ALT */ \
     {0xEA, 2, 24, .check_relay = false}, /* MDPS, to the camera */ \
 
