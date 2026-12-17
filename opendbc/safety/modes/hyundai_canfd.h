@@ -99,8 +99,10 @@ static uint32_t hyundai_canfd_get_checksum(const CANPacket_t *msg) {
 // MAIN press (Ioniq 9, 2026-12-17); it stays on through the camera's own brake exit (ACCMode 4). openpilot controls are
 // allowed only while the camera's MAIN is on: SET / RES enter controls only then, and MAIN off, a stale camera SCC_CONTROL
 // or an invalid one (checksum / counter, RX check) exits them. Staleness is counted in real MDPS frames (100 Hz), like the
-// MDPS copy, so the two safety copies agree: two per camera frame, at most 4 in the logs.
-#define HYUNDAI_CAMERA_MAIN_FRESH_FRAMES 10U   // ~100 ms without the camera's SCC_CONTROL: its MAIN is unknown
+// MDPS copy, so the two safety copies agree: two per camera frame, at most 4 in the logs. It is also bounded by the clock,
+// so MAIN expires when the MDPS frames stop too. A MAIN that is stale or comes from an invalid check is unknown, which is off.
+#define HYUNDAI_CAMERA_MAIN_FRESH_FRAMES 10U        // ~100 ms without the camera's SCC_CONTROL: its MAIN is unknown
+#define HYUNDAI_CAMERA_MAIN_MAX_AGE_US 100000U      // the same ~100 ms by the clock, independent of the MDPS frames
 
 // true while the real MDPS 0xEA is kept from the camera (see above). The fwd hook sees no payload and runs before the RX hook,
 // so a frame is forwarded on the state its predecessors left; the Lv2 and op-LFA terms cover that one-frame lag.
@@ -136,9 +138,28 @@ static void hyundai_canfd_mdps_rx(const CANPacket_t *msg) {
   }
 }
 
+// Runs on every valid RX frame, before any use of MAIN: the camera's MAIN stands only while its SCC_CONTROL check is valid
+// (an invalid frame does not reach the RX hook, so it cannot clear MAIN itself) and its last valid frame is recent.
+static void hyundai_canfd_camera_main_check(void) {
+  bool check_valid = false;
+  const safety_config *cfg = &safety_setup.current_safety_config;
+  for (int i = 0; i < cfg->rx_checks_len; i++) {
+    const CanMsgCheck *m = &cfg->rx_checks[i].msg[0];
+    if ((m->addr == 0x1a0U) && (m->bus == 2U)) {
+      check_valid = safety.rx_status[i].msg_seen && is_msg_valid(i);
+    }
+  }
+  bool recent = safety_get_ts_elapsed(safety_ts, safety.hyundai_camera_main_ts) <= HYUNDAI_CAMERA_MAIN_MAX_AGE_US;
+  if (!check_valid || !recent) {
+    safety.acc_main_on = false;
+    exit_controls();
+  }
+}
+
 static void hyundai_canfd_camera_main_rx(const CANPacket_t *msg) {
   safety.acc_main_on = GET_BIT(msg, 66U);  // MainMode_ACC
   safety.hyundai_camera_main_fresh = HYUNDAI_CAMERA_MAIN_FRESH_FRAMES;
+  safety.hyundai_camera_main_ts = safety_ts;
   if (!safety.acc_main_on) {
     exit_controls();
   }
@@ -190,6 +211,14 @@ static void hyundai_canfd_rx_hook(const CANPacket_t *msg) {
   const unsigned pt_bus = safety_setup.hyundai_canfd_lka_steer_msg ? 1U : 0U;
   const unsigned int scc_bus = safety_setup.hyundai_camera_scc ? 2U : pt_bus;
 
+  // the camera's own SCC_CONTROL first (it is the MAIN the check reads), then the check, before any frame uses MAIN
+  if (safety_setup.hyundai_camera_main_gate) {
+    if (msg_matches(msg, 0x1a0U, 2U)) {
+      hyundai_canfd_camera_main_rx(msg);
+    }
+    hyundai_canfd_camera_main_check();
+  }
+
   // driver torque
   if (msg_matches(msg, 0xeaU, pt_bus)) {
     int torque_driver_new = from_offset(GET_BYTES_LE(msg, 10, 2) & 0x1FFFU, 4095);
@@ -204,11 +233,6 @@ static void hyundai_canfd_rx_hook(const CANPacket_t *msg) {
 
   if (safety_setup.hyundai_canfd_angle_steering && msg_matches(msg, 0xcbU, 2U)) {
     hyundai_canfd_camera_lfa_alt_rx(msg);
-  }
-
-  // the camera's own SCC_CONTROL: its MAIN gates openpilot longitudinal (before the buttons, which it gates)
-  if (safety_setup.hyundai_camera_main_gate && msg_matches(msg, 0x1a0U, 2U)) {
-    hyundai_canfd_camera_main_rx(msg);
   }
 
   // cruise buttons

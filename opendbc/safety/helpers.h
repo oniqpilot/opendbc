@@ -16,6 +16,7 @@ static void enter_controls(void);
 static void exit_controls(void);
 static void pcm_cruise_check(bool cruise_engaged);
 static void speed_mismatch_check(const float speed_2);
+static bool is_msg_valid(int index);
 
 static inline int safety_min_int(int a, int b) {
   return (a < b) ? a : b;

@@ -347,6 +347,7 @@ typedef struct {
   uint8_t hyundai_camera_lv2_fresh;        // real MDPS frames before the camera's last LFA_ALT counts as stale
   // angle steering, openpilot longitudinal: acc_main_on is the camera's own SCC_CONTROL MainMode_ACC (its MAIN), fresh
   uint8_t hyundai_camera_main_fresh;        // real MDPS frames before the camera's last SCC_CONTROL counts as stale
+  uint32_t hyundai_camera_main_ts;          // safety_ts of the camera's last valid SCC_CONTROL (stale by the clock too)
 
   bool tesla_stock_aeb;
   // Only rising edges while controls are not allowed are considered for these systems:

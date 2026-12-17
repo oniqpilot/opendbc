@@ -561,8 +561,8 @@ class TestHyundaiCanfdAngleSteeringLong(hyundai_common.HyundaiLongitudinalBase, 
   CAMERA_MAIN_FRESH_FRAMES = 10  # HYUNDAI_CAMERA_MAIN_FRESH_FRAMES, in real MDPS frames
 
   def setUp(self):
-    # the camera's MAIN as a live camera shows it before each real MDPS and button frame (the stock tests engage with SET and
-    # steer for many MDPS frames); None: the test sends the camera's SCC_CONTROL itself
+    # the camera's MAIN as a live camera shows it before each PT frame (every RX frame checks that the camera's MAIN is valid
+    # and recent, and the stock tests set controls and steer for many frames); None: the test sends the camera's SCC_CONTROL
     self.camera_main: int | None = 1
     self.camera_scc_packer = common.CANPackerSafety(self.DBC)  # its own counter: our SCC_CONTROL shares the address
     super().setUp()
@@ -572,7 +572,7 @@ class TestHyundaiCanfdAngleSteeringLong(hyundai_common.HyundaiLongitudinalBase, 
     return self.safety.safety_rx_hook(msg)
 
   def _rx(self, msg):
-    if self.camera_main is not None and msg.bus == self.PT_BUS and msg.addr in (0xEA, 0x1CF, 0x1AA):
+    if self.camera_main is not None and msg.bus == self.PT_BUS:
       self._camera_scc(self.camera_main)
     return super()._rx(msg)
 
@@ -588,6 +588,10 @@ class TestHyundaiCanfdAngleSteeringLong(hyundai_common.HyundaiLongitudinalBase, 
   def test_rx_reads_only_signal_bits(self):
     self.camera_main = None
     super().test_rx_reads_only_signal_bits()
+
+  def test_rx_checks_unused_msgs(self):
+    self.camera_main = None
+    super().test_rx_checks_unused_msgs()
 
   def _press_set(self):
     self._rx(self._button_msg(Buttons.SET))
@@ -668,6 +672,62 @@ class TestHyundaiCanfdAngleSteeringLong(hyundai_common.HyundaiLongitudinalBase, 
     msg.data[0] ^= 0xFF
     self.assertFalse(self.safety.safety_rx_hook(msg))
     self.assertFalse(self.safety.get_controls_allowed())
+
+  def test_invalid_camera_scc_clears_the_main(self):
+    # review r1: an invalid camera SCC_CONTROL never reaches the RX hook, so it cannot overwrite MAIN itself; the last MAIN on
+    # must not stand while the check is invalid: SET grants nothing until a valid frame shows MAIN on again
+    def bad_checksum():
+      msg = self.camera_scc_packer.make_can_msg_safety("SCC_CONTROL", 2, {"MainMode_ACC": 1})
+      msg.data[0] ^= 0xFF
+      self.assertFalse(self.safety.safety_rx_hook(msg))
+
+    def repeated_counter():
+      msg = self.camera_scc_packer.make_can_msg_safety("SCC_CONTROL", 2, {"MainMode_ACC": 1})
+      for _ in range(10):  # the same counter again and again: past MAX_WRONG_COUNTERS
+        self.safety.safety_rx_hook(msg)
+      self.assertFalse(self.safety.safety_rx_hook(msg))
+
+    for break_check in (bad_checksum, repeated_counter):
+      self._reset_safety_hooks()
+      self.camera_main = None
+      self.assertTrue(self._camera_scc(1))
+      self._press_set()
+      self.assertTrue(self.safety.get_controls_allowed())
+      break_check()
+      self.assertFalse(self.safety.get_controls_allowed())
+      self._press_set()  # valid button frames, the camera check still invalid
+      self.assertFalse(self.safety.get_controls_allowed(), break_check.__name__)
+      self.assertFalse(self.safety.get_acc_main_on(), break_check.__name__)
+      for _ in range(10):  # valid frames again (counters recover one per frame)
+        self._camera_scc(1)
+      self._press_set()
+      self.assertTrue(self.safety.get_controls_allowed(), break_check.__name__)
+
+  def test_camera_main_expires_by_the_clock(self):
+    # review r1: the frame count runs on real MDPS frames; with those stopped too, MAIN still expires after
+    # HYUNDAI_CAMERA_MAIN_MAX_AGE_US while the buttons keep coming
+    max_age_us = 100000
+    self.camera_main = None
+    for age_us, granted in ((max_age_us, True), (max_age_us + 1, False)):
+      self._reset_safety_hooks()
+      self.safety.set_timer(1000)
+      self.assertTrue(self._camera_scc(1))
+      self.safety.set_timer(1000 + age_us)
+      self._press_set()
+      self.assertEqual(granted, self.safety.get_controls_allowed(), age_us)
+      self.assertEqual(granted, self.safety.get_acc_main_on(), age_us)
+    # engaged: a button frame after the camera went silent with the MDPS exits controls
+    self._reset_safety_hooks()
+    self.safety.set_timer(1000)
+    self._camera_scc(1)
+    self._press_set()
+    self.assertTrue(self.safety.get_controls_allowed())
+    self.safety.set_timer(1000 + max_age_us + 1)
+    self._rx(self._button_msg(Buttons.NONE))
+    self.assertFalse(self.safety.get_controls_allowed())
+    self._camera_scc(1)
+    self._press_set()
+    self.assertTrue(self.safety.get_controls_allowed())
 
   def test_camera_main_is_read_on_bus_2_only(self):
     # our own SCC_CONTROL (MainMode_ACC 1, bus 0) never stands in for the camera's
