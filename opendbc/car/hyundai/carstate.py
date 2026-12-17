@@ -55,6 +55,10 @@ class CarState(CarStateBase):
     self.is_metric = False
     self.buttons_counter = 0
 
+    # angle control: the last real MDPS frame and the camera's own LFA_ALT request, for the MDPS copy to the camera
+    self.mdps_dat = b""
+    self.camera_lfa_alt_dat = b""
+
     self.cruise_info = {}
 
     # On some cars, CLU15->CF_Clu_VehicleSpeed can oscillate faster than the dash updates. Sample at 5 Hz
@@ -247,6 +251,10 @@ class CarState(CarStateBase):
     ret.steeringTorqueEps = cp.vl["MDPS"]["MDPS_OutTqVal"]
     ret.steeringPressed = self.update_steering_pressed(abs(ret.steeringTorque) > self.params.STEER_THRESHOLD, 5)
     ret.steerFaultTemporary = cp.vl["MDPS"]["MDPS_LkaFailSta"] != 0
+    if self.CP.flags & HyundaiFlags.ANGLE_CONTROL:
+      cp_cam.vl["LFA_ALT"]  # parse the camera's LFA_ALT from the next frame on
+      self.mdps_dat = cp.message_states[0xEA].dat
+      self.camera_lfa_alt_dat = cp_cam.message_states[0xCB].dat
 
     # TODO: alt signal usage may be described by cp.vl['BLINKERS']['USE_ALT_LAMP']
     left_blinker_sig, right_blinker_sig = "LEFT_LAMP", "RIGHT_LAMP"

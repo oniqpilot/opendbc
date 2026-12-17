@@ -5,12 +5,14 @@ Angles here are LFA_ALT / MDPS CAN values (ADAS_StrAnglReqVal, MDPS_EstStrAnglVa
 """
 import math
 import unittest
+from unittest import mock
 
 import numpy as np
 
 from opendbc.car.hyundai.values import HyundaiSafetyFlags
 from opendbc.car.interfaces import scale_rot_inertia_per_mass, scale_tire_stiffness_per_mass
 from opendbc.car.structs import CarParams
+from opendbc.car.hyundai.hyundaicanfd import hkg_can_fd_checksum
 from opendbc.car.vehicle_model import VehicleModel, calc_slip_factor
 import opendbc.safety.tests.common as common
 from opendbc.safety.tests.libsafety import libsafety_py
@@ -53,7 +55,7 @@ class TestHyundaiCanfdAngleSteeringBase(hyundai_common.HyundaiButtonBase, common
   SAFETY_MODEL = CarParams.SafetyModel.hyundaiCanfd
   SAFETY_PARAM = HyundaiSafetyFlags.EV_GAS | HyundaiSafetyFlags.CAMERA_SCC | ANGLE_STEERING
 
-  TX_MSGS = [[0x12A, 0], [0x1A0, 0], [0x1CF, 2], [0x1E0, 0], [0x160, 0], [0xCB, 0]]
+  TX_MSGS = [[0x12A, 0], [0x1A0, 0], [0x1CF, 2], [0x1E0, 0], [0x160, 0], [0xCB, 0], [0xEA, 2]]
   RELAY_MALFUNCTION_ADDRS = {0: (0x12A, 0x1E0, 0xCB)}  # LFA, LFAHDA_CLUSTER, LFA_ALT
   FWD_BLACKLISTED_ADDRS = {2: [0x12A, 0x1E0, 0xCB]}
 
@@ -310,6 +312,146 @@ class TestHyundaiCanfdAngleSteeringBase(hyundai_common.HyundaiButtonBase, common
       for btn in (Buttons.NONE, Buttons.SET):
         self.assertFalse(self._tx(self._button_msg(btn, bus=2)))
 
+  # *** MDPS copy to the camera (0xEA on bus 2) ***
+  # The camera faulted (FCA / LCA / DAS) seeing the MDPS report angle control for openpilot's request. It gets the real MDPS
+  # frame with MDPS_ADASAciActvSta_Lv2 (byte 18 bits 0-3) its own LFA_ALT request, and the real one only when openpilot
+  # stops sending.
+
+  def test_rx_reads_only_signal_bits(self):
+    # the copy must equal a real MDPS frame in every bit, so the safety keeps whole real MDPS frames (hyundai_mdps_rx);
+    # past them it still reads only signal bits
+    ffi = libsafety_py.ffi
+    real_state_buffer = common.state_buffer
+
+    def without_mdps_frames(copy):
+      frames = getattr(libsafety_py.libsafety, copy).state.hyundai_mdps_rx
+      saved = bytes(ffi.buffer(frames))
+      ffi.memmove(frames, bytes(len(saved)), len(saved))
+      state = bytes(real_state_buffer(copy))
+      ffi.memmove(frames, saved, len(saved))
+      return state
+
+    with mock.patch.object(common, "state_buffer", without_mdps_frames):
+      super().test_rx_reads_only_signal_bits()
+
+  def _real_mdps(self, lv2=2, angle=12.5, torque=0):
+    # the real MDPS on bus 0, through the RX hook; returns its bytes
+    values = {"MDPS_ADASAciActvSta_Lv2": lv2, "MDPS_EstStrAnglVal": angle, "MDPS_StrTqSnsrVal": torque}
+    _, dat, _ = self.packer.make_can_msg("MDPS", self.PT_BUS, values)
+    self.assertTrue(self._rx(libsafety_py.make_CANPacket(0xEA, self.PT_BUS, dat)))
+    return bytes(dat)
+
+  def _camera_lfa_alt(self, lv2):
+    # the camera's own LFA_ALT on bus 2 (its own counter sequence)
+    if not hasattr(self, "camera_packer"):
+      self.camera_packer = common.CANPackerSafety(self.DBC)
+    self.assertTrue(self._rx(self.camera_packer.make_can_msg_safety("LFA_ALT", 2, {"ADAS_ActvACILvl2Sta": lv2})))
+
+  @staticmethod
+  def _copy(real, lv2, counter=7, flip_bit=None, checksum=True):
+    dat = bytearray(real)
+    dat[2] = counter
+    dat[18] = (dat[18] & 0xF0) | lv2
+    if flip_bit is not None:
+      dat[flip_bit // 8] ^= 1 << (flip_bit % 8)
+    if checksum:
+      dat[0:2] = hkg_can_fd_checksum(0xEA, None, dat).to_bytes(2, "little")
+    return libsafety_py.make_CANPacket(0xEA, 2, bytes(dat))
+
+  def _camera_gets_real_mdps(self):
+    return self.safety.safety_fwd_hook(0, 0xEA) == 2
+
+  def test_mdps_copy(self):
+    # openpilot steers (real MDPS ACTIVE), the camera requests nothing: the copy says INACTIVE, controls or not
+    for controls_allowed in (False, True):
+      self._reset_safety_hooks()
+      self.safety.set_controls_allowed(controls_allowed)
+      self._camera_lfa_alt(1)
+      real = self._real_mdps(lv2=2)
+      self.assertFalse(self._tx(self._copy(real, 2)))  # the real MDPS state: what made the camera fault
+      for lv2 in (0, 3, 15):
+        self.assertFalse(self._tx(self._copy(real, lv2)))
+      self.assertTrue(self._tx(self._copy(real, 1)))
+
+  def test_mdps_copy_every_bit(self):
+    # any counter; checksum, and every other bit but the Lv2 nibble, as the real frame
+    self._camera_lfa_alt(1)
+    real = self._real_mdps(lv2=2, angle=-3.7, torque=40)
+    for counter in (0, 1, 128, 255):
+      self.assertTrue(self._tx(self._copy(real, 1, counter=counter)))
+      self._real_mdps(lv2=2, angle=-3.7, torque=40)
+    self.assertFalse(self._tx(self._copy(real, 1, checksum=False)))
+    for bit in range(24, 24 * 8):
+      if 144 <= bit < 148:
+        continue
+      self._camera_lfa_alt(1)
+      self._real_mdps(lv2=2, angle=-3.7, torque=40)
+      self.assertFalse(self._tx(self._copy(real, 1, flip_bit=bit)), f"{bit=}")
+      self.assertTrue(self._tx(self._copy(real, 1)), f"{bit=}")  # the same frame unflipped
+
+  def test_mdps_copy_of_a_recent_frame(self):
+    # a copy of one of the last 4 real frames; at most 3 copies between two real frames (openpilot catching up)
+    self._camera_lfa_alt(1)
+    frames = [self._real_mdps(angle=a) for a in (1., 2., 3., 4.)]
+    self.assertTrue(self._tx(self._copy(frames[0], 1)))
+    self.assertTrue(self._tx(self._copy(frames[2], 1)))
+    self.assertTrue(self._tx(self._copy(frames[3], 1)))
+    self.assertFalse(self._tx(self._copy(frames[3], 1)))  # a fourth copy, no new real frame
+    newest = self._real_mdps(angle=5.)
+    self.assertFalse(self._tx(self._copy(frames[0], 1)))  # out of the last 4
+    self.assertTrue(self._tx(self._copy(frames[1], 1)))
+    self.assertTrue(self._tx(self._copy(newest, 1)))
+
+  def test_mdps_copy_needs_the_camera_request(self):
+    # no camera LFA_ALT yet: refused. Its request counts for 10 real MDPS frames, then is stale
+    real = self._real_mdps(lv2=1)
+    self.assertFalse(self._tx(self._copy(real, 1)))
+    self.assertFalse(self._tx(self._copy(real, 0)))  # not the empty history either
+    self._camera_lfa_alt(1)
+    for _ in range(9):
+      real = self._real_mdps(lv2=1)
+    self.assertTrue(self._tx(self._copy(real, 1)))
+    real = self._real_mdps(lv2=1)
+    self.assertFalse(self._tx(self._copy(real, 1)))
+    self._camera_lfa_alt(1)
+    self.assertTrue(self._tx(self._copy(real, 1)))
+
+  def test_mdps_copy_camera_request_history(self):
+    # the camera's request in one of its last 3 LFA_ALT frames (openpilot reads it a frame or two late)
+    for requests, allowed in (((1, 2), {1, 2}), ((1, 2, 2), {1, 2}), ((1, 2, 2, 2), {2})):
+      for lv2 in (1, 2):
+        self._reset_safety_hooks()
+        for r in requests:
+          self._camera_lfa_alt(r)
+        real = self._real_mdps(lv2=2)
+        self.assertEqual(lv2 in allowed, self._tx(self._copy(real, lv2)), f"{requests=} {lv2=}")
+
+  def test_mdps_forwarding(self):
+    # the real MDPS reaches the camera until openpilot sends a copy, and again 3 real frames after the last copy
+    self._camera_lfa_alt(1)
+    real = self._real_mdps()
+    self.assertTrue(self._camera_gets_real_mdps())
+    self.assertFalse(self._tx(self._copy(real, 2)))
+    self.assertTrue(self._camera_gets_real_mdps())  # a refused copy blocks nothing
+    self.assertTrue(self._tx(self._copy(real, 1)))
+    for _ in range(3):
+      self.assertFalse(self._camera_gets_real_mdps())  # the panda decides forwarding before the RX hook
+      self.assertEqual(0, self.safety.safety_fwd_hook(2, 0xEA))
+      self.assertEqual(2, self.safety.safety_fwd_hook(0, 0xEB))
+      real = self._real_mdps()
+    self.assertTrue(self._camera_gets_real_mdps())
+    self.assertTrue(self._tx(self._copy(real, 1)))
+    self.assertFalse(self._camera_gets_real_mdps())
+
+  def test_mdps_copy_reset_by_init(self):
+    self._camera_lfa_alt(1)
+    real = self._real_mdps()
+    self.assertTrue(self._tx(self._copy(real, 1)))
+    self.assertFalse(self._camera_gets_real_mdps())
+    self._reset_safety_hooks()
+    self.assertTrue(self._camera_gets_real_mdps())
+    self.assertFalse(self._tx(self._copy(real, 1)))
+
 
 class TestHyundaiCanfdAngleSteering(TestHyundaiCanfdAngleSteeringBase):
   pass
@@ -346,6 +488,13 @@ class TestHyundaiCanfdAngleFlagIgnoredBase(common.SafetyTestBase):
     for bus in range(3):
       for active in (1, 2):
         self.assertFalse(self._tx(self.packer.make_can_msg_safety("LFA_ALT", bus, {"ADAS_ActvACILvl2Sta": active})))
+
+  def test_no_mdps_copy(self):
+    # no MDPS to the camera, and the real one always forwarded
+    real = self.packer.make_can_msg("MDPS", 0, {})[1]
+    for bus in range(3):
+      self.assertFalse(self._tx(libsafety_py.make_CANPacket(0xEA, bus, real)))
+    self.assertEqual(2, self.safety.safety_fwd_hook(0, 0xEA))
 
   def test_torque_checked(self):
     # the steering message keeps the torque rules: a small torque request only while engaged (the angle cars' rule

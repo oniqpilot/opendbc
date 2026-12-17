@@ -306,6 +306,7 @@ class Bench:
     self.cam_values = {
       'SCC_CONTROL': {'ACCMode': 0, 'VSetDis': 0},
       'ADAS_CMD_50_50ms': {'BCW_LtIndSta': 0, 'BCW_RtIndSta': 0},
+      'LFA_ALT': {'ADAS_ActvACILvl2Sta': 1},  # the camera's own angle request, mirrored in the MDPS copy
     }
     self.tracks = {}  # slot -> signals
     self.silent_slots = set()  # slots whose frame is not sent

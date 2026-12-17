@@ -1,5 +1,6 @@
 import numpy as np
 from opendbc.car import CanBusBase
+from opendbc.car.can_definitions import CanData
 from opendbc.car.crc import CRC16_XMODEM
 from opendbc.car.hyundai.values import HyundaiFlags
 
@@ -68,6 +69,17 @@ def create_angle_steering(packer, CAN, lat_active, apply_angle, gain):
     "ADAS_ACIAnglTqRedcGainVal": gain if lat_active else 0,
   }
   return packer.make_can_msg("LFA_ALT", CAN.ECAN, values)
+
+
+def create_mdps_copy(CAN, mdps_dat: bytes, camera_lv2: int, counter: int) -> CanData:
+  # MDPS (0xEA) to the camera, which then reads the MDPS from openpilot only (the panda stops forwarding the real one): the
+  # real frame, unrepacked, with MDPS_ADASAciActvSta_Lv2 (byte 18 bits 0-3) set to the camera's own LFA_ALT request. Seeing
+  # the MDPS report angle control it did not request (openpilot's), the camera latched FCA, LCA and DAS faults (2026-12-17).
+  dat = bytearray(mdps_dat)
+  dat[2] = counter & 0xFF
+  dat[18] = (dat[18] & 0xF0) | (camera_lv2 & 0xF)
+  dat[0:2] = hkg_can_fd_checksum(0xEA, None, dat).to_bytes(2, "little")
+  return CanData(0xEA, bytes(dat), CAN.CAM)
 
 
 def create_angle_car_lfa(packer, CAN, lat_active):

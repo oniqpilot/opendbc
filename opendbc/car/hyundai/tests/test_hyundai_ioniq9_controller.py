@@ -4,7 +4,9 @@ Synthetic car frames (Bench) go to both the car port and libsafety (the C safety
 CarParams ask for); every frame the controller sends goes through the panda's TX hook. A frame the panda refuses never
 reaches the car, so the controller must produce none, whatever openpilot asks for.
 """
+import json
 import math
+import os
 import unittest
 
 import numpy as np
@@ -12,14 +14,19 @@ import numpy as np
 from opendbc.can.packer import CANPacker
 from opendbc.car import structs
 from opendbc.car.hyundai.carcontroller import get_safety_CP
-from opendbc.car.hyundai.hyundaicanfd import hkg_can_fd_checksum
-from opendbc.car.hyundai.tests.test_hyundai_ioniq9 import DT, E, Bench
-from opendbc.car.hyundai.values import Buttons, CarControllerParams
+from opendbc.car.hyundai.hyundaicanfd import CanBus, create_mdps_copy, hkg_can_fd_checksum
+from opendbc.car.hyundai.tests.test_hyundai_ioniq9 import CAM, DT, E, Bench
+from opendbc.car.hyundai.values import Buttons, CarControllerParams, HyundaiSafetyFlags
 from opendbc.car.lateral import get_max_angle_delta_vm, get_max_angle_vm
 from opendbc.car.vehicle_model import VehicleModel
 from opendbc.safety.tests.libsafety import libsafety_py
 
-LFA_ALT, LFA, LFAHDA_CLUSTER, CRUISE_BUTTONS, SCC_CONTROL, ADRV_0x160 = 0xCB, 0x12A, 0x1E0, 0x1CF, 0x1A0, 0x160
+LFA_ALT, LFA, LFAHDA_CLUSTER, CRUISE_BUTTONS, SCC_CONTROL, ADRV_0x160, MDPS = 0xCB, 0x12A, 0x1E0, 0x1CF, 0x1A0, 0x160, 0xEA
+
+
+def mdps_lv2(dat: bytes) -> int:
+  """MDPS_ADASAciActvSta_Lv2: byte 18 bits 0-3."""
+  return dat[18] & 0xF
 
 
 def s14(v: int) -> int:
@@ -54,6 +61,8 @@ class Loop:
     self.t_us = 0
     self.cs = None
     self.follow_angle = True  # the MDPS reaches each commanded angle by the next frame
+    self.bench.values['MDPS']['MDPS_ADASAciActvSta_Lv2'] = 1  # INACTIVE; follows the accepted LFA_ALT request
+    self.camera = []  # the MDPS frames the camera receives, in order: ('real', dat) forwarded or ('copy', dat) from openpilot
 
   def rx(self):
     self.bench.t += DT
@@ -61,6 +70,9 @@ class Loop:
     self.lib.set_timer(self.t_us)
     frames = self.bench.frames()
     for f in frames:
+      # the panda decides forwarding first, then runs the RX hook (fdcan.h)
+      if (f.address, f.src) == (MDPS, E) and self.lib.safety_fwd_hook(E, MDPS) == CAM:
+        self.camera.append(('real', bytes(f.dat)))
       self.lib.safety_rx_hook(libsafety_py.make_CANPacket(f.address, f.src, f.dat))
     self.cs = self.CI.update([(self.bench.t, frames)])
     return self.cs
@@ -83,8 +95,12 @@ class Loop:
     for addr, dat, bus in sends:
       allowed = bool(self.lib.safety_tx_hook(libsafety_py.make_CANPacket(addr, bus, dat)))
       out.append((addr, bus, bytes(dat), allowed))
+      if addr == LFA_ALT and allowed:
+        self.bench.values['MDPS']['MDPS_ADASAciActvSta_Lv2'] = lfa_alt_fields(dat)['lvl2']
       if addr == LFA_ALT and allowed and self.follow_angle and lfa_alt_fields(dat)['lvl2'] == 2:
         self.bench.values['MDPS']['MDPS_EstStrAnglVal'] = lfa_alt_fields(dat)['angle'] / 10
+      if (addr, bus) == (MDPS, CAM) and allowed:
+        self.camera.append(('copy', bytes(dat)))
     return out
 
   def set_speed(self, v_ms):
@@ -334,7 +350,8 @@ class TestIoniq9Longitudinal(unittest.TestCase):
 
   def test_messages(self):
     sends = self.loop.step(enabled=True, long_active=True) + self.loop.step(enabled=True, long_active=True)
-    assert {(a, b) for a, b, _, _ in sends} == {(LFA_ALT, E), (LFA, E), (LFAHDA_CLUSTER, E), (SCC_CONTROL, E), (ADRV_0x160, E)}
+    assert {(a, b) for a, b, _, _ in sends} == {(LFA_ALT, E), (LFA, E), (LFAHDA_CLUSTER, E), (SCC_CONTROL, E), (ADRV_0x160, E),
+                                               (MDPS, CAM)}
     assert all(allowed for *_, allowed in sends)
 
   def test_accel_limits(self):
@@ -495,6 +512,150 @@ class TestIoniq9Init(unittest.TestCase):
       CarInterface.init(CP, mock.Mock(return_value=[]), can_send)
       CarInterface.deinit(CP, mock.Mock(return_value=[]), can_send)
       can_send.assert_not_called()
+
+
+class TestIoniq9MdpsCopy(unittest.TestCase):
+  """The camera reads the MDPS from openpilot: the real frame, with MDPS_ADASAciActvSta_Lv2 its own LFA_ALT request.
+
+  On 2026-12-17 the camera saw the real MDPS report angle control ACTIVE for openpilot's request while it requested none,
+  and latched FCA / LCA / DAS faults 0.54 s later. The oniqpilot fork showed it its own request instead (no fault in 389
+  segments)."""
+
+  def setUp(self):
+    self.loop = Loop()
+    self.loop.set_speed(10.)
+    for _ in range(10):
+      self.loop.step()
+
+  def camera_lv2(self, value):
+    self.loop.bench.cam_values['LFA_ALT']['ADAS_ActvACILvl2Sta'] = value
+
+  def test_copy_every_frame(self):
+    # one copy a frame, allowed: the latest real frame, its own counter, a valid checksum, the camera's own request
+    copies = []
+    for _ in range(300):
+      sends = self.loop.step()
+      real = self.loop.bench.CI.CS.mdps_dat
+      _, bus, dat, allowed = only(sends, MDPS)
+      assert (bus, len(dat), allowed) == (CAM, 24, True)
+      assert dat[3:18] + bytes([dat[18] & 0xF0]) + dat[19:] == real[3:18] + bytes([real[18] & 0xF0]) + real[19:]
+      assert int.from_bytes(dat[0:2], 'little') == hkg_can_fd_checksum(MDPS, None, bytearray(dat))
+      assert mdps_lv2(dat) == 1
+      copies.append(dat)
+    assert all((b[2] - a[2]) % 256 == 1 for a, b in zip(copies, copies[1:], strict=False))
+
+  def test_copy_counter_runs_on_when_the_mdps_frame_is_late(self):
+    # a real MDPS frame late by a frame: the copy repeats the last one, but its counter still runs on by one
+    counters = [only(self.loop.step(), MDPS)[2][2] for _ in range(3)]
+    frames = self.loop.bench.frames
+    self.loop.bench.frames = lambda: [f for f in frames() if f.address != MDPS]
+    _, _, dat, allowed = only(self.loop.step(), MDPS)
+    counters.append(dat[2])
+    self.loop.bench.frames = frames
+    counters += [only(self.loop.step(), MDPS)[2][2] for _ in range(3)]
+    assert allowed
+    assert all((b - a) % 256 == 1 for a, b in zip(counters, counters[1:], strict=False)), counters
+
+  def test_camera_never_sees_openpilot_steering(self):
+    # steering: the real MDPS reports ACTIVE (2), the camera requests nothing (1) and reads 1, from its first copy on
+    self.loop.engage()
+    start = len(self.loop.camera)
+    for _ in range(300):
+      self.loop.step(enabled=True, lat_active=True, angle=5.)
+    assert self.loop.bench.values['MDPS']['MDPS_ADASAciActvSta_Lv2'] == 2
+    seen = self.loop.camera[start:]
+    assert {kind for kind, _ in seen} == {'copy'}
+    assert {mdps_lv2(dat) for _, dat in seen} == {1}
+
+  def test_camera_reads_its_own_request(self):
+    # the camera's LFA on (2) while openpilot does not steer: it reads 2, as when the MDPS followed it
+    self.camera_lv2(2)
+    for _ in range(5):
+      self.loop.step()
+    assert self.loop.bench.values['MDPS']['MDPS_ADASAciActvSta_Lv2'] == 1
+    assert mdps_lv2(self.loop.camera[-1][1]) == 2 and self.loop.camera[-1][0] == 'copy'
+
+  def test_real_mdps_back_when_openpilot_stops(self):
+    # openpilot stalls: the panda keeps the real MDPS from the camera for 3 frames, then forwards it again
+    self.loop.engage()
+    for _ in range(50):
+      self.loop.step(enabled=True, lat_active=True, angle=5.)
+    start = len(self.loop.camera)
+    for _ in range(6):
+      self.loop.rx()
+    assert [kind for kind, _ in self.loop.camera[start:]] == ['real'] * 3  # frames 4, 5 and 6 of the stall
+
+  def test_stale_camera_request(self):
+    # the camera's LFA_ALT stops: openpilot keeps copying its last request, the panda refuses the copies 10 MDPS frames
+    # on and the camera gets the real MDPS back
+    del self.loop.bench.cam_values['LFA_ALT']
+    sends = [only(self.loop.step(), MDPS)[3] for _ in range(20)]
+    assert sends == [True] * 9 + [False] * 11
+    assert [kind for kind, _ in self.loop.camera[-8:]] == ['real'] * 8
+
+  def test_no_copy_before_the_camera(self):
+    # the camera's request unknown since start: no copy, the real MDPS forwarded
+    loop = Loop()
+    del loop.bench.cam_values['LFA_ALT']
+    for _ in range(20):
+      assert not [s for s in loop.step() if s[0] == MDPS]
+    assert [kind for kind, _ in loop.camera] == ['real'] * 20
+
+
+class TestIoniq9CameraFaultReplay(unittest.TestCase):
+  """The 08:59 fault (2026-12-17, segment 11, 57.9-58.9 s): the real MDPS and camera LFA_ALT frames through the panda, with
+  openpilot's copy after each real MDPS frame. The camera's own request was 1 throughout; openpilot engaged at 0.26 s."""
+
+  @classmethod
+  def setUpClass(cls):
+    with open(os.path.join(os.path.dirname(__file__), 'data', 'ioniq9_camera_fault_20261217.json')) as f:
+      cls.frames = [(t, addr, src, bytes.fromhex(dat)) for t, addr, src, dat in json.load(f)['frames']]
+
+  def replay(self, copies: bool):
+    lib = libsafety_py.libsafety
+    param = HyundaiSafetyFlags.EV_GAS | HyundaiSafetyFlags.CAMERA_SCC | HyundaiSafetyFlags.CANFD_ANGLE_STEERING
+    assert lib.set_safety_hooks(structs.CarParams.SafetyModel.hyundaiCanfd, int(param)) == 0
+    lib.init_tests()
+    camera_dat, seen, refused, counter = None, [], 0, 0
+    for t, addr, src, dat in self.frames:
+      lib.set_timer(t)
+      if src == 128:  # openpilot's LFA_ALT, as logged: not replayed, the MDPS already reacts to it
+        continue
+      if (addr, src) == (MDPS, E) and lib.safety_fwd_hook(E, MDPS) == CAM:
+        seen.append((t, 'real', mdps_lv2(dat), camera_dat[3] >> 4 if camera_dat else None))
+      lib.safety_rx_hook(libsafety_py.make_CANPacket(addr, src, dat))
+      if src == CAM:
+        camera_dat = dat
+      elif copies and camera_dat is not None:
+        counter = (counter + 1) % 256
+        addr_c, copy, bus = create_mdps_copy(CanBus(None, {0: {}, 1: {}, 2: {}}), dat, camera_dat[3] >> 4, counter)
+        if lib.safety_tx_hook(libsafety_py.make_CANPacket(addr_c, bus, copy)):
+          seen.append((t, 'copy', mdps_lv2(copy), camera_dat[3] >> 4))
+        else:
+          refused += 1
+    return seen, refused
+
+  def test_fixture(self):
+    real = [(t, mdps_lv2(d)) for t, a, s, d in self.frames if (a, s) == (MDPS, E)]
+    camera = {d[3] >> 4 for t, a, s, d in self.frames if (a, s) == (LFA_ALT, CAM)}
+    assert camera == {1}
+    assert real[0][1] == 1 and real[-1][1] == 2 and len(real) > 90
+
+  def test_without_copies_the_camera_sees_openpilot(self):
+    # S4 as it drove: every real frame forwarded, ACTIVE against the camera's 1 from 0.27 s to the end (0.54 s and more)
+    seen, _ = self.replay(copies=False)
+    assert {kind for _, kind, _, _ in seen} == {'real'}
+    mismatch = [t for t, _, lv2, own in seen if (lv2, own) == (2, 1)]
+    assert 0.25 < mismatch[0] / 1e6 < 0.3 and (mismatch[-1] - mismatch[0]) / 1e6 > 0.5
+    assert len(mismatch) == len([x for x in seen if x[0] >= mismatch[0]])  # from the engage on, every frame
+
+  def test_with_copies_the_camera_sees_its_own_request(self):
+    seen, refused = self.replay(copies=True)
+    assert refused == 0
+    copies = [x for x in seen if x[1] == 'copy']
+    assert copies and all(lv2 == own for _, _, lv2, own in copies)
+    # after the first copy, real frames reach the camera no more
+    assert not [x for x in seen if x[1] == 'real' and x[0] > copies[0][0]]
 
 
 class TestIoniq9AngleSteeringRefused(unittest.TestCase):

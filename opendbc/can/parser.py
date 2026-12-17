@@ -28,6 +28,7 @@ class MessageState:
   timestamps: deque[int] = field(default_factory=lambda: deque(maxlen=500))
   counter: int = 0
   counter_fail: int = 0
+  dat: bytes = b""  # the last frame that passed the checksum and counter checks
   first_seen_nanos: int = 0
   last_warning_log_nanos: int = 0
 
@@ -77,6 +78,7 @@ class MessageState:
     for i, v in enumerate(tmp_vals):
       self.vals[i] = v
       self.all_vals[i].append(v)
+    self.dat = bytes(dat)
 
     self.timestamps.append(nanos)
 

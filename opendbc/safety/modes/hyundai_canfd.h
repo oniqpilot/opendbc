@@ -46,6 +46,10 @@
 #define HYUNDAI_CANFD_SCC_ADDR_CHECK(scc_bus)                                                                            \
   {.msg = {{0x1a0, (scc_bus), 32, 50U, .max_counter = 0xffU, .ignore_quality_flag = true}, { 0 }, { 0 }}},  \
 
+// angle steering: the camera's own LFA_ALT, the request it believes the MDPS acts on (mirrored in the MDPS copy)
+#define HYUNDAI_CANFD_CAMERA_LFA_ALT_CHECK                                                                         \
+  {.msg = {{0xcb, 2, 24, 100U, .max_counter = 0xffU, .ignore_quality_flag = true}, { 0 }, { 0 }}},  \
+
 static unsigned int hyundai_canfd_get_lka_addr(void) {
   return safety_setup.hyundai_canfd_lka_steer_msg_alt ? 0x110U : 0x50U;
 }
@@ -65,6 +69,64 @@ static uint32_t hyundai_canfd_get_checksum(const CANPacket_t *msg) {
   return chksum;
 }
 
+// Angle steering, MDPS copy to the camera. The camera checks the MDPS's ADASAciActvSta_Lv2 against its own LFA_ALT request:
+// seeing "ACTIVE" for an angle request it never sent (openpilot's), it latched FCA / LCA / DAS faults within 0.54 s (Ioniq 9,
+// 2026-12-17). openpilot sends it the real MDPS frame with only that nibble set to the camera's own request, as the oniqpilot
+// fork did on the car. Counts are in real MDPS frames (100 Hz).
+#define HYUNDAI_MDPS_FWD_BLOCK_FRAMES 3U       // ~30 ms: the camera gets the real MDPS back once openpilot stops sending
+#define HYUNDAI_MDPS_MAX_COPIES_PER_RX 3U      // copies between two real frames: openpilot catches up after a lag (logs)
+#define HYUNDAI_CAMERA_LV2_FRESH_FRAMES 10U    // ~100 ms without the camera's LFA_ALT: its request is unknown
+
+static void hyundai_canfd_mdps_rx(const CANPacket_t *msg) {
+  for (uint32_t i = 0U; i < HYUNDAI_MDPS_LEN; i++) {
+    safety.hyundai_mdps_rx[safety.hyundai_mdps_rx_next][i] = msg->data[i];
+  }
+  safety.hyundai_mdps_rx_next = (uint8_t)((safety.hyundai_mdps_rx_next + 1U) % HYUNDAI_MDPS_RX_HISTORY);
+  safety.hyundai_mdps_rx_count = safety_min_uint8(safety.hyundai_mdps_rx_count + 1U, (uint8_t)HYUNDAI_MDPS_RX_HISTORY);
+  safety.hyundai_mdps_tx_since_rx = 0U;
+  if (safety.hyundai_mdps_fwd_block > 0U) {
+    safety.hyundai_mdps_fwd_block--;
+  }
+  if (safety.hyundai_camera_lv2_fresh > 0U) {
+    safety.hyundai_camera_lv2_fresh--;
+  }
+}
+
+static void hyundai_canfd_camera_lfa_alt_rx(const CANPacket_t *msg) {
+  safety.hyundai_camera_lv2[safety.hyundai_camera_lv2_next] = msg->data[3] >> 4;  // ADAS_ActvACILvl2Sta, bits 28-31
+  safety.hyundai_camera_lv2_next = (uint8_t)((safety.hyundai_camera_lv2_next + 1U) % HYUNDAI_CAMERA_LV2_HISTORY);
+  safety.hyundai_camera_lv2_count = safety_min_uint8(safety.hyundai_camera_lv2_count + 1U, (uint8_t)HYUNDAI_CAMERA_LV2_HISTORY);
+  safety.hyundai_camera_lv2_fresh = HYUNDAI_CAMERA_LV2_FRESH_FRAMES;
+}
+
+// The copy is a recent real MDPS frame (the last few, fresh) with a valid checksum, any counter, and in byte 18 bits 0-3
+// (MDPS_ADASAciActvSta_Lv2) one of the camera's last requests. Anything else would show the camera an MDPS that is not there.
+static bool hyundai_canfd_mdps_copy_violation(const CANPacket_t *msg) {
+  bool violation = (safety.hyundai_mdps_rx_count == 0U) || (safety.hyundai_mdps_tx_since_rx >= HYUNDAI_MDPS_MAX_COPIES_PER_RX) ||
+                   (safety.hyundai_camera_lv2_count == 0U) || (safety.hyundai_camera_lv2_fresh == 0U) ||
+                   (hyundai_common_canfd_compute_checksum(msg) != hyundai_canfd_get_checksum(msg));
+
+  if (!violation) {
+    const uint8_t lv2 = msg->data[18] & 0xFU;
+    bool camera_request = false;
+    for (uint32_t i = 0U; i < safety.hyundai_camera_lv2_count; i++) {
+      camera_request = camera_request || (safety.hyundai_camera_lv2[i] == lv2);
+    }
+
+    bool real_frame = false;
+    for (uint32_t j = 0U; j < safety.hyundai_mdps_rx_count; j++) {
+      bool same = true;
+      for (uint32_t i = 3U; i < HYUNDAI_MDPS_LEN; i++) {
+        const uint8_t mask = (i == 18U) ? 0xF0U : 0xFFU;
+        same = same && ((msg->data[i] & mask) == (safety.hyundai_mdps_rx[j][i] & mask));
+      }
+      real_frame = real_frame || same;
+    }
+    violation = !camera_request || !real_frame;
+  }
+  return violation;
+}
+
 static void hyundai_canfd_rx_hook(const CANPacket_t *msg) {
   const unsigned pt_bus = safety_setup.hyundai_canfd_lka_steer_msg ? 1U : 0U;
   const unsigned int scc_bus = safety_setup.hyundai_camera_scc ? 2U : pt_bus;
@@ -77,7 +139,12 @@ static void hyundai_canfd_rx_hook(const CANPacket_t *msg) {
     // MDPS_EstStrAnglVal, 0.1 deg, the same sign and scale as the LFA_ALT angle command
     if (safety_setup.hyundai_canfd_angle_steering) {
       update_sample(&safety.angle_meas, to_signed(GET_BYTES_LE(msg, 16, 2), 16));
+      hyundai_canfd_mdps_rx(msg);
     }
+  }
+
+  if (safety_setup.hyundai_canfd_angle_steering && msg_matches(msg, 0xcbU, 2U)) {
+    hyundai_canfd_camera_lfa_alt_rx(msg);
   }
 
   // cruise buttons
@@ -224,6 +291,16 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *msg) {
     tx = false;
   }
 
+  // the MDPS copy to the camera (allowed on bus 2 in angle mode only)
+  if (msg->addr == 0xeaU) {
+    if (hyundai_canfd_mdps_copy_violation(msg)) {
+      tx = false;
+    } else {
+      safety.hyundai_mdps_fwd_block = HYUNDAI_MDPS_FWD_BLOCK_FRAMES;
+      safety.hyundai_mdps_tx_since_rx = safety_min_uint8(safety.hyundai_mdps_tx_since_rx + 1U, 255U);
+    }
+  }
+
   // cruise buttons check
   if (msg->addr == 0x1cfU) {
     uint8_t button = msg->data[2] & 0x7U;
@@ -322,10 +399,12 @@ static safety_config hyundai_canfd_init(uint16_t param) {
     HYUNDAI_CANFD_SCC_CONTROL_COMMON_TX_MSGS(0, (longitudinal)) \
     {0x160, 0, 16, .check_relay = (longitudinal)}, /* ADRV_0x160 */ \
 
-  // the camera's LFA_ALT is blocked and openpilot's replaces it
+  // the camera's LFA_ALT is blocked and openpilot's replaces it. The camera gets openpilot's copy of the MDPS, which the
+  // fwd hook keeps the real one from only while openpilot sends it (hyundai_canfd_mdps_copy_violation)
 #define HYUNDAI_CANFD_LFA_STEERING_CAMERA_SCC_ANGLE_TX_MSGS(longitudinal) \
     HYUNDAI_CANFD_LFA_STEERING_CAMERA_SCC_TX_MSGS(longitudinal) \
     {0xCB, 0, 24, .check_relay = true}, /* LFA_ALT */ \
+    {0xEA, 2, 24, .check_relay = false}, /* MDPS, to the camera */ \
 
   hyundai_common_init(param);
 
@@ -353,6 +432,16 @@ static safety_config hyundai_canfd_init(uint16_t param) {
         HYUNDAI_CANFD_ALT_BUTTONS_RX_CHECKS(0)
       };
 
+      static const RxCheck hyundai_canfd_angle_long_rx_checks[] = {
+        HYUNDAI_CANFD_STD_BUTTONS_RX_CHECKS(0)
+        HYUNDAI_CANFD_CAMERA_LFA_ALT_CHECK
+      };
+
+      static const RxCheck hyundai_canfd_alt_buttons_angle_long_rx_checks[] = {
+        HYUNDAI_CANFD_ALT_BUTTONS_RX_CHECKS(0)
+        HYUNDAI_CANFD_CAMERA_LFA_ALT_CHECK
+      };
+
       static const CanMsg hyundai_canfd_lfa_steering_camera_scc_tx_msgs[] = {
         HYUNDAI_CANFD_LFA_STEERING_CAMERA_SCC_TX_MSGS(true)
       };
@@ -361,7 +450,13 @@ static safety_config hyundai_canfd_init(uint16_t param) {
         HYUNDAI_CANFD_LFA_STEERING_CAMERA_SCC_ANGLE_TX_MSGS(true)
       };
 
-      if (safety_setup.hyundai_canfd_alt_buttons) {
+      if (safety_setup.hyundai_canfd_angle_steering) {
+        if (safety_setup.hyundai_canfd_alt_buttons) {
+          SET_RX_CHECKS(hyundai_canfd_alt_buttons_angle_long_rx_checks, ret);
+        } else {
+          SET_RX_CHECKS(hyundai_canfd_angle_long_rx_checks, ret);
+        }
+      } else if (safety_setup.hyundai_canfd_alt_buttons) {
         SET_RX_CHECKS(hyundai_canfd_alt_buttons_long_rx_checks, ret);
       } else {
         SET_RX_CHECKS(hyundai_canfd_long_rx_checks, ret);
@@ -424,6 +519,18 @@ static safety_config hyundai_canfd_init(uint16_t param) {
         HYUNDAI_CANFD_SCC_ADDR_CHECK(2)
       };
 
+      static const RxCheck hyundai_canfd_angle_rx_checks[] = {
+        HYUNDAI_CANFD_STD_BUTTONS_RX_CHECKS(0)
+        HYUNDAI_CANFD_SCC_ADDR_CHECK(2)
+        HYUNDAI_CANFD_CAMERA_LFA_ALT_CHECK
+      };
+
+      static const RxCheck hyundai_canfd_alt_buttons_angle_rx_checks[] = {
+        HYUNDAI_CANFD_ALT_BUTTONS_RX_CHECKS(0)
+        HYUNDAI_CANFD_SCC_ADDR_CHECK(2)
+        HYUNDAI_CANFD_CAMERA_LFA_ALT_CHECK
+      };
+
       static const CanMsg hyundai_canfd_lfa_steering_camera_scc_tx_msgs[] = {
         HYUNDAI_CANFD_LFA_STEERING_CAMERA_SCC_TX_MSGS(false)
       };
@@ -438,7 +545,13 @@ static safety_config hyundai_canfd_init(uint16_t param) {
         SET_TX_MSGS(hyundai_canfd_lfa_steering_camera_scc_tx_msgs, ret);
       }
 
-      if (safety_setup.hyundai_canfd_alt_buttons) {
+      if (safety_setup.hyundai_canfd_angle_steering) {
+        if (safety_setup.hyundai_canfd_alt_buttons) {
+          SET_RX_CHECKS(hyundai_canfd_alt_buttons_angle_rx_checks, ret);
+        } else {
+          SET_RX_CHECKS(hyundai_canfd_angle_rx_checks, ret);
+        }
+      } else if (safety_setup.hyundai_canfd_alt_buttons) {
         SET_RX_CHECKS(hyundai_canfd_alt_buttons_rx_checks, ret);
       } else {
         SET_RX_CHECKS(hyundai_canfd_rx_checks, ret);
@@ -449,10 +562,16 @@ static safety_config hyundai_canfd_init(uint16_t param) {
   return ret;
 }
 
+// while openpilot sends the camera its MDPS copy, the real MDPS is not forwarded to it
+static bool hyundai_canfd_fwd_hook(int bus_num, int addr) {
+  return (bus_num == 0) && (addr == 0xEA) && (safety.hyundai_mdps_fwd_block > 0U);
+}
+
 static const safety_hooks hyundai_canfd_hooks = {
   .init = hyundai_canfd_init,
   .rx = hyundai_canfd_rx_hook,
   .tx = hyundai_canfd_tx_hook,
+  .fwd = hyundai_canfd_fwd_hook,
   .get_counter = hyundai_canfd_get_counter,
   .get_checksum = hyundai_canfd_get_checksum,
   .compute_checksum = hyundai_common_canfd_compute_checksum,

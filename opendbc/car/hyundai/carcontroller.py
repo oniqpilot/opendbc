@@ -75,6 +75,7 @@ class CarController(CarControllerBase):
       self.VM = VehicleModel(get_safety_CP())
       self.apply_angle_last = 0.
       self.angle_gain = 0  # raw counts of ANGLE_GAIN_SCALE
+      self.mdps_copy_counter = -1  # the MDPS copy's counter, seeded from the real MDPS
 
   def update(self, CC, CS, now_nanos):
     actuators = CC.actuators
@@ -287,8 +288,17 @@ class CarController(CarControllerBase):
       self.angle_gain = min(max(target, self.angle_gain - self.params.ANGLE_GAIN_STEP_DOWN),
                             self.angle_gain + self.params.ANGLE_GAIN_STEP_UP)
 
-    return [
+    msgs = [
       hyundaicanfd.create_angle_steering(self.packer, self.CAN, lat_active, self.apply_angle_last,
                                          self.angle_gain * self.params.ANGLE_GAIN_SCALE),
       hyundaicanfd.create_angle_car_lfa(self.packer, self.CAN, lat_active),
     ]
+
+    # every frame, steering or not, so the camera reads one MDPS stream: the real MDPS, but with the angle control state
+    # the camera itself requests (ADAS_ActvACILvl2Sta, LFA_ALT bits 28-31)
+    if CS.mdps_dat and CS.camera_lfa_alt_dat:
+      if self.mdps_copy_counter < 0:
+        self.mdps_copy_counter = CS.mdps_dat[2]
+      self.mdps_copy_counter = (self.mdps_copy_counter + 1) % 256
+      msgs.append(hyundaicanfd.create_mdps_copy(self.CAN, CS.mdps_dat, CS.camera_lfa_alt_dat[3] >> 4, self.mdps_copy_counter))
+    return msgs

@@ -275,6 +275,10 @@ typedef struct {
   struct sample_t meas;          // last 6 steer curvatures
 } CurvatureSteeringState;
 
+#define HYUNDAI_MDPS_LEN 24U
+#define HYUNDAI_MDPS_RX_HISTORY 4U
+#define HYUNDAI_CAMERA_LV2_HISTORY 3U
+
 typedef struct {
   // This can be set by the safety hooks
   bool controls_allowed;
@@ -328,6 +332,17 @@ typedef struct {
 
   uint8_t hyundai_last_button_interaction;  // button messages since the user pressed an enable button
   uint8_t hyundai_canfd_speed_samples;      // wheel speed frames since init, up to MAX_SAMPLE_VALS: angle steering needs a full speed filter
+  // angle steering: openpilot's copy of the MDPS (0xEA) to the camera. Counted in real MDPS frames (100 Hz), not time, so
+  // the two safety copies agree. Zero (the state after init) means nothing seen yet and forwarding unblocked.
+  uint8_t hyundai_mdps_rx[HYUNDAI_MDPS_RX_HISTORY][HYUNDAI_MDPS_LEN];  // last real MDPS frames from bus 0, ring
+  uint8_t hyundai_mdps_rx_next;            // next ring slot
+  uint8_t hyundai_mdps_rx_count;           // filled ring slots
+  uint8_t hyundai_mdps_tx_since_rx;        // copies sent since the last real MDPS frame
+  uint8_t hyundai_mdps_fwd_block;          // real MDPS frames still kept from the camera after the last copy
+  uint8_t hyundai_camera_lv2[HYUNDAI_CAMERA_LV2_HISTORY];  // the camera's own LFA_ALT ADAS_ActvACILvl2Sta, ring
+  uint8_t hyundai_camera_lv2_next;
+  uint8_t hyundai_camera_lv2_count;
+  uint8_t hyundai_camera_lv2_fresh;        // real MDPS frames before the camera's last LFA_ALT counts as stale
 
   bool tesla_stock_aeb;
   // Only rising edges while controls are not allowed are considered for these systems:
