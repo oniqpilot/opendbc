@@ -990,6 +990,73 @@ class TestIoniq9StartAgreement(unittest.TestCase):
     rises = [i for i in range(1, len(lvl2)) if lvl2[i] == 2 and lvl2[i - 1] == 1]
     assert rises == [19, 69, 119, 169, 219, 269, self.HOLD_MAX - 1] and set(lvl2[self.HOLD_MAX - 1:]) == {2}, (rises, lvl2)
 
+  def test_deadline_first(self):
+    # review r1 B1: the deadline is checked before agreement and the window, every frame. The wheel at 0: 60 deg asked for
+    # 279 frames then 0 for 20 (it agrees on the 299th frame and a window opens), or 280 then 0 for 20 (the 300th frame
+    # would agree and open a new window); then 60 again. Never held from the 300th frame on: it steers on, the command
+    # moving toward 60 at 0.1 deg a frame
+    for at_60, first in ((279, self.HOLD_MAX - 2), (280, self.HOLD_MAX - 1)):
+      self.setUp()
+      out = [self.frame(r) for r in [60.] * at_60 + [0.] * 20]
+      out += [self.frame(60.) for _ in range(150)]
+      lvl2 = [f['lvl2'] for f in out]
+      assert lvl2.index(2) == first and set(lvl2[first:]) == {2}, (at_60, lvl2[first - 2:first + 10])
+      assert all(self.held(f, 0.) for f in out[:first])
+      angles = [f['angle'] for f in out[at_60 + 20 - 1:]]
+      assert all(b - a == 1 for a, b in zip(angles, angles[1:], strict=False)), (at_60, angles)
+
+  def assert_fresh_start(self, out, restored):
+    """out from the frame steering is allowed again: held for HOLD_MAX - 1 frames at 60 deg off, started by the deadline"""
+    lvl2 = [f['lvl2'] for f in out]
+    assert lvl2.index(2) == self.HOLD_MAX - 1 and all(self.held(f, 0.) for f in out[:self.HOLD_MAX - 1]), \
+      (restored, lvl2.index(2) if 2 in lvl2 else None)
+
+  def test_brake_restarts_the_deadline(self):
+    # review r1 B4: CarControl stays enabled with lateral active throughout. 200 frames held at 60 deg off, the brake for 10
+    # frames (the panda exits), released, SET: the start begins again from the release, a full 300 frames to the deadline.
+    # With openpilot long (no stock cruise state to toggle) the panda takes SET back, so only the brake ends the start.
+    # The engaged SCC_CONTROL frames between the brake and SET are refused (openpilot itself disengages on the brake).
+    loop = self.loop = Loop(alpha_long=True)
+    loop.set_speed(20 * KPH)
+    for _ in range(10):
+      loop.step()
+    loop.engage()
+    loop.follow_angle = False
+    self.wheel(0.)
+
+    def frame():
+      sends = loop.step(enabled=True, lat_active=True, angle=60.)
+      assert all(allowed or addr == SCC_CONTROL for addr, _, _, allowed in sends), sends
+      return lfa_alt_fields(only(sends, LFA_ALT)[2])
+    assert all(self.held(frame(), 0.) for _ in range(200))
+    loop.bench.values['TCS']['DriverBraking'] = 1
+    assert all(self.held(frame(), 0.) for _ in range(10)) and not loop.lib.get_controls_allowed()
+    loop.bench.values['TCS']['DriverBraking'] = 0
+    out = []
+    for button in (Buttons.SET_DECEL, Buttons.SET_DECEL, Buttons.NONE):
+      loop.bench.values['CRUISE_BUTTONS']['CRUISE_BUTTONS'] = button
+      out.append(frame())
+    assert loop.lib.get_controls_allowed()
+    out += [frame() for _ in range(self.HOLD_MAX)]
+    self.assert_fresh_start(out, 'brake')
+
+  def test_cruise_off_restarts_the_deadline(self):
+    # review r1 B4: as above with the stock cruise going off for 10 frames, then SET and the stock cruise on again: the
+    # start begins again from the frame the cruise is on
+    for _ in range(200):
+      assert self.held(self.frame(60.), 0.)
+    self.loop.bench.cam_values['SCC_CONTROL']['ACCMode'] = 0
+    for _ in range(10):
+      assert self.held(self.frame(60.), 0.)
+    assert not self.loop.lib.get_controls_allowed()
+    for button in (Buttons.SET_DECEL, Buttons.SET_DECEL, Buttons.NONE):
+      self.loop.bench.values['CRUISE_BUTTONS']['CRUISE_BUTTONS'] = button
+      assert self.held(self.frame(60.), 0.)
+    self.loop.bench.cam_values['SCC_CONTROL']['ACCMode'] = 1
+    out = [self.frame(60.) for _ in range(self.HOLD_MAX + 10)]
+    assert self.loop.lib.get_controls_allowed()
+    self.assert_fresh_start(out, 'cruise')
+
   def test_hard_floor_and_gate_while_held(self):
     # held, then slowing below the gate and the floor: level 1 throughout (nothing to release), and back above 15 km/h a
     # fresh start, held 0.2 s even with the request at the wheel

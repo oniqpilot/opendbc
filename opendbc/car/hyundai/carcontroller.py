@@ -80,7 +80,7 @@ class CarController(CarControllerBase):
       self.start_frames = 0  # frames of this start, while everything else allows steering
       self.start_agree_frames = 0  # frames in a row with the request within START_AGREE_EXIT of the measured angle
       self.start_window = 0  # frames left in which a request off by START_AGREE_ENTER holds it again
-      self.start_slow = False  # started at START_HOLD_MAX_FRAMES: the command moves at START_SLOW_RATE until it catches up
+      self.start_slow = False  # past START_HOLD_MAX_FRAMES: the command moves at START_SLOW_RATE (window, then catching up)
 
   def update(self, CC, CS, now_nanos):
     actuators = CC.actuators
@@ -280,13 +280,20 @@ class CarController(CarControllerBase):
       self.start_held, self.start_frames, self.start_agree_frames, self.start_window, self.start_slow = True, 0, 0, 0, False
       return
     self.start_frames += 1
+    if self.start_frames >= self.params.START_HOLD_MAX_FRAMES:
+      # the start's deadline, before agreement and the window on every frame: never held again. A held start steers from
+      # here with a full window; inside a window (also a late agreement's) the command moves at START_SLOW_RATE instead
+      # of being held.
+      if self.start_held:
+        self.start_held, self.start_window, self.start_slow = False, self.params.START_WINDOW_FRAMES, True
+      elif self.start_window > 0:
+        self.start_window, self.start_slow = self.start_window - 1, True
+      return
     error = abs(request - measured)
     self.start_agree_frames = self.start_agree_frames + 1 if error < self.params.START_AGREE_EXIT else 0
     if self.start_held:
       if self.start_agree_frames >= self.params.START_AGREE_FRAMES:
         self.start_held, self.start_window = False, self.params.START_WINDOW_FRAMES
-      elif self.start_frames >= self.params.START_HOLD_MAX_FRAMES:
-        self.start_held, self.start_window, self.start_slow = False, 0, True
     elif self.start_window > 0:
       self.start_window -= 1
       if error > self.params.START_AGREE_ENTER:
@@ -328,7 +335,8 @@ class CarController(CarControllerBase):
     # the speed the panda uses is the wheel speed mean (vEgoRaw), filtered down by 1 m/s: this stays inside its limits
     self.apply_angle_last = apply_steer_angle_limits_vm(target_angle, self.apply_angle_last, CS.out.vEgoRaw,
                                                         CS.out.steeringAngleDeg, lat_active, self.params, self.VM)
-    if self.start_slow and abs(CC.actuators.steeringAngleDeg - self.apply_angle_last) < self.params.START_SLOW_CAUGHT:
+    if self.start_slow and self.start_window == 0 and \
+       abs(CC.actuators.steeringAngleDeg - self.apply_angle_last) < self.params.START_SLOW_CAUGHT:
       self.start_slow = False
 
     # torque reduction gain, in whole raw counts: 0 when not steering; starts at ANGLE_GAIN_MIN, ramps to ANGLE_GAIN_MAX,

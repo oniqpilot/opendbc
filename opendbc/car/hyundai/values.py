@@ -55,10 +55,12 @@ class CarControllerParams:
   # when not steering. It steers only once openpilot's request has been within START_AGREE_EXIT of the measured angle for
   # START_AGREE_FRAMES frames in a row. For START_WINDOW_FRAMES after that, a request more than START_AGREE_ENTER from the
   # measured angle holds it again, handing the wheel back as the low-speed gate does (gain down ANGLE_GAIN_STEP_DOWN a frame to
-  # ANGLE_GAIN_MIN, then level 1), until the request agrees again. START_HOLD_MAX_FRAMES after the start (one clock for the
-  # whole start, not restarted by a hold in the window) it steers anyway, the command moving to the request by at most
-  # START_SLOW_RATE a frame until it is within START_SLOW_CAUGHT of it, and no window check. The clock and the count only run
-  # while everything else allows steering (engaged, no brake, cruise on, above minSteerSpeed, the low-speed gate open).
+  # ANGLE_GAIN_MIN, then level 1), until the request agrees again. From START_HOLD_MAX_FRAMES after the start (one clock for
+  # the whole start, not restarted by a hold in the window, checked first on every frame) it is never held again. A held
+  # start steers from there; for the rest of the window (a full one for a held start, what is left of a late agreement's)
+  # the command moves to the request by at most START_SLOW_RATE a frame instead of being held, and after it until within
+  # START_SLOW_CAUGHT of the request. The clock and the count only run while everything else allows steering (engaged,
+  # no brake, cruise on, above minSteerSpeed, the low-speed gate open); any frame that does not ends the start.
   START_AGREE_EXIT = 15.  # deg
   START_AGREE_FRAMES = 20  # 0.2 s
   START_AGREE_ENTER = 30.  # deg
