@@ -760,7 +760,7 @@ class TestIoniq9LowSpeedGate(unittest.TestCase):
       loop.step()
     loop.engage()
     self.loop = loop
-    assert {f['lvl2'] for f, _ in self.drive(14, 200, angle=-30.)} == {1}
+    assert {f['lvl2'] for f, _ in self.drive(14, 200, angle=loop.measured())} == {1}  # in agreement: the gate alone holds it
     assert 2 in {f['lvl2'] for f, _ in self.drive(15.5, 50, angle=loop.measured())}
 
   def test_camera_across_the_gate(self):
@@ -802,9 +802,8 @@ class TestIoniq9StartAgreement(unittest.TestCase):
   2026-12-17, route 08: at 06:35:24 openpilot engaged at 14.8 km/h asking for -78 deg with the wheel at +3, and at 06:37:51
   it asked for 100 with the wheel at +28 and turned it to +70 in 0.45 s. The port sent level 2 on the first frame of both."""
 
-  ENTER, EXIT = CarControllerParams.START_AGREE_ENTER, CarControllerParams.START_AGREE_EXIT
-  AGREE, WINDOW = CarControllerParams.START_AGREE_FRAMES, CarControllerParams.START_WINDOW_FRAMES
-  HOLD_MAX = CarControllerParams.START_HOLD_MAX_FRAMES
+  # the PM's picks (2026-12-18), written out rather than read from CarControllerParams, so a changed constant fails here
+  EXIT, ENTER, AGREE, WINDOW, HOLD_MAX = 15., 30., 20, 100, 300
 
   def setUp(self):
     self.loop = Loop()
@@ -917,7 +916,8 @@ class TestIoniq9StartAgreement(unittest.TestCase):
     self.start()
     for _ in range(60):
       self.frame(0.)
-    assert self.frame(29.)['lvl2'] == 2
+    out = [self.frame(29.) for _ in range(5)]
+    assert all(f['lvl2'] == 2 for f in out) and all(b['gain'] >= a['gain'] for a, b in zip(out, out[1:], strict=False)), out
     before = self.frame(0.)
     out = [self.frame(31.) for _ in range(30)]
     release = [f for f in out if f['lvl2'] == 2]
@@ -929,12 +929,25 @@ class TestIoniq9StartAgreement(unittest.TestCase):
     assert [f['lvl2'] for f in out].index(2) == self.AGREE - 1 and out[self.AGREE - 1]['gain'] == 25
 
   def test_window_ends(self):
-    # past START_WINDOW_FRAMES a request far from the wheel is steered to as before (no hold)
+    # the 100th frame after the start is the window's last: 60 deg off there holds it; one frame later it is steered to
+    for steady, holds in ((self.WINDOW - 1, True), (self.WINDOW, False)):
+      self.setUp()
+      self.start()
+      for _ in range(steady):
+        self.frame(0.)
+      out = [self.frame(60.) for _ in range(100)]
+      if holds:
+        assert out[-1]['lvl2'] == 1 and all(f['angle'] <= out[0]['angle'] for f in out), out
+      else:
+        assert {f['lvl2'] for f in out} == {2} and out[-1]['angle'] > out[0]['angle'] + 500, out
+
+  def test_window_driver_holds_the_wheel(self):
+    # in the first second the command follows a request that moves slowly away while the driver holds the wheel at 0: once
+    # the request is more than 30 deg from the wheel (not from the command, which is near the request) it is handed back
     self.start()
-    for _ in range(self.WINDOW):
-      self.frame(0.)
-    out = [self.frame(60.) for _ in range(100)]
-    assert {f['lvl2'] for f in out} == {2} and out[-1]['angle'] > out[0]['angle']
+    out = [(r, self.frame(r)) for r in (0.5 * k for k in range(1, 90))]
+    held = next(i for i, (_, f) in enumerate(out) if f['gain'] < out[i - 1][1]['gain'])
+    assert 30. < out[held][0] <= 31. and abs(out[held - 1][1]['angle'] / 10 - out[held - 1][0]) < 2, out[held - 1:held + 1]
 
   def test_cap(self):
     # the request 60 deg off for good: level 1 for 299 frames, then steering at 0.1 deg a frame until within 1 deg of the
