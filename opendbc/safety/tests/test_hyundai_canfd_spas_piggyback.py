@@ -60,7 +60,7 @@ class TestSpasPiggybackBase(common.SafetyTestBase):
 
   def advance(self, us: int):
     self.t += us
-    self.safety.set_timer(self.t)
+    self.safety.set_timer(self.t % 2**32)  # the panda's 32-bit microsecond timer
 
   def tx(self, dat: bytes, bus: int = 0, addr: int = SPAS2) -> tuple[bool, bool]:
     """(allowed, held): held frames are never queued by the panda"""
@@ -193,6 +193,68 @@ class TestSpasPiggyback(TestSpasPiggybackBase):
       self.run_stock()
       self.advance(gap)
       self.assertEqual((allowed, allowed), self.tx(request(LEFT)))
+
+  def test_silence_ends_the_run(self):
+    # review r1: a stock silence over STOCK_FRESH_US ends the run even when the counter resumes in sequence
+    for gap, kept in ((STOCK_FRESH_US - 1, True), (STOCK_FRESH_US, False)):
+      self.setUp()
+      self.run_stock()
+      self.advance(gap - 30_000)
+      self.assertEqual((True, True), self.tx(request(LEFT)))  # the stock frame is still fresh here
+      self.advance(30_000)
+      self.assertEqual(kept, self.stock(step=False) is not None, gap)
+      self.assertEqual(STOCK_RUN if kept else 1, self.safety.safety_a.state.hyundai_spas_stock_run)
+    self.run_stock(STOCK_RUN - 1)  # a fresh run again after the silence
+    self.assertEqual((True, True), self.tx(request(LEFT)))
+
+  def test_windows_expire_on_any_frame(self):
+    # the run and the request expire on whatever frame comes next, not only on the next SPAS2
+    for frame in ("rx", "tx"):
+      for wait, expired in ((REQUEST_US - 1, False), (REQUEST_US, True)):
+        self.setUp()
+        self.run_stock()
+        self.tx(request(LEFT))
+        self.advance(wait)
+        if frame == "rx":
+          self.rx(bytes(24), bus=2, addr=0x1A0)
+        else:
+          self.tx(bytes(16), addr=0x12A)
+        for copy in ("safety_a", "safety_b"):
+          self.assertEqual(0 if expired else LEFT, getattr(self.safety, copy).state.hyundai_spas_request, (frame, wait))
+      self.advance(STOCK_FRESH_US - REQUEST_US)
+      self.rx(bytes(24), bus=2, addr=0x1A0) if frame == "rx" else self.tx(bytes(16), addr=0x12A)
+      self.assertEqual(0, self.safety.safety_a.state.hyundai_spas_stock_run)
+
+  def tick(self, n: int, us: int = 0):
+    for _ in range(n):
+      self.advance(us)
+      self.safety.safety_tick()
+
+  def test_timer_wrap(self):
+    # review r1: after a silence of a whole 32-bit microsecond timer cycle the timestamps look fresh again; the 1 Hz safety
+    # tick (always running on the panda) ends the run and the request anyway
+    self.run_stock()
+    self.assertEqual((True, True), self.tx(request(LEFT)))
+    t0 = self.t
+    self.tick(4294, 1_000_000)  # 71.6 min of silence, the safety tick running every second
+    self.tick(1, t0 + 2**32 + 10_000 - self.t)
+    self.assertEqual(10_000, (self.t - t0) % 2**32)  # the timer reads 10 ms after the request
+    self.assertIsNone(self.stock(step=False))  # counter in sequence: still not sent
+    self.assertEqual(1, self.safety.safety_a.state.hyundai_spas_stock_run)
+    self.assertEqual((False, False), self.tx(request(LEFT)))
+
+  def test_ticks_between_frames(self):
+    # one safety tick between frames is normal (it runs every second); two ticks mean over a second has passed
+    for ticks, kept in ((1, True), (2, False)):
+      self.setUp()
+      self.run_stock()
+      self.tick(ticks)
+      self.assertEqual(kept, self.tx(request(LEFT)) == (True, True), ticks)
+      self.setUp()
+      self.run_stock()
+      self.tx(request(LEFT))
+      self.tick(ticks)
+      self.assertEqual(kept, self.stock() is not None, ticks)
 
   def test_no_stock_frame_nothing_sent(self):
     # held, never sent on its own: without a stock frame nothing goes out (no direct send while the ECU is silent)
@@ -344,6 +406,21 @@ class TestSpasPiggybackRedundancy(TestSpasPiggybackBase):
       self.safety.safety_a.state.hyundai_spas_request = a
       self.safety.safety_b.state.hyundai_spas_request = b
       self.assertIsNone(self.stock())
+      self._assert_fault()
+
+  def test_request_refused_by_one_copy_is_never_sent(self):
+    # review r1: copy B refuses the request (its run is short), copy A takes it, and the fault resyncs B from A: the
+    # disagreement must cancel it, not carry it into both copies and out behind the next stock frame
+    for short in ("safety_a", "safety_b"):
+      self.setUp()
+      self.run_stock()
+      getattr(self.safety, short).state.hyundai_spas_stock_run = STOCK_RUN - 1
+      self.tx(request(LEFT))
+      self.assertTrue(self.safety.safety_redundancy_fault)
+      self.assertIsNone(self.stock())
+      self.run_stock(STOCK_RUN)
+      self.tx(request(LEFT))
+      self.assertIsNone(self.stock())  # nothing at all after a redundancy fault
       self._assert_fault()
 
   def test_held_mismatch_fails_closed(self):

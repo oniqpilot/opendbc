@@ -470,7 +470,8 @@ static bool packets_equal(const CANPacket_t *a, const CANPacket_t *b) {
 }
 
 // a frame the safety mode sends right behind msg on msg's bus without the tx hook: it built the frame from msg and from
-// a frame it held (CanMsg.held). Nothing is sent unless both copies built the same frame
+// a frame it held (CanMsg.held). Nothing is sent unless both copies built the same frame, and nothing at all after any
+// redundancy fault: the fault resyncs copy B from copy A, which would carry a request one copy refused into both
 bool safety_rx_tx_hook(const CANPacket_t *msg, CANPacket_t *to_send) {
   safety_ts = microsecond_timer_get();
   CANPacket_t to_send_b;
@@ -483,7 +484,7 @@ bool safety_rx_tx_hook(const CANPacket_t *msg, CANPacket_t *to_send) {
     same = packets_equal(to_send, &to_send_b);
   }
   (void)safety_redundancy_check(same);
-  return send && same;
+  return send && same && !safety_redundancy_fault;
 }
 
 // 1Hz safety function called by main

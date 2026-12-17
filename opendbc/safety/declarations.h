@@ -356,6 +356,8 @@ typedef struct {
   uint8_t hyundai_spas_stock_run;          // valid stock SPAS2 frames in a row with advancing counters, capped
   uint32_t hyundai_spas_request_ts;
   uint32_t hyundai_spas_stock_ts;          // the last valid stock SPAS2
+  uint32_t hyundai_spas_request_tick;      // safety_mode_cnt (1 Hz, never wraps) at those two times: the microsecond
+  uint32_t hyundai_spas_stock_tick;        // timestamps alone wrap every 71.6 min
 
   bool tesla_stock_aeb;
   // Only rising edges while controls are not allowed are considered for these systems:

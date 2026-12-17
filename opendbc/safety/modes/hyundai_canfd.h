@@ -290,7 +290,9 @@ static bool hyundai_canfd_lfa_alt_violation(const CANPacket_t *msg) {
 // repeats a counter: Carrot found the lamp ignored a frame on its own counter) and the checksum redone.
 // Fail closed: nothing is sent without a running stock stream, the stock stream is seen only by the rx_tx hook (a panda
 // that never calls it takes no request), a request is used at most once and within HYUNDAI_SPAS_REQUEST_US, and a stock
-// frame showing an active parking function or its own lamp request is never followed.
+// frame showing an active parking function or its own lamp request is never followed. Both windows are enforced on every
+// frame either hook sees (hyundai_canfd_spas_expire), so a silence ends the stock run and the request whatever the
+// counter or the 32-bit timer does afterwards.
 #define HYUNDAI_SPAS2_ADDR 0x16AU
 #define HYUNDAI_SPAS2_LEN 32U
 #define HYUNDAI_SPAS_STOCK_RUN 10U             // valid stock frames in a row (advancing counter) before a request is taken
@@ -307,8 +309,24 @@ static bool hyundai_canfd_spas_checksum_valid(const CANPacket_t *msg) {
   return hyundai_common_canfd_compute_checksum(msg) == hyundai_canfd_get_checksum(msg);
 }
 
+// the stock run ends HYUNDAI_SPAS_STOCK_FRESH_US after the last valid stock frame, a request HYUNDAI_SPAS_REQUEST_US after
+// it was taken; called for every frame both hooks see. The 1 Hz safety tick count covers a silence long enough for the
+// microsecond timer to wrap (more than one tick apart is far past either window)
+static bool hyundai_canfd_spas_expired(uint32_t ts, uint32_t tick, uint32_t window_us) {
+  return (safety_get_ts_elapsed(safety_ts, ts) >= window_us) || ((safety.safety_mode_cnt - tick) > 1U);
+}
+
+static void hyundai_canfd_spas_expire(void) {
+  if (hyundai_canfd_spas_expired(safety.hyundai_spas_stock_ts, safety.hyundai_spas_stock_tick, HYUNDAI_SPAS_STOCK_FRESH_US)) {
+    safety.hyundai_spas_stock_run = 0U;
+  }
+  if (hyundai_canfd_spas_expired(safety.hyundai_spas_request_ts, safety.hyundai_spas_request_tick, HYUNDAI_SPAS_REQUEST_US)) {
+    safety.hyundai_spas_request = 0U;
+  }
+}
+
 // openpilot's SPAS2: zero apart from checksum, counter and BLINKER_CONTROL 0 (cancel), 3 or 4, taken only while the
-// stock stream runs
+// stock stream runs (hyundai_canfd_spas_expire ran first)
 static bool hyundai_canfd_spas_request_violation(const CANPacket_t *msg) {
   bool violation = !hyundai_canfd_spas_checksum_valid(msg);
   for (uint32_t i = 3U; i < HYUNDAI_SPAS2_LEN; i++) {
@@ -318,13 +336,15 @@ static bool hyundai_canfd_spas_request_violation(const CANPacket_t *msg) {
 
   const uint8_t blink = hyundai_canfd_spas_blinker(msg);
   violation = violation || ((blink != 0U) && (blink != HYUNDAI_SPAS_BLINK_LEFT) && (blink != HYUNDAI_SPAS_BLINK_RIGHT));
-  violation = violation || (safety.hyundai_spas_stock_run < HYUNDAI_SPAS_STOCK_RUN) ||
-              (safety_get_ts_elapsed(safety_ts, safety.hyundai_spas_stock_ts) >= HYUNDAI_SPAS_STOCK_FRESH_US);
+  violation = violation || (safety.hyundai_spas_stock_run < HYUNDAI_SPAS_STOCK_RUN);
   return violation;
 }
 
 static bool hyundai_canfd_rx_tx_hook(const CANPacket_t *msg, CANPacket_t *to_send) {
   bool send = false;
+  if (safety_setup.hyundai_canfd_spas_piggyback) {
+    hyundai_canfd_spas_expire();
+  }
   if (safety_setup.hyundai_canfd_spas_piggyback && msg_matches(msg, HYUNDAI_SPAS2_ADDR, 0U)) {
     const bool valid = (GET_LEN(msg) == HYUNDAI_SPAS2_LEN) && hyundai_canfd_spas_checksum_valid(msg);
     if (valid) {
@@ -333,6 +353,7 @@ static bool hyundai_canfd_rx_tx_hook(const CANPacket_t *msg, CANPacket_t *to_sen
       safety.hyundai_spas_stock_run = advancing ? safety_min_uint8(safety.hyundai_spas_stock_run + 1U, (uint8_t)HYUNDAI_SPAS_STOCK_RUN) : 1U;
       safety.hyundai_spas_stock_counter = msg->data[2];
       safety.hyundai_spas_stock_ts = safety_ts;
+      safety.hyundai_spas_stock_tick = safety.safety_mode_cnt;
     } else {
       safety.hyundai_spas_stock_run = 0U;
     }
@@ -340,8 +361,7 @@ static bool hyundai_canfd_rx_tx_hook(const CANPacket_t *msg, CANPacket_t *to_sen
     if (safety.hyundai_spas_request != 0U) {
       // byte 3 0x01 and byte 7 0: no parking function active (E0: PDW / park view changes both)
       const bool idle = (msg->data[3] == 0x01U) && (msg->data[7] == 0U) && (hyundai_canfd_spas_blinker(msg) == 0U);
-      const bool fresh = safety_get_ts_elapsed(safety_ts, safety.hyundai_spas_request_ts) < HYUNDAI_SPAS_REQUEST_US;
-      if (valid && (safety.hyundai_spas_stock_run >= HYUNDAI_SPAS_STOCK_RUN) && idle && fresh) {
+      if (valid && (safety.hyundai_spas_stock_run >= HYUNDAI_SPAS_STOCK_RUN) && idle) {
         *to_send = *msg;
         to_send->returned = 0U;
         to_send->rejected = 0U;
@@ -420,12 +440,16 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *msg) {
   }
 
   // SPAS2 blinker request (allowed on bus 0 with the piggyback only, held: hyundai_canfd_rx_tx_hook sends it)
+  if (safety_setup.hyundai_canfd_spas_piggyback) {
+    hyundai_canfd_spas_expire();
+  }
   if (msg->addr == HYUNDAI_SPAS2_ADDR) {
     if (hyundai_canfd_spas_request_violation(msg)) {
       tx = false;
     } else {
       safety.hyundai_spas_request = hyundai_canfd_spas_blinker(msg);
       safety.hyundai_spas_request_ts = safety_ts;
+      safety.hyundai_spas_request_tick = safety.safety_mode_cnt;
     }
   }
 
