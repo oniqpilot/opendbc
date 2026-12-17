@@ -69,6 +69,7 @@ class CarController(CarControllerBase):
     self.car_fingerprint = CP.carFingerprint
     self.last_button_frame = 0
     self.cancel_counter = 0
+    self.spas_blink_last = 0
 
     self.angle_control = bool(CP.flags & HyundaiFlags.ANGLE_CONTROL)
     if self.angle_control:
@@ -211,6 +212,15 @@ class CarController(CarControllerBase):
     # blinkers
     if lka_steering and self.CP.flags & HyundaiFlags.CANFD_ENABLE_BLINKERS:
       can_sends.extend(hyundaicanfd.create_spas_messages(self.packer, self.CAN, CC.leftBlinker, CC.rightBlinker))
+
+    # SPAS2 blinker piggyback (HyundaiSafetyFlags.CANFD_SPAS_PIGGYBACK, which the oniq layer sets at start for an opt-in):
+    # the panda holds each request and sends the parking ECU's next SPAS2 with BLINKER_CONTROL set. Every frame while a lamp
+    # is requested (100 Hz, the panda drops a request after 50 ms), then one cancel frame
+    if self.CP.safetyConfigs[-1].safetyParam & HyundaiSafetyFlags.CANFD_SPAS_PIGGYBACK:
+      blink = 3 if CC.leftBlinker else 4 if CC.rightBlinker else 0
+      if blink or self.spas_blink_last:
+        can_sends.append(hyundaicanfd.create_spas2_blinker(self.packer, self.CAN, blink))
+      self.spas_blink_last = blink
 
     if self.CP.openpilotLongitudinalControl:
       if lka_steering:

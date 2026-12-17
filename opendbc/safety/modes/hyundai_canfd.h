@@ -335,6 +335,105 @@ static bool hyundai_canfd_lfa_alt_violation(const CANPacket_t *msg) {
   return violation;
 }
 
+// SPAS2 blinker piggyback (HYUNDAI_PARAM_CANFD_SPAS_PIGGYBACK, angle steering on the camera-SCC harness only). SPAS2
+// (0x16A, bus 0) BLINKER_CONTROL (byte 16 bits 5-7: 3 left, 4 right) lights a turn lamp, but the car's parking ECU sends
+// its own SPAS2 at 50 Hz on bus 0 and never stops (Ioniq 9 E0, 2026-12-17: max gap 47 ms). A frame with the same id
+// queued at any moment can start together with the stock one, and the two then collide on the steering bus (Ioniq 5 PE,
+// Carrot: error frames in 78 of 111 tries, bus-off in 33). So openpilot's SPAS2 is never queued: the tx hook keeps its
+// BLINKER_CONTROL as a request (CanMsg.held), and the rx_tx hook sends one frame right behind the next stock SPAS2, when
+// the parking ECU has nothing pending for 20 ms. That frame is the stock frame itself (the parking ECU changes other bytes
+// with the park assist and between boots) with only BLINKER_CONTROL set, the stock counter + 1 (the next stock frame then
+// repeats a counter: Carrot found the lamp ignored a frame on its own counter) and the checksum redone.
+// Fail closed: nothing is sent without a running stock stream, the stock stream is seen only by the rx_tx hook (a panda
+// that never calls it takes no request), a request is used at most once and within HYUNDAI_SPAS_REQUEST_US, and a stock
+// frame showing an active parking function or its own lamp request is never followed. Both windows are enforced on every
+// frame either hook sees (hyundai_canfd_spas_expire), so a silence ends the stock run and the request whatever the
+// counter or the 32-bit timer does afterwards.
+#define HYUNDAI_SPAS2_ADDR 0x16AU
+#define HYUNDAI_SPAS2_LEN 32U
+#define HYUNDAI_SPAS_STOCK_RUN 10U             // valid stock frames in a row (advancing counter) before a request is taken
+#define HYUNDAI_SPAS_STOCK_FRESH_US 100000U    // a request is taken only this soon after the last valid stock frame
+#define HYUNDAI_SPAS_REQUEST_US 50000U         // a request older than this is dropped, not sent
+#define HYUNDAI_SPAS_BLINK_LEFT 3U
+#define HYUNDAI_SPAS_BLINK_RIGHT 4U
+
+static uint8_t hyundai_canfd_spas_blinker(const CANPacket_t *msg) {
+  return msg->data[16] >> 5;
+}
+
+static bool hyundai_canfd_spas_checksum_valid(const CANPacket_t *msg) {
+  return hyundai_common_canfd_compute_checksum(msg) == hyundai_canfd_get_checksum(msg);
+}
+
+// the stock run ends HYUNDAI_SPAS_STOCK_FRESH_US after the last valid stock frame, a request HYUNDAI_SPAS_REQUEST_US after
+// it was taken; called for every frame both hooks see. The 1 Hz safety tick count covers a silence long enough for the
+// microsecond timer to wrap (more than one tick apart is far past either window)
+static bool hyundai_canfd_spas_expired(uint32_t ts, uint32_t tick, uint32_t window_us) {
+  return (safety_get_ts_elapsed(safety_ts, ts) >= window_us) || ((safety.safety_mode_cnt - tick) > 1U);
+}
+
+static void hyundai_canfd_spas_expire(void) {
+  if (hyundai_canfd_spas_expired(safety.hyundai_spas_stock_ts, safety.hyundai_spas_stock_tick, HYUNDAI_SPAS_STOCK_FRESH_US)) {
+    safety.hyundai_spas_stock_run = 0U;
+  }
+  if (hyundai_canfd_spas_expired(safety.hyundai_spas_request_ts, safety.hyundai_spas_request_tick, HYUNDAI_SPAS_REQUEST_US)) {
+    safety.hyundai_spas_request = 0U;
+  }
+}
+
+// openpilot's SPAS2: zero apart from checksum, counter and BLINKER_CONTROL 0 (cancel), 3 or 4, taken only while the
+// stock stream runs (hyundai_canfd_spas_expire ran first)
+static bool hyundai_canfd_spas_request_violation(const CANPacket_t *msg) {
+  bool violation = !hyundai_canfd_spas_checksum_valid(msg);
+  for (uint32_t i = 3U; i < HYUNDAI_SPAS2_LEN; i++) {
+    const uint8_t allowed = (i == 16U) ? (msg->data[16] & 0xE0U) : 0U;
+    violation = violation || (msg->data[i] != allowed);
+  }
+
+  const uint8_t blink = hyundai_canfd_spas_blinker(msg);
+  violation = violation || ((blink != 0U) && (blink != HYUNDAI_SPAS_BLINK_LEFT) && (blink != HYUNDAI_SPAS_BLINK_RIGHT));
+  violation = violation || (safety.hyundai_spas_stock_run < HYUNDAI_SPAS_STOCK_RUN);
+  return violation;
+}
+
+static bool hyundai_canfd_rx_tx_hook(const CANPacket_t *msg, CANPacket_t *to_send) {
+  bool send = false;
+  if (safety_setup.hyundai_canfd_spas_piggyback) {
+    hyundai_canfd_spas_expire();
+  }
+  if (safety_setup.hyundai_canfd_spas_piggyback && msg_matches(msg, HYUNDAI_SPAS2_ADDR, 0U)) {
+    const bool valid = (GET_LEN(msg) == HYUNDAI_SPAS2_LEN) && hyundai_canfd_spas_checksum_valid(msg);
+    if (valid) {
+      const bool advancing = (safety.hyundai_spas_stock_run > 0U) &&
+                             (msg->data[2] == (uint8_t)(safety.hyundai_spas_stock_counter + 1U));
+      safety.hyundai_spas_stock_run = advancing ? safety_min_uint8(safety.hyundai_spas_stock_run + 1U, (uint8_t)HYUNDAI_SPAS_STOCK_RUN) : 1U;
+      safety.hyundai_spas_stock_counter = msg->data[2];
+      safety.hyundai_spas_stock_ts = safety_ts;
+      safety.hyundai_spas_stock_tick = safety.safety_mode_cnt;
+    } else {
+      safety.hyundai_spas_stock_run = 0U;
+    }
+
+    if (safety.hyundai_spas_request != 0U) {
+      // byte 3 0x01 and byte 7 0: no parking function active (E0: PDW / park view changes both)
+      const bool idle = (msg->data[3] == 0x01U) && (msg->data[7] == 0U) && (hyundai_canfd_spas_blinker(msg) == 0U);
+      if (valid && (safety.hyundai_spas_stock_run >= HYUNDAI_SPAS_STOCK_RUN) && idle) {
+        *to_send = *msg;
+        to_send->returned = 0U;
+        to_send->rejected = 0U;
+        to_send->data[2] = (uint8_t)(msg->data[2] + 1U);
+        to_send->data[16] = (uint8_t)((msg->data[16] & 0x1FU) | (uint8_t)((uint32_t)safety.hyundai_spas_request << 5U));
+        const uint32_t checksum = hyundai_common_canfd_compute_checksum(to_send);
+        to_send->data[0] = (uint8_t)(checksum & 0xFFU);
+        to_send->data[1] = (uint8_t)(checksum >> 8);
+        send = true;
+      }
+      safety.hyundai_spas_request = 0U;  // one request, at most one frame
+    }
+  }
+  return send;
+}
+
 static bool hyundai_canfd_tx_hook(const CANPacket_t *msg) {
   const TorqueSteeringLimits HYUNDAI_CANFD_STEERING_LIMITS = {
     .max_torque = 270,
@@ -393,6 +492,20 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *msg) {
     } else {
       safety.hyundai_mdps_tx_since_rx = safety_min_uint8(safety.hyundai_mdps_tx_since_rx + 1U, 255U);
       safety.hyundai_mdps_rx_since_copy = 0U;  // a copy reached the camera: keep blocking the real MDPS from it
+    }
+  }
+
+  // SPAS2 blinker request (allowed on bus 0 with the piggyback only, held: hyundai_canfd_rx_tx_hook sends it)
+  if (safety_setup.hyundai_canfd_spas_piggyback) {
+    hyundai_canfd_spas_expire();
+  }
+  if (msg->addr == HYUNDAI_SPAS2_ADDR) {
+    if (hyundai_canfd_spas_request_violation(msg)) {
+      tx = false;
+    } else {
+      safety.hyundai_spas_request = hyundai_canfd_spas_blinker(msg);
+      safety.hyundai_spas_request_ts = safety_ts;
+      safety.hyundai_spas_request_tick = safety.safety_mode_cnt;
     }
   }
 
@@ -458,6 +571,7 @@ static safety_config hyundai_canfd_init(uint16_t param) {
   const uint16_t HYUNDAI_PARAM_CANFD_LKA_STEER_MSG_ALT = 128;
   const uint16_t HYUNDAI_PARAM_CANFD_ALT_BUTTONS = 32;
   const uint16_t HYUNDAI_PARAM_CANFD_ANGLE_STEERING = 1024;
+  const uint16_t HYUNDAI_PARAM_CANFD_SPAS_PIGGYBACK = 8192;
 
   static const CanMsg HYUNDAI_CANFD_LKA_STEER_MSG_TX_MSGS[] = {
     HYUNDAI_CANFD_LKA_STEER_MSG_COMMON_TX_MSGS(0, 1)
@@ -515,6 +629,11 @@ static safety_config hyundai_canfd_init(uint16_t param) {
     {0xCB, 0, 24, .check_relay = true}, /* LFA_ALT */ \
     {0xEA, 2, 24, .check_relay = false}, /* MDPS, to the camera */ \
 
+  // the parking ECU's own SPAS2 is always on bus 0: no relay check. Held, never queued (hyundai_canfd_rx_tx_hook)
+#define HYUNDAI_CANFD_LFA_STEERING_CAMERA_SCC_ANGLE_SPAS_TX_MSGS(longitudinal) \
+    HYUNDAI_CANFD_LFA_STEERING_CAMERA_SCC_ANGLE_TX_MSGS(longitudinal) \
+    {0x16A, 0, 32, .check_relay = false, .held = true}, /* SPAS2 */ \
+
   hyundai_common_init(param);
 
   safety_setup.hyundai_canfd_alt_buttons = GET_FLAG(param, HYUNDAI_PARAM_CANFD_ALT_BUTTONS);
@@ -523,6 +642,8 @@ static safety_config hyundai_canfd_init(uint16_t param) {
   safety_setup.hyundai_canfd_angle_steering = GET_FLAG(param, HYUNDAI_PARAM_CANFD_ANGLE_STEERING) &&
                                               safety_setup.hyundai_camera_scc && !safety_setup.hyundai_canfd_lka_steer_msg;
   safety_setup.hyundai_camera_main_gate = safety_setup.hyundai_longitudinal && safety_setup.hyundai_canfd_angle_steering;
+  safety_setup.hyundai_canfd_spas_piggyback = GET_FLAG(param, HYUNDAI_PARAM_CANFD_SPAS_PIGGYBACK) &&
+                                             safety_setup.hyundai_canfd_angle_steering;
 
   safety_config ret;
   if (safety_setup.hyundai_longitudinal) {
@@ -563,6 +684,10 @@ static safety_config hyundai_canfd_init(uint16_t param) {
         HYUNDAI_CANFD_LFA_STEERING_CAMERA_SCC_ANGLE_TX_MSGS(true)
       };
 
+      static const CanMsg hyundai_canfd_lfa_steering_camera_scc_angle_spas_tx_msgs[] = {
+        HYUNDAI_CANFD_LFA_STEERING_CAMERA_SCC_ANGLE_SPAS_TX_MSGS(true)
+      };
+
       if (safety_setup.hyundai_canfd_angle_steering) {
         if (safety_setup.hyundai_canfd_alt_buttons) {
           SET_RX_CHECKS(hyundai_canfd_alt_buttons_angle_long_rx_checks, ret);
@@ -575,7 +700,9 @@ static safety_config hyundai_canfd_init(uint16_t param) {
         SET_RX_CHECKS(hyundai_canfd_long_rx_checks, ret);
       }
 
-      if (safety_setup.hyundai_canfd_angle_steering) {
+      if (safety_setup.hyundai_canfd_spas_piggyback) {
+        SET_TX_MSGS(hyundai_canfd_lfa_steering_camera_scc_angle_spas_tx_msgs, ret);
+      } else if (safety_setup.hyundai_canfd_angle_steering) {
         SET_TX_MSGS(hyundai_canfd_lfa_steering_camera_scc_angle_tx_msgs, ret);
       } else if (safety_setup.hyundai_camera_scc) {
         SET_TX_MSGS(hyundai_canfd_lfa_steering_camera_scc_tx_msgs, ret);
@@ -652,7 +779,13 @@ static safety_config hyundai_canfd_init(uint16_t param) {
         HYUNDAI_CANFD_LFA_STEERING_CAMERA_SCC_ANGLE_TX_MSGS(false)
       };
 
-      if (safety_setup.hyundai_canfd_angle_steering) {
+      static const CanMsg hyundai_canfd_lfa_steering_camera_scc_angle_spas_tx_msgs[] = {
+        HYUNDAI_CANFD_LFA_STEERING_CAMERA_SCC_ANGLE_SPAS_TX_MSGS(false)
+      };
+
+      if (safety_setup.hyundai_canfd_spas_piggyback) {
+        SET_TX_MSGS(hyundai_canfd_lfa_steering_camera_scc_angle_spas_tx_msgs, ret);
+      } else if (safety_setup.hyundai_canfd_angle_steering) {
         SET_TX_MSGS(hyundai_canfd_lfa_steering_camera_scc_angle_tx_msgs, ret);
       } else {
         SET_TX_MSGS(hyundai_canfd_lfa_steering_camera_scc_tx_msgs, ret);
@@ -687,6 +820,7 @@ static const safety_hooks hyundai_canfd_hooks = {
   .rx = hyundai_canfd_rx_hook,
   .tx = hyundai_canfd_tx_hook,
   .fwd = hyundai_canfd_fwd_hook,
+  .rx_tx = hyundai_canfd_rx_tx_hook,
   .get_counter = hyundai_canfd_get_counter,
   .get_checksum = hyundai_canfd_get_checksum,
   .compute_checksum = hyundai_common_canfd_compute_checksum,

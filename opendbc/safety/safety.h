@@ -427,6 +427,66 @@ int safety_fwd_hook(int bus_num, int addr) {
   return destination_bus;
 }
 
+static bool tx_held_copy(const CANPacket_t *msg) {
+  bool held = false;
+  for (int i = 0; i < safety_setup.current_safety_config.tx_msgs_len; i++) {
+    const CanMsg *m = &safety_setup.current_safety_config.tx_msgs[i];
+    if (m->held && msg_matches(msg, m->addr, m->bus, m->len)) {
+      held = true;
+    }
+  }
+  return held;
+}
+
+// an allowed frame that the safety mode keeps and sends itself (CanMsg.held): the caller must not queue it.
+// Fail closed: held if either copy holds it
+bool safety_tx_held(const CANPacket_t *msg) {
+  current_copy = &safety_b;
+  bool held_b = tx_held_copy(msg);
+  current_copy = &safety_a;
+  bool held = tx_held_copy(msg);
+  (void)safety_redundancy_check(held == held_b);
+  return held || held_b;
+}
+
+static bool rx_tx_hook_copy(const CANPacket_t *msg, CANPacket_t *to_send) {
+  bool send = false;
+  if (!safety.relay_malfunction && (safety_setup.current_hooks->rx_tx != NULL)) {
+    send = safety_setup.current_hooks->rx_tx(msg, to_send);
+  }
+  return send;
+}
+
+static bool packets_equal(const CANPacket_t *a, const CANPacket_t *b) {
+  const uint8_t *pa = (const uint8_t *)a;
+  const uint8_t *pb = (const uint8_t *)b;
+  bool equal = true;
+  for (uint32_t i = 0U; i < sizeof(CANPacket_t); i++) {
+    if (pa[i] != pb[i]) {
+      equal = false;
+    }
+  }
+  return equal;
+}
+
+// a frame the safety mode sends right behind msg on msg's bus without the tx hook: it built the frame from msg and from
+// a frame it held (CanMsg.held). Nothing is sent unless both copies built the same frame, and nothing at all after any
+// redundancy fault: the fault resyncs copy B from copy A, which would carry a request one copy refused into both
+bool safety_rx_tx_hook(const CANPacket_t *msg, CANPacket_t *to_send) {
+  safety_ts = microsecond_timer_get();
+  CANPacket_t to_send_b;
+  current_copy = &safety_b;
+  bool send_b = rx_tx_hook_copy(msg, &to_send_b);
+  current_copy = &safety_a;
+  bool send = rx_tx_hook_copy(msg, to_send);
+  bool same = send == send_b;
+  if (same && send) {
+    same = packets_equal(to_send, &to_send_b);
+  }
+  (void)safety_redundancy_check(same);
+  return send && same && !safety_redundancy_fault;
+}
+
 // 1Hz safety function called by main
 void safety_tick(void) {
   safety_ts = microsecond_timer_get();

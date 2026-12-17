@@ -100,6 +100,7 @@ typedef struct {
   uint8_t len;
   bool check_relay;              // if true, trigger relay malfunction if existence on destination bus and block forwarding to destination bus
   bool disable_static_blocking;  // if true, static blocking is disabled so safety mode can dynamically handle it (e.g. selective AEB pass-through)
+  bool held;                     // if true, an allowed frame is never queued: the mode keeps it and its rx_tx hook sends it
 } CanMsg;
 
 typedef enum {
@@ -228,6 +229,7 @@ typedef safety_config (*safety_hook_init)(uint16_t param);
 typedef void (*rx_hook)(const CANPacket_t *msg);
 typedef bool (*tx_hook)(const CANPacket_t *msg);  // returns true if the message is allowed
 typedef bool (*fwd_hook)(int bus_num, int addr);      // returns true if the message should be blocked from forwarding
+typedef bool (*rx_tx_hook)(const CANPacket_t *msg, CANPacket_t *to_send);  // returns true if to_send goes out right behind msg
 
 typedef struct {
   safety_hook_init init;
@@ -238,10 +240,13 @@ typedef struct {
   compute_checksum_t compute_checksum;
   get_counter_t get_counter;
   get_quality_flag_valid_t get_quality_flag_valid;
+  rx_tx_hook rx_tx;  // optional
 } safety_hooks;
 
 bool safety_rx_hook(const CANPacket_t *msg);
 bool safety_tx_hook(CANPacket_t *msg);
+bool safety_tx_held(const CANPacket_t *msg);
+bool safety_rx_tx_hook(const CANPacket_t *msg, CANPacket_t *to_send);
 bool get_longitudinal_allowed(void);
 
 // provided by the platform (firmware timer driver, or the test harness)
@@ -348,6 +353,14 @@ typedef struct {
   // angle steering, openpilot longitudinal: acc_main_on is the camera's own SCC_CONTROL MainMode_ACC (its MAIN), fresh
   uint8_t hyundai_camera_main_fresh;        // real MDPS frames before the camera's last SCC_CONTROL counts as stale
   uint32_t hyundai_camera_main_ts;          // safety_ts of the camera's last valid SCC_CONTROL (stale by the clock too)
+  // SPAS2 blinker piggyback (0x16A on bus 0, see hyundai_canfd.h): openpilot's request and the parking ECU's stock stream
+  uint8_t hyundai_spas_request;            // BLINKER_CONTROL openpilot asked for and is not yet sent: 0 none, 3 left, 4 right
+  uint8_t hyundai_spas_stock_counter;      // counter of the last valid stock SPAS2
+  uint8_t hyundai_spas_stock_run;          // valid stock SPAS2 frames in a row with advancing counters, capped
+  uint32_t hyundai_spas_request_ts;
+  uint32_t hyundai_spas_stock_ts;          // the last valid stock SPAS2
+  uint32_t hyundai_spas_request_tick;      // safety_mode_cnt (1 Hz, never wraps) at those two times: the microsecond
+  uint32_t hyundai_spas_stock_tick;        // timestamps alone wrap every 71.6 min
 
   bool tesla_stock_aeb;
   // Only rising edges while controls are not allowed are considered for these systems:
@@ -396,6 +409,7 @@ typedef struct {
   bool hyundai_canfd_lka_steer_msg_alt;
   bool hyundai_canfd_angle_steering;  // steering by angle on LFA_ALT (0xCB), camera-SCC harness only
   bool hyundai_camera_main_gate;      // openpilot longitudinal needs the camera's MAIN on (CAN-FD angle steering only)
+  bool hyundai_canfd_spas_piggyback;  // SPAS2 blinker piggyback, angle steering (camera-SCC harness) only
 
   bool nissan_alt_eps;
 

@@ -222,6 +222,12 @@ def create_spas_messages(packer, CAN, left_blink, right_blink):
   return ret
 
 
+def create_spas2_blinker(packer, CAN, blink):
+  # the SPAS2 blinker piggyback request: zero apart from checksum, counter and BLINKER_CONTROL (0 cancel, 3 left, 4 right).
+  # The panda never sends this frame: it copies the parking ECU's next SPAS2 and sets only BLINKER_CONTROL
+  return packer.make_can_msg("SPAS2", CAN.ECAN, {"BLINKER_CONTROL": blink})
+
+
 def create_fca_warning_light(packer, CAN, frame):
   ret = []
 

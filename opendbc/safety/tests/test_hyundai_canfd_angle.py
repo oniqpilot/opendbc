@@ -846,6 +846,18 @@ class TestHyundaiCanfdAngleSteeringLongAltButtons(TestHyundaiCanfdAngleSteeringL
     return self.packer.make_can_msg_safety("CRUISE_BUTTONS_ALT", self.PT_BUS if bus is None else bus, values)
 
 
+# the generic suite with the SPAS2 blinker piggyback on (its behavior in test_hyundai_canfd_spas_piggyback.py): SPAS2 is allowed
+# on bus 0 without a relay check (the parking ECU always sends it) and forwarding is unchanged
+class TestHyundaiCanfdAngleSteeringSpas(TestHyundaiCanfdAngleSteeringBase):
+  SAFETY_PARAM = TestHyundaiCanfdAngleSteeringBase.SAFETY_PARAM | HyundaiSafetyFlags.CANFD_SPAS_PIGGYBACK
+  TX_MSGS = TestHyundaiCanfdAngleSteeringBase.TX_MSGS + [[0x16A, 0]]
+
+
+class TestHyundaiCanfdAngleSteeringLongSpas(TestHyundaiCanfdAngleSteeringLong):
+  SAFETY_PARAM = TestHyundaiCanfdAngleSteeringLong.SAFETY_PARAM | HyundaiSafetyFlags.CANFD_SPAS_PIGGYBACK
+  TX_MSGS = TestHyundaiCanfdAngleSteeringLong.TX_MSGS + [[0x16A, 0]]
+
+
 class TestHyundaiCanfdAngleFlagIgnoredBase(common.SafetyTestBase):
   """The angle flag outside the camera-SCC harness allows no LFA_ALT and keeps the torque checks on the steering message"""
 
