@@ -36,6 +36,12 @@ class CarControllerParams:
   # per frame while the driver steers: 250 -> 25 in 12 frames (0.12 s). The fork dropped 20 counts per frame on
   # steeringPressed and the MDPS took it without fault (steps up to 43 in its drives); giving way fast is the safe direction.
   ANGLE_GAIN_STEP_DOWN = 20
+  # Angle cars with a minSteerSpeed (the Ioniq 9) do not steer slowly: controlsd stops lateral at minSteerSpeed, abruptly and
+  # without hysteresis, so the port starts first. Below minSteerSpeed + LOW_SPEED_RELEASE_MARGIN the controller tracks the
+  # measured angle and takes the gain down by ANGLE_GAIN_STEP_DOWN a frame (250 -> 0 in 13 frames, 0.4 km/h at 1 m/s^2), then
+  # stops; it steers again only from minSteerSpeed + LOW_SPEED_RESUME_MARGIN, so a steady crawl at the gate does not chatter.
+  LOW_SPEED_RELEASE_MARGIN = 1. * CV.KPH_TO_MS
+  LOW_SPEED_RESUME_MARGIN = 3. * CV.KPH_TO_MS
 
   def __init__(self, CP):
     self.STEER_DELTA_UP = 3
@@ -402,7 +408,10 @@ class CAR(Platforms):
   )
   HYUNDAI_IONIQ_9 = HyundaiCanFDPlatformConfig(
     [HyundaiCarDocs("Hyundai Ioniq 9 2025", "All", car_parts=CarParts.common([CarHarness.hyundai_m]))],
-    CarSpecs(wheelbase=3.13, steerRatio=16.02),
+    # minSteerSpeed: no lateral below 12 km/h (back from 15, CarControllerParams.LOW_SPEED_*). Stock v1.0 steers down to
+    # 0.3 m/s; in a garage at 8-12 km/h (2026-12-17, route 07) the model's path turned right with no lane lines and
+    # openpilot asked for -72 deg. That excursion began at 12.3 km/h.
+    CarSpecs(wheelbase=3.13, steerRatio=16.02, minSteerSpeed=12 * CV.KPH_TO_MS),
     {Bus.pt: "hyundai_canfd_generated", Bus.radar: "hyundai_canfd_front_radar_generated"},
     flags=HyundaiFlags.EV | HyundaiFlags.ANGLE_CONTROL,
   )

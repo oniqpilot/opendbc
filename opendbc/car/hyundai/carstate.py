@@ -62,6 +62,7 @@ class CarState(CarStateBase):
     self.camera_lfa_alt_dat = b""
     self.mdps_ts = 0
     self.mdps_pending = False
+    self.low_speed_gate = True  # angle cars with a minSteerSpeed: below it (with hysteresis), see CarControllerParams.LOW_SPEED_*
 
     self.cruise_info = {}
 
@@ -242,6 +243,14 @@ class CarState(CarStateBase):
       cp.vl["WHEEL_SPEEDS"]["WHL_SpdRLVal"],
       cp.vl["WHEEL_SPEEDS"]["WHL_SpdRRVal"],
     )
+    if self.CP.flags & HyundaiFlags.ANGLE_CONTROL and self.CP.minSteerSpeed > 0.:
+      if ret.vEgo < self.CP.minSteerSpeed + CarControllerParams.LOW_SPEED_RELEASE_MARGIN:
+        self.low_speed_gate = True
+      elif ret.vEgo >= self.CP.minSteerSpeed + CarControllerParams.LOW_SPEED_RESUME_MARGIN:
+        self.low_speed_gate = False
+      ret.lowSpeedAlert = self.low_speed_gate
+    else:
+      self.low_speed_gate = False
     ret.standstill = cp.vl["WHEEL_SPEEDS"]["WHL_SpdFLVal"] <= STANDSTILL_THRESHOLD and cp.vl["WHEEL_SPEEDS"]["WHL_SpdFRVal"] <= STANDSTILL_THRESHOLD and \
                      cp.vl["WHEEL_SPEEDS"]["WHL_SpdRLVal"] <= STANDSTILL_THRESHOLD and cp.vl["WHEEL_SPEEDS"]["WHL_SpdRRVal"] <= STANDSTILL_THRESHOLD
 

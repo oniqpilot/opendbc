@@ -14,15 +14,20 @@ import numpy as np
 from opendbc.can.packer import CANPacker
 from opendbc.car import structs
 from opendbc.car.can_definitions import CanData
+from opendbc.car import gen_empty_fingerprint
+from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.hyundai.carcontroller import get_safety_CP
+from opendbc.car.hyundai.interface import CarInterface
 from opendbc.car.hyundai.hyundaicanfd import CanBus, create_mdps_copy, hkg_can_fd_checksum
 from opendbc.car.hyundai.tests.test_hyundai_ioniq9 import CAM, DT, E, Bench
-from opendbc.car.hyundai.values import Buttons, CarControllerParams, HyundaiSafetyFlags
+from opendbc.car.hyundai.values import CAR, Buttons, CarControllerParams, HyundaiFlags, HyundaiSafetyFlags
 from opendbc.car.lateral import get_max_angle_delta_vm, get_max_angle_vm
 from opendbc.car.vehicle_model import VehicleModel
 from opendbc.safety.tests.libsafety import libsafety_py
 
 LFA_ALT, LFA, LFAHDA_CLUSTER, CRUISE_BUTTONS, SCC_CONTROL, ADRV_0x160, MDPS = 0xCB, 0x12A, 0x1E0, 0x1CF, 0x1A0, 0x160, 0xEA
+KPH = 1 / 3.6
+LOW_SPEED_RESUME = 15 * KPH  # m/s: the Ioniq 9 steers again from here (minSteerSpeed 12 km/h + 3)
 
 
 def mdps_lv2(dat: bytes) -> int:
@@ -181,15 +186,17 @@ class TestIoniq9AngleSteering(unittest.TestCase):
     loop = self.loop
     loop.engage()
     VM = VehicleModel(get_safety_CP())
-    for v in (0., 1., 3., 8., 15., 25., 35.):
+    for v in (0., 1., 3., 4.5, 8., 15., 25., 35.):
       loop.set_speed(v)
+      for _ in range(50):  # vEgo settles, across the low-speed gate both ways (the release ramp, the restart)
+        assert all(allowed for *_, allowed in loop.step(enabled=True, lat_active=True)), v
       for target in (90., -400., 0.):
         for _ in range(150):
           sends = loop.step(enabled=True, lat_active=True, angle=target)
           for addr, _bus, dat, allowed in sends:
             assert allowed, (v, target, hex(addr), lfa_alt_fields(dat) if addr == LFA_ALT else dat.hex())
           f = lfa_alt_fields(only(sends, LFA_ALT)[2])
-          assert f['lvl2'] == 2
+          assert f['lvl2'] == (2 if v > LOW_SPEED_RESUME else 1), v  # below the low-speed gate it does not steer
           v_lim = max(v, 1.)
           assert abs(f['angle']) <= math.ceil(min(get_max_angle_vm(v_lim, VM, CarControllerParams(loop.CP)), 175.) * 10)
     assert loop.lib.get_controls_allowed()
@@ -213,7 +220,7 @@ class TestIoniq9AngleSteering(unittest.TestCase):
 
   def test_eps_angle_limit(self):
     loop = self.loop
-    loop.set_speed(0.)
+    loop.set_speed(4.5)  # just above the low-speed gate: the lateral accel limit allows far more than 175 deg
     loop.engage()
     for _ in range(300):
       sends = loop.step(enabled=True, lat_active=True, angle=-400.)
@@ -223,10 +230,10 @@ class TestIoniq9AngleSteering(unittest.TestCase):
   def test_low_speed_rate_cap(self):
     # below ~10 m/s the lateral jerk limit allows more than the EPS should see: MAX_ANGLE_RATE per frame
     loop = self.loop
-    loop.set_speed(2.)
+    loop.set_speed(4.5)  # just above the low-speed gate
     loop.engage()
     VM = VehicleModel(get_safety_CP())
-    assert get_max_angle_delta_vm(2., VM, CarControllerParams(loop.CP)) > 5 * CarControllerParams.ANGLE_LIMITS.MAX_ANGLE_RATE
+    assert get_max_angle_delta_vm(4.5, VM, CarControllerParams(loop.CP)) > 4 * CarControllerParams.ANGLE_LIMITS.MAX_ANGLE_RATE
     last = lfa_alt_fields(only(loop.step(enabled=True, lat_active=True, angle=12.5), LFA_ALT)[2])['angle']
     deltas = []
     for _ in range(50):
@@ -560,6 +567,139 @@ class TestIoniq9Init(unittest.TestCase):
       CarInterface.init(CP, mock.Mock(return_value=[]), can_send)
       CarInterface.deinit(CP, mock.Mock(return_value=[]), can_send)
       can_send.assert_not_called()
+
+
+class TestIoniq9LowSpeedGate(unittest.TestCase):
+  """No lateral below 12 km/h (minSteerSpeed), back only from 15 km/h; the wheel is handed back over the gain ramp.
+
+  2026-12-17, route 07: in a garage at 8-12 km/h, with no lane lines, the model's path turned right and openpilot asked for
+  -72 deg (the driver held the wheel). The excursion began at 12.3 km/h. Stock v1.0 steers down to 0.3 m/s."""
+
+  def setUp(self):
+    self.loop = Loop()
+    self.loop.set_speed(20 * KPH)
+    for _ in range(10):
+      self.loop.step()
+    self.loop.engage()
+
+  def drive(self, kph, frames, angle=0.):
+    """To kph at 2.8 m/s^2 (a step would make vEgo's filter overshoot by ~1 km/h), then frames there, openpilot asking to
+    steer to angle: [(LFA_ALT fields, low_speed_gate)] from the ramp's start, every frame allowed"""
+    now = self.loop.bench.values['WHEEL_SPEEDS']['WHL_SpdFLVal']
+    ramp = [now + (kph - now) * i / n for n in [max(1, math.ceil(abs(kph - now) / 0.1))] for i in range(1, n + 1)]
+    out = []
+    for v in ramp + [kph] * frames:
+      self.loop.set_speed(v * KPH)
+      sends = self.loop.step(enabled=True, lat_active=True, angle=angle)
+      assert all(allowed for *_, allowed in sends), (kph, sends)
+      out.append((lfa_alt_fields(only(sends, LFA_ALT)[2]), self.loop.CI.CS.low_speed_gate))
+    return out
+
+  def test_car_params(self):
+    # the Ioniq 9 only: every other Hyundai keeps upstream's minSteerSpeed
+    assert abs(self.loop.CP.minSteerSpeed - 12 * KPH) < 1e-6
+    for platform in CAR:
+      if platform == CAR.HYUNDAI_IONIQ_9:
+        continue
+      CP = CarInterface.get_params(platform, gen_empty_fingerprint(), [], alpha_long=False, is_release=False, docs=False)
+      expected = 32 * CV.MPH_TO_MS if CP.flags & HyundaiFlags.MIN_STEER_32_MPH else \
+                 60 * CV.KPH_TO_MS if platform == CAR.HYUNDAI_GENESIS else 0.
+      assert abs(CP.minSteerSpeed - expected) < 1e-6, platform
+
+  def test_hysteresis(self):
+    # off below 13 km/h (release from minSteerSpeed + 1), on again from 15 (minSteerSpeed + 3); the alert follows the gate
+    for kph, gate in ((20, False), (13.4, False), (12.6, True), (14.6, True), (13.4, True), (15.4, False), (13.4, False)):
+      self.drive(kph, 50)
+      assert self.loop.CI.CS.low_speed_gate == gate == self.loop.cs.lowSpeedAlert, kph
+
+  def test_release(self):
+    # steering at 20 km/h, then below the gate while the model asks for more: the command goes to the measured angle (the
+    # driver holds the wheel at -20) at the usual rate and the gain down 20 a frame, then level 1. Nothing after that.
+    steady = self.drive(20, 100, angle=-30.)[-1][0]
+    assert (steady['lvl2'], steady['gain'], steady['angle']) == (2, 250, -300)
+    self.loop.follow_angle = False
+    self.loop.bench.values['MDPS']['MDPS_EstStrAnglVal'] = -20.
+    frames = self.drive(12.5, 100, angle=-60.)
+    first = next(i for i, (_, gate) in enumerate(frames) if gate)
+    before, gated = frames[first - 1][0], [f for f, _ in frames[first:]]
+    assert all(gate for _, gate in frames[first:])
+    assert (before['lvl2'], before['gain']) == (2, 250) and before['angle'] < -500  # above the gate it followed the model
+    release = [f for f in gated if f['lvl2'] == 2]
+    assert gated[:len(release)] == release and 0 < len(release) <= 13, gated[:15]  # contiguous, from the gate's first frame
+    gains = [before['gain']] + [f['gain'] for f in release] + [gated[len(release)]['gain']]
+    assert all(0 < a - b <= CarControllerParams.ANGLE_GAIN_STEP_DOWN for a, b in zip(gains, gains[1:], strict=False)), gains
+    assert gains[-1] == 0
+    angles = [before['angle']] + [f['angle'] for f in release]
+    assert angles[-1] < -300  # still far from the measured -200 when the ramp ends: every release frame moved toward it
+    assert all(10 <= b - a <= 11 for a, b in zip(angles, angles[1:], strict=False)), angles  # at the rate limit, not the model
+    assert all((f['lvl2'], f['gain'], f['angle']) == (1, 0, -200) for f in gated[len(release):])
+    assert steady['gain'] == 250
+
+  def test_engaged_below_the_gate(self):
+    # engaged and crawling: openpilot asks to steer, the controller never does; the camera still gets its copies
+    self.drive(10, 100)  # releases
+    start = len(self.loop.camera)
+    frames = self.drive(10, 300, angle=-60.)
+    assert {(f['lvl2'], f['gain']) for f, _ in frames} == {(1, 0)}
+    assert self.loop.lib.get_controls_allowed()
+    seen = self.loop.camera[start:]
+    assert len(seen) == len(frames) and {kind for kind, _ in seen} == {'copy'} and {mdps_lv2(d) for _, d in seen} == {1}
+
+  def test_no_chatter_at_a_crawl(self):
+    # below the gate, speed between 12.5 and 14.6 km/h: no steering frame. From 15 km/h it starts as an engagement does.
+    self.drive(12.5, 100)
+    for _ in range(15):
+      for kph in (12.5, 14.6):
+        assert {f['lvl2'] for f, _ in self.drive(kph, 20, angle=-30.)} == {1}, kph
+    gains = [f['gain'] for f, _ in self.drive(15.5, 100, angle=-30.) if f['lvl2'] == 2]
+    assert gains[0] == CarControllerParams.ANGLE_GAIN_MIN and gains[-1] == CarControllerParams.ANGLE_GAIN_MAX, gains
+    assert all(0 <= b - a <= CarControllerParams.ANGLE_GAIN_STEP_UP for a, b in zip(gains, gains[1:], strict=False)), gains
+
+  def test_release_while_the_driver_steers(self):
+    # the driver steering: the gain is already down at 25, so the hand-back takes two frames
+    self.drive(20, 100, angle=-30.)
+    self.loop.bench.values['MDPS']['MDPS_StrTqSnsrVal'] = 400
+    assert self.drive(20, 30, angle=-30.)[-1][0]['gain'] == CarControllerParams.ANGLE_GAIN_MIN
+    gated = [f for f, gate in self.drive(12.5, 50, angle=-30.) if gate]
+    assert [f['gain'] for f in gated[:3]] == [5, 0, 0] and [f['lvl2'] for f in gated[:3]] == [2, 1, 1]
+
+  def test_brake_during_release(self):
+    # the brake mid-release: level 1 on that frame (the panda exits controls on it), not the rest of the ramp
+    self.drive(20, 100, angle=-30.)
+    self.loop.set_speed(12.5 * KPH)
+    gains = []
+    for _ in range(100):
+      f = lfa_alt_fields(only(self.loop.step(enabled=True, lat_active=True, angle=-30.), LFA_ALT)[2])
+      if self.loop.CI.CS.low_speed_gate:
+        gains.append(f['gain'])
+      if len(gains) == 3:
+        break
+    assert gains == [230, 210, 190], gains
+    self.loop.bench.values['TCS']['DriverBraking'] = 1
+    f = lfa_alt_fields(only(self.loop.step(enabled=True, lat_active=True, angle=-30.), LFA_ALT)[2])
+    assert (f['lvl2'], f['gain']) == (1, 0)
+
+  def test_start_inside_the_band(self):
+    # openpilot (re)started at 14 km/h, between the two thresholds: the gate starts closed, so no steering until 15 km/h
+    loop = Loop()
+    loop.set_speed(14 * KPH)
+    for _ in range(10):
+      loop.step()
+    loop.engage()
+    self.loop = loop
+    assert {f['lvl2'] for f, _ in self.drive(14, 200, angle=-30.)} == {1}
+    assert 2 in {f['lvl2'] for f, _ in self.drive(15.5, 50, angle=-30.)}
+
+  def test_camera_across_the_gate(self):
+    # through steering, the release, the crawl and steering again, the camera reads only copies with its own request (1):
+    # the real MDPS (ACTIVE while openpilot steers) never reaches it, and no copy is missed
+    start = len(self.loop.camera)
+    n = 0
+    for kph, frames in ((20, 100), (12.5, 100), (14, 100), (16, 100), (11, 100)):
+      n += len(self.drive(kph, frames, angle=-30.))
+    seen = self.loop.camera[start:]
+    assert len(seen) == n and {kind for kind, _ in seen} == {'copy'} and {mdps_lv2(d) for _, d in seen} == {1}
+    assert all((b[2] - a[2]) % 256 == 1 for (_, a), (_, b) in zip(seen, seen[1:], strict=False))
 
 
 class TestIoniq9MdpsCopy(unittest.TestCase):

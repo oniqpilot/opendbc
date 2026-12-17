@@ -273,14 +273,24 @@ class CarController(CarControllerBase):
     # stock cruise on (the panda exits when it goes off). CC comes from the previous loop, CS is this frame's CAN.
     cruise_on = CS.out.cruiseState.enabled or not self.CP.pcmCruise
     lat_active = CC.latActive and CC.enabled and cruise_on and not CS.out.brakePressed
+    # below the low-speed gate (CarState.low_speed_gate): hand the wheel back, not in one frame. Aim at the measured angle and
+    # take the gain down by ANGLE_GAIN_STEP_DOWN a frame; at 0 (at once if not steering already) stop. The other exits above
+    # stay immediate: the panda exits controls on them.
+    releasing = lat_active and CS.low_speed_gate
+    if releasing:
+      self.angle_gain = max(self.angle_gain - self.params.ANGLE_GAIN_STEP_DOWN, 0)
+      lat_active = self.angle_gain > 0
+    target_angle = CS.out.steeringAngleDeg if releasing else CC.actuators.steeringAngleDeg
     # the speed the panda uses is the wheel speed mean (vEgoRaw), filtered down by 1 m/s: this stays inside its limits
-    self.apply_angle_last = apply_steer_angle_limits_vm(CC.actuators.steeringAngleDeg, self.apply_angle_last, CS.out.vEgoRaw,
+    self.apply_angle_last = apply_steer_angle_limits_vm(target_angle, self.apply_angle_last, CS.out.vEgoRaw,
                                                         CS.out.steeringAngleDeg, lat_active, self.params, self.VM)
 
     # torque reduction gain, in whole raw counts: 0 when not steering; starts at ANGLE_GAIN_MIN, ramps to ANGLE_GAIN_MAX,
-    # back down while the driver steers
+    # back down while the driver steers (or to 0 below the low-speed gate, above)
     if not lat_active:
       self.angle_gain = 0
+    elif releasing:
+      pass
     elif self.angle_gain == 0:
       self.angle_gain = self.params.ANGLE_GAIN_MIN
     else:
