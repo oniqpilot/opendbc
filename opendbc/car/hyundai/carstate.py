@@ -56,11 +56,12 @@ class CarState(CarStateBase):
     self.buttons_counter = 0
 
     # angle control: the last real MDPS frame and the camera's own LFA_ALT request, for the MDPS copy to the camera, and
-    # whether this update delivered a new real MDPS frame (only such a frame is mirrored; its rx time is the marker).
+    # mdps_pending: a new real MDPS frame (its rx time moved) not yet taken by the controller. CarState only ever sets it, so
+    # an update without an apply, or a later update without MDPS, keeps the copy pending; the controller clears it.
     self.mdps_dat = b""
     self.camera_lfa_alt_dat = b""
     self.mdps_ts = 0
-    self.mdps_new = False
+    self.mdps_pending = False
 
     self.cruise_info = {}
 
@@ -255,7 +256,7 @@ class CarState(CarStateBase):
     ret.steeringPressed = self.update_steering_pressed(abs(ret.steeringTorque) > self.params.STEER_THRESHOLD, 5)
     ret.steerFaultTemporary = cp.vl["MDPS"]["MDPS_LkaFailSta"] != 0
     if self.CP.flags & HyundaiFlags.ANGLE_CONTROL:
-      # raw frames for the MDPS copy to the camera (and whether the MDPS frame is new in this update); LFA_ALT is
+      # raw frames for the MDPS copy to the camera (and whether a new MDPS frame awaits it); LFA_ALT is
       # registered at nan frequency (see get_can_parsers_canfd) so a missing/stale camera request never invalidates
       # CarState.canValid — the panda refuses a copy on a stale request.
       mdps_state = cp.message_states[0xEA]
@@ -263,7 +264,8 @@ class CarState(CarStateBase):
       self.mdps_dat = mdps_state.dat
       self.camera_lfa_alt_dat = camera_lfa_alt_state.dat
       mdps_ts = mdps_state.timestamps[-1] if mdps_state.timestamps else 0
-      self.mdps_new = mdps_ts != self.mdps_ts  # a camera-only update leaves the cached MDPS frame as it is: not new
+      if mdps_ts != self.mdps_ts:
+        self.mdps_pending = True  # a camera-only update leaves the cached frame, and the pending flag, as they are
       self.mdps_ts = mdps_ts
 
     # TODO: alt signal usage may be described by cp.vl['BLINKERS']['USE_ALT_LAMP']

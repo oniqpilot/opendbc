@@ -293,13 +293,16 @@ class CarController(CarControllerBase):
       hyundaicanfd.create_angle_car_lfa(self.packer, self.CAN, lat_active),
     ]
 
-    # Mirror each new real MDPS frame to the camera with only the Lv2 nibble set to the camera's own (latest) LFA_ALT request;
-    # the copy keeps the real frame's counter, and the controller keeps no copy state. Only a real MDPS frame that arrived in
-    # this CarState update is mirrored (CS.mdps_new): a camera-only update, or a frozen MDPS, must not re-send a frame the
-    # camera already had (its counter again, stale steering data). Whether the camera request is still fresh is the panda's
-    # call alone (it counts real MDPS frames, which the parser's batch timestamps cannot reproduce); a copy it refuses never
-    # reaches the camera. A short MDPS frame (the parser can accept a sub-DBC payload whose checksum/counter pass) is not one
-    # we can mirror.
-    if CS.mdps_new and len(CS.mdps_dat) == hyundaicanfd.MDPS_LEN and len(CS.camera_lfa_alt_dat) >= 4:
-      msgs.append(hyundaicanfd.create_mdps_copy(self.CAN, CS.mdps_dat, CS.camera_lfa_alt_dat[3] >> 4))
+    # Mirror each new real MDPS frame to the camera once, with only the Lv2 nibble set to the camera's own (latest) LFA_ALT
+    # request; the copy keeps the real frame's counter. CarState sets CS.mdps_pending when a new real frame arrives and only
+    # the controller clears it, here, the first time it sees it: it sends the copy, or skips a frame it cannot mirror (no
+    # camera request yet, so the panda forwards the real frame; a short MDPS frame the parser accepted with a valid
+    # checksum/counter). So a second apply without a new frame sends nothing (no repeated counter), an update with no apply
+    # keeps the copy pending for the next one, and a camera-only update never re-sends a frame the camera already had.
+    # Whether the camera request is still fresh is the panda's call alone (it counts real MDPS frames); a copy it refuses
+    # never reaches the camera.
+    if CS.mdps_pending:
+      CS.mdps_pending = False
+      if len(CS.mdps_dat) == hyundaicanfd.MDPS_LEN and len(CS.camera_lfa_alt_dat) >= 4:
+        msgs.append(hyundaicanfd.create_mdps_copy(self.CAN, CS.mdps_dat, CS.camera_lfa_alt_dat[3] >> 4))
     return msgs

@@ -592,6 +592,44 @@ class TestIoniq9MdpsCopy(unittest.TestCase):
     _, bus, dat, allowed = only(loop.step(), MDPS)           # the MDPS resumes: its new frame is mirrored
     assert allowed and dat[2] == loop.bench.CI.CS.mdps_dat[2] != last[2]
 
+  def test_second_apply_without_update_sends_no_copy(self):
+    # review r7 #1: the controller runs again before a new real MDPS frame arrives (no CarState update between). The pending
+    # frame was taken by the first apply, so the second sends no copy: the camera would see the same counter twice (the
+    # panda allows up to 3 copies per real frame, so it would pass).
+    assert only(self.loop.step(), MDPS)[3]       # the copy of the new real frame
+    _, sends = self.loop.CI.apply(structs.CarControl().as_reader(), self.loop.bench.t)
+    assert not [a for a, _, _ in sends if a == MDPS]
+    # nor does a fresh controller (restart) re-send the frame its predecessor already copied: the flag lives in CarState
+    dbc_names = {bus: cp.dbc_name for bus, cp in self.loop.CI.can_parsers.items()}
+    self.loop.CI.CC = self.loop.CI.CarController(dbc_names, self.loop.CP)
+    _, sends = self.loop.CI.apply(structs.CarControl().as_reader(), self.loop.bench.t)
+    assert not [a for a, _, _ in sends if a == MDPS]
+
+  def test_update_without_apply_keeps_the_copy_pending(self):
+    # review r7 #2: card can skip apply (carControl not alive) on an update that brought real frame N; the panda blocks N
+    # (copies were flowing). The next update may carry no MDPS. The copy of N must still be sent then, or the camera loses N.
+    # Also across a controller restart in between: the pending frame lives in CarState, so a fresh controller sends it.
+    for restart in (False, True):
+      loop = Loop()
+      loop.set_speed(10.)
+      for _ in range(10):
+        loop.step()
+      for _ in range(3):
+        assert only(loop.step(), MDPS)[3]          # mirroring steadily
+      loop.rx()                                    # update with real N, no apply; the panda blocks N from the camera
+      n = loop.bench.CI.CS.mdps_dat
+      assert loop.camera[-1][0] == 'copy'
+      if restart:
+        dbc_names = {bus: cp.dbc_name for bus, cp in loop.CI.can_parsers.items()}
+        loop.CI.CC = loop.CI.CarController(dbc_names, loop.CP)
+      frames = loop.bench.frames
+      loop.bench.frames = lambda frames=frames: [f for f in frames() if f.address != MDPS]
+      _, bus, dat, allowed = only(loop.step(), MDPS)  # a batch without MDPS: the pending copy of N goes out now
+      loop.bench.frames = frames
+      assert allowed and dat[2] == n[2], restart
+      cs = [d[2] for _, d in loop.camera[-12:]]
+      assert all((b - a) % 256 == 1 for a, b in zip(cs, cs[1:], strict=False)), (restart, cs)  # N reached the camera
+
   def test_camera_never_sees_openpilot_steering(self):
     # steering: the real MDPS reports ACTIVE (2), the camera requests nothing (1) and reads 1, from its first copy on
     self.loop.engage()
