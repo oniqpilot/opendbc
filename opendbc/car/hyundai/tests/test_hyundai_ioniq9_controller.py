@@ -875,7 +875,7 @@ class TestIoniq9StartAgreement(unittest.TestCase):
     assert {f['lvl2'] for _, f in out[first:]} == {2}
 
   def test_route08_gate_openings(self):
-    # the low-speed gate opening at 15 km/h is a start. Route 08's engaged openings: 10.2 deg (06:36:04.75, a curve the
+    # the low-speed gate opening at 15 km/h is a start. route 08's engaged openings: 10.2 deg (06:36:04.75, a curve the
     # driver led) and 13.0 (06:39:54.49) steer after 0.2 s; 28.7 (06:38:56.03) is held while it stays that far
     for wheel, request, steers in ((0.2, -10.0, True), (0.9, 13.9, True), (1.1, 29.8, False)):
       self.setUp()
