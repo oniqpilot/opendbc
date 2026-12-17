@@ -400,6 +400,14 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *msg) {
       const bool raw_violation = longitudinal_accel_checks(desired_accel_raw, HYUNDAI_LONG_LIMITS);
       const bool val_violation = longitudinal_accel_checks(desired_accel_val, HYUNDAI_LONG_LIMITS);
       violation = raw_violation || val_violation;
+
+      // angle steering: the accel check passes an engaged ACCMode with aReq 0 whatever the controls state, so the ESC could
+      // see openpilot "engaged" while the panda is not. Only ACCMode 0 without controls. controls_allowed, not
+      // longitudinal_allowed: openpilot sends ACCMode 2 (override) while the driver's gas holds the accel at 0
+      const uint8_t long_acc_mode = (msg->data[8] >> 4) & 0x7U;
+      if (safety_setup.hyundai_canfd_angle_steering && !safety.controls_allowed && (long_acc_mode != 0U)) {
+        violation = true;
+      }
     } else {
       // only used to cancel on here
       const uint8_t acc_mode = (msg->data[8] >> 4) & 0x7U;

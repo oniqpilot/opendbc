@@ -677,6 +677,23 @@ class TestHyundaiCanfdAngleSteeringLong(hyundai_common.HyundaiLongitudinalBase, 
     self._press_set()
     self.assertFalse(self.safety.get_controls_allowed())
 
+  def test_engaged_acc_mode_needs_controls(self):
+    # with aReq 0 the accel check passes; ACCMode still says engaged (1) or override (2) to the ESC: only with controls
+    for controls_allowed in (False, True):
+      for gas in (False, True):
+        self.safety.set_controls_allowed(controls_allowed)
+        self._rx(self._user_gas_msg(1 if gas else 0))
+        for mode in range(8):
+          msg = self.packer.make_can_msg_safety("SCC_CONTROL", 0, {"ACCMode": mode, "aReqRaw": 0, "aReqValue": 0})
+          self.assertEqual(mode == 0 or controls_allowed, self._tx(msg), (controls_allowed, gas, mode))
+
+  def test_engaged_acc_mode_rule_is_the_angle_mode_only(self):
+    # other CAN-FD camera-SCC longitudinal cars keep the upstream accel-only check
+    self.safety.set_safety_hooks(CarParams.SafetyModel.hyundaiCanfd, self.SAFETY_PARAM & ~ANGLE_STEERING)
+    self.safety.set_controls_allowed(False)
+    msg = self.packer.make_can_msg_safety("SCC_CONTROL", 0, {"ACCMode": 1, "aReqRaw": 0, "aReqValue": 0})
+    self.assertTrue(self._tx(msg))
+
   def test_camera_main_gate_does_not_outlive_the_mode(self):
     # the gate is mode setup, not mode state: a hyundai (CAN) longitudinal mode set after this one engages on SET without any
     # camera SCC_CONTROL, as it always did
