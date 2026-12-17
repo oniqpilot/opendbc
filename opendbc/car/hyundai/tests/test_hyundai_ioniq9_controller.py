@@ -544,17 +544,32 @@ class TestIoniq9MdpsCopy(unittest.TestCase):
       assert mdps_lv2(dat) == 1
       copies.append(dat)
     assert all((b[2] - a[2]) % 256 == 1 for a, b in zip(copies, copies[1:], strict=False))
+    assert {kind for kind, _ in self.loop.camera} == {'copy'}  # while copies flow, the real MDPS never interleaves at the camera
 
   def test_no_copy_when_the_mdps_frame_is_late(self):
-    # a real MDPS frame late by a frame: there is no new frame to mirror, so no copy that frame (a gap, not a repeat of the
-    # stale frame). When the MDPS resumes the copy counter continues exactly one past the last copy.
-    counters = [only(self.loop.step(), MDPS)[2][2] for _ in range(3)]
+    # a real MDPS frame late by a frame: there is no new frame to mirror, so no copy that frame (not a repeat of the stale
+    # frame). The copy always carries the real frame's own counter, so when the MDPS resumes the camera picks up the real
+    # counter sequence — the late frame shows as a dropped frame, exactly as it would on a real MDPS bus.
+    def copy_and_real():
+      dat = only(self.loop.step(), MDPS)[2]
+      return dat[2], self.loop.bench.CI.CS.mdps_dat[2]
+    seen = [copy_and_real() for _ in range(3)]
     frames = self.loop.bench.frames
     self.loop.bench.frames = lambda: [f for f in frames() if f.address != MDPS]
     assert not [s for s in self.loop.step() if s[0] == MDPS]  # no new MDPS frame: nothing to mirror
     self.loop.bench.frames = frames
-    counters += [only(self.loop.step(), MDPS)[2][2] for _ in range(3)]
-    assert all((b - a) % 256 == 1 for a, b in zip(counters, counters[1:], strict=False)), counters
+    seen += [copy_and_real() for _ in range(3)]
+    assert all(c == r for c, r in seen)  # every copy carries the real MDPS counter
+    cs = [c for c, _ in seen]
+    assert all((b - a) % 256 >= 1 for a, b in zip(cs, cs[1:], strict=False)), cs  # strictly forward, never a repeat
+
+  def test_frozen_mdps_frame_is_not_re_mirrored(self):
+    # the controller runs again before a new real MDPS frame arrives (its rx time has not advanced), the camera request still
+    # fresh: re-mirroring the same frame would show the camera its counter twice. The new-frame gate (not freshness) blocks
+    # it. A second apply() on the same car state with no rx between isolates this (step() would rx a fresh real frame).
+    self.loop.step()  # a copy of the current real frame; self.CI.CC.mdps_last_copy_ts = its rx time
+    _, sends = self.loop.CI.apply(structs.CarControl().as_reader(), self.loop.bench.t)
+    assert not [a for a, _, _ in sends if a == MDPS]  # same frame, same rx time: not re-mirrored
 
   def test_camera_never_sees_openpilot_steering(self):
     # steering: the real MDPS reports ACTIVE (2), the camera requests nothing (1) and reads 1, from its first copy on
@@ -575,36 +590,81 @@ class TestIoniq9MdpsCopy(unittest.TestCase):
     assert self.loop.bench.values['MDPS']['MDPS_ADASAciActvSta_Lv2'] == 1
     assert mdps_lv2(self.loop.camera[-1][1]) == 2 and self.loop.camera[-1][0] == 'copy'
 
-  def test_camera_gets_a_gap_when_openpilot_stops(self):
-    # openpilot stalls: the panda does not give the camera the real MDPS (it is blocked for the whole angle mode), so the
-    # camera sees a gap — never the real Lv2=2 frame that caused the fault
+  def test_camera_gets_a_gap_when_openpilot_stops_mid_steer(self):
+    # openpilot stalls mid-steer: the real MDPS is still ACTIVE (2) — the fault frame — so the panda keeps it from the camera,
+    # a gap, never the ACTIVE frame. On the car the EPS then releases angle control and the MDPS falls back to 1, after which
+    # the panda forwards it (test_real_mdps_returns_when_openpilot_stops); this bench holds the MDPS at its last value, so the
+    # gap does not end here. The gap length in the car is bounded by that decay time, which is unmeasured (report section 8).
     self.loop.engage()
     for _ in range(50):
       self.loop.step(enabled=True, lat_active=True, angle=5.)
     start = len(self.loop.camera)
-    for _ in range(6):
+    for _ in range(20):
       self.loop.rx()
-    assert self.loop.camera[start:] == []  # no real frame reaches the camera
+    assert self.loop.camera[start:] == []  # no real frame reaches the camera while it is ACTIVE
+
+  def test_real_mdps_returns_when_openpilot_stops(self):
+    # openpilot stops and the EPS releases angle control (Lv2 back to 1): with the copies gone and the MDPS benign, the panda
+    # forwards the real MDPS again — a bounded gap, not the permanent one a whole-mode block would give on a controller crash
+    # (pandad, not the controller, sends the panda heartbeat, so a crash alone keeps the panda in angle mode).
+    self.loop.engage()
+    for _ in range(50):
+      self.loop.step(enabled=True, lat_active=True, angle=5.)
+    self.loop.bench.values['MDPS']['MDPS_ADASAciActvSta_Lv2'] = 1  # the MDPS drops angle control once openpilot stops steering
+    start = len(self.loop.camera)
+    for _ in range(15):
+      self.loop.rx()
+    seen = self.loop.camera[start:]
+    assert seen and {kind for kind, _ in seen} == {'real'}   # real frames return (no permanent gap)
+    assert {mdps_lv2(dat) for _, dat in seen} == {1}         # only benign frames reach the camera, matching the request
 
   def test_stale_camera_request(self):
-    # the camera's LFA_ALT stops: openpilot stops copying once its request is no longer fresh, and the panda does not give
-    # the camera the real MDPS — the copies simply stop, the camera gets a gap, never a real frame
+    # the camera's LFA_ALT stops while openpilot is not steering. openpilot keeps mirroring only while the request is fresh
+    # within the panda's window (aligned, so every copy it still sends is accepted), then stops; the real MDPS is benign, so
+    # the panda forwards it after the gap. The camera gets copies, a bounded gap, then real frames — never stuck without 0xEA.
     for _ in range(5):
-      self.loop.step()
+      assert only(self.loop.step(), MDPS)[3]
     start = len(self.loop.camera)
     del self.loop.bench.cam_values['LFA_ALT']
-    sends = [bool([s for s in self.loop.step() if s[0] == MDPS]) for _ in range(20)]
-    n = sum(sends)
-    assert sends == [True] * n + [False] * (20 - n) and 1 <= n <= 6  # copies stop a few frames after the request goes stale
-    assert 'real' not in [kind for kind, _ in self.loop.camera[start:]]
+    allowed = []
+    for _ in range(30):
+      allowed += [s[3] for s in self.loop.step() if s[0] == MDPS]
+    kinds = [kind for kind, _ in self.loop.camera[start:]]
+    assert allowed and all(allowed)                   # every copy openpilot still sent was accepted (not stricter, not looser)
+    assert 'copy' in kinds and 'real' in kinds        # copies while fresh, then the real MDPS after the gap
+    assert max(i for i, k in enumerate(kinds) if k == 'copy') < kinds.index('real')  # all copies before any real
+    assert self.never_backward(self.cam_counters(start)), self.cam_counters(start)
 
   def test_no_copy_before_the_camera(self):
-    # the camera's request unknown since start: no copy, and the real MDPS is blocked from the camera, so it gets nothing
+    # the camera's request unknown since start: no copy. openpilot is not steering and the real MDPS is benign, so the panda
+    # forwards it after the un-block delay — the camera is never left without 0xEA.
     loop = Loop()
     del loop.bench.cam_values['LFA_ALT']
     for _ in range(20):
-      assert not [s for s in loop.step() if s[0] == MDPS]
-    assert loop.camera == []
+      assert not [s for s in loop.step() if s[0] == MDPS]   # no copy without a camera request
+    assert loop.camera and {kind for kind, _ in loop.camera} == {'real'}   # the real MDPS reaches the camera
+    assert all(mdps_lv2(dat) == 1 for _, dat in loop.camera)               # benign (matches the absent/default request)
+
+  def test_brief_camera_dropout_keeps_copies(self):
+    # review r4 #1: a brief dropout of the camera's LFA_ALT must not blank the camera while the panda would still accept a
+    # copy and is blocking the real MDPS. openpilot mirrors for the panda's whole freshness window (not a stricter 50 ms),
+    # every copy accepted; no tick inside the window lacks a copy, so a dropout shorter than the window gives the camera no
+    # gap at all, and openpilot stops before sending a copy the panda would reject.
+    window = 10  # the panda's HYUNDAI_CAMERA_LV2_FRESH_FRAMES; the controller's freshness must cover this fixed safety window
+    for dropout in range(8, 13):
+      loop = Loop()
+      loop.set_speed(10.)
+      for _ in range(10):
+        loop.step()
+      del loop.bench.cam_values['LFA_ALT']
+      emitted = []
+      for i in range(dropout):
+        mdps = [s for s in loop.step() if s[0] == MDPS]
+        emitted.append(bool(mdps))
+        assert all(s[3] for s in mdps), (dropout, i)         # every copy openpilot still sent is accepted
+      assert all(emitted[:window - 1]), (dropout, emitted)   # no tick inside the panda's window lacks a copy
+      if dropout < window:
+        assert all(emitted), (dropout, emitted)              # a dropout shorter than the window: no gap at all
 
   def test_short_mdps_frame_is_not_mirrored(self):
     # the parser stores an MDPS payload shorter than the DBC length when its checksum and counter pass; the mirror must
@@ -629,68 +689,116 @@ class TestIoniq9MdpsCopy(unittest.TestCase):
     _, sends = self.loop.CI.apply(structs.CarControl().as_reader(), self.loop.bench.t)  # must not raise
     assert not [addr for addr, _, _ in sends if addr == MDPS]
 
-  def copies_seen(self, start=0):
-    return [dat for kind, dat in self.loop.camera[start:] if kind == 'copy']
+  def cam_counters(self, start=0):
+    # the 0xEA counter stream the camera receives (copies and un-blocked real frames alike carry the real MDPS counter)
+    return [dat[2] for _, dat in self.loop.camera[start:]]
 
-  def test_counter_runs_on_after_a_long_stall(self):
-    # review r3 #1: after a stall of 258 MDPS frames (which aliases mod 256) the resuming copy must step exactly one past
-    # the last copy the camera saw, never repeat it. The counter is the controller's own free-running count, so no stall
-    # length can alias it. (In the old model the stall length drove the step and 258 ≡ 2 mod 256 produced step 0.)
+  @staticmethod
+  def never_backward(counters):
+    # the camera's 0xEA counter must never step backward or alias (a repeat or a wrap-around the camera would fault on).
+    # A forward jump is a dropped-frame gap (benign); a single repeat is allowed at an un-block -> copy recovery edge, where
+    # the panda forwards the real frame and openpilot copies that same frame, both on its counter.
+    return all((b - a) % 256 < 128 for a, b in zip(counters, counters[1:], strict=False))
+
+  def test_counter_through_a_long_stall(self):
+    # review r3 #1: a long stall (258 real frames, past the mod-256 wrap) must not alias the counter. openpilot stops steering
+    # (the MDPS is benign), the panda forwards the real MDPS through the stall, and the camera sees the real counter — a clean
+    # +1 per frame across the wrap, never a repeat. (In the old free-running model the stall length drove the step; 258 mod
+    # 256 = 2 could land on step 0.)
     self.loop.engage()
     for _ in range(50):
       self.loop.step(enabled=True, lat_active=True, angle=5.)
-    before = self.loop.camera[-1]
-    assert before[0] == 'copy'
-    for _ in range(258):  # a long stall: no copies (step() is not called), the real MDPS is blocked from the camera
-      self.loop.rx()
-    assert self.loop.camera[-1] == before  # nothing reached the camera during the stall
-    self.loop.step(enabled=True, lat_active=True, angle=5.)  # resume: one copy
-    after = self.loop.camera[-1]
-    assert after[0] == 'copy'
-    assert (after[1][2] - before[1][2]) % 256 == 1, (after[1][2], before[1][2])
-
-  def test_counter_runs_on_across_a_stale_request(self):
-    # review r3 #2: the camera's request goes stale (copies stop), then returns and real frames resume. Between every two
-    # consecutive copies the camera sees — across the stale gap — the counter steps exactly +1, never a repeat or a jump,
-    # however the stale period and the real-frame counter happen to line up. All emitted copies are panda-accepted.
-    self.loop.engage()
-    for _ in range(50):
-      sends = self.loop.step(enabled=True, lat_active=True, angle=5.)
-      assert only(sends, MDPS)[3]
+    self.loop.bench.values['MDPS']['MDPS_ADASAciActvSta_Lv2'] = 1
     start = len(self.loop.camera)
+    for _ in range(258):
+      self.loop.rx()
+    seen = self.loop.camera[start:]
+    assert {kind for kind, _ in seen} == {'real'} and len(seen) >= 250  # the stall reached the camera as real frames
+    cs = self.cam_counters(start)
+    assert all((b - a) % 256 == 1 for a, b in zip(cs, cs[1:], strict=False)), cs  # clean +1 across the 256 wrap, no alias
+
+  def test_counter_across_a_stale_request_while_steering(self):
+    # review r3 #2: the camera's request goes stale while openpilot keeps steering. The real MDPS is ACTIVE, so the panda
+    # neither forwards it (it would be the fault frame) nor accepts stale copies — the camera gets a gap, never an ACTIVE
+    # real. When the request returns, copies resume on the real counter: across the whole stream the camera's counter never
+    # repeats or steps backward, and no ACTIVE frame ever reaches it.
+    self.loop.engage()
+    start = len(self.loop.camera)
+    for _ in range(50):
+      assert only(self.loop.step(enabled=True, lat_active=True, angle=5.), MDPS)[3]
     cam_values = self.loop.bench.cam_values['LFA_ALT']
     del self.loop.bench.cam_values['LFA_ALT']           # the camera's request goes stale
     for _ in range(30):
       self.loop.step(enabled=True, lat_active=True, angle=5.)
-    stalled = len(self.loop.camera)
+    gap = len(self.loop.camera)
     self.loop.bench.cam_values['LFA_ALT'] = cam_values  # the request returns
-    for _ in range(10):
-      sends = self.loop.step(enabled=True, lat_active=True, angle=5.)
-      if [s for s in sends if s[0] == MDPS]:
-        assert only(sends, MDPS)[3]
-    copies = self.copies_seen(start)
-    assert stalled < len(self.loop.camera) and stalled < start + 30  # copies stopped while stale, resumed after
-    assert all((b[2] - a[2]) % 256 == 1 for a, b in zip(copies, copies[1:], strict=False)), [c[2] for c in copies]
-
-  def test_counter_never_repeats_through_gaps(self):
-    # the controller owns the copy counter: across steering, a stall and a stale request it steps by exactly +1 per copy
-    # the camera sees and never repeats a value. A missing copy is a skip in time, never a repeated or backward counter.
-    self.loop.engage()
-    for _ in range(40):
-      self.loop.step(enabled=True, lat_active=True, angle=5.)
-    for _ in range(20):  # stall
-      self.loop.rx()
-    for _ in range(40):
-      self.loop.step(enabled=True, lat_active=True, angle=5.)
-    cam_values = self.loop.bench.cam_values['LFA_ALT']
-    del self.loop.bench.cam_values['LFA_ALT']  # stale request
     for _ in range(20):
       self.loop.step(enabled=True, lat_active=True, angle=5.)
-    self.loop.bench.cam_values['LFA_ALT'] = cam_values
-    for _ in range(40):
+    seen = self.loop.camera[start:]
+    assert not [1 for kind, dat in seen if kind == 'real' and mdps_lv2(dat) == 2]  # the ACTIVE fault frame never reaches it
+    assert self.never_backward(self.cam_counters(start)), self.cam_counters(start)
+    assert gap < len(self.loop.camera)  # copies resumed after the request returned
+
+  def test_counter_continuous_across_controller_restart(self):
+    # review r4 #2: recreating the controller while the panda stays in angle mode must not jump the camera's 0xEA counter
+    # (the old seed-from-real approach jumped 9 -> 16). The copy carries the real MDPS counter (no seed), so during the
+    # controller gap the camera sees the real frames and, when a fresh controller resumes, its copy continues the same real
+    # sequence — never a backward step, never an artificial jump.
+    self.loop.engage()
+    start = len(self.loop.camera)
+    for _ in range(10):
       self.loop.step(enabled=True, lat_active=True, angle=5.)
-    copies = self.copies_seen()
-    assert all((b[2] - a[2]) % 256 == 1 for a, b in zip(copies, copies[1:], strict=False)), [c[2] for c in copies]
+    self.loop.bench.values['MDPS']['MDPS_ADASAciActvSta_Lv2'] = 1  # the controller is about to crash; the MDPS releases control
+    for _ in range(10):
+      self.loop.rx()                       # the controller is gone: RX only; the panda forwards the benign real MDPS
+    assert any(kind == 'real' for kind, _ in self.loop.camera[start:])  # the camera was fed during the controller gap
+    dbc_names = {bus: cp.dbc_name for bus, cp in self.loop.CI.can_parsers.items()}
+    self.loop.CI.CC = self.loop.CI.CarController(dbc_names, self.loop.CP)  # a fresh controller, no counter state
+    self.loop.step()                       # resume: the fresh controller mirrors the current real frame
+    assert self.loop.camera[-1][0] == 'copy'                            # mirroring resumed
+    assert self.never_backward(self.cam_counters(start)), self.cam_counters(start)  # no 9 -> 16 jump, no backward step
+
+  def test_recovery_duplicate_is_bounded_and_safe(self):
+    # when copies resume after an un-block, the panda forwards the real frame that tick and openpilot also copies it, both on
+    # the real counter: the camera sees that one counter twice. It is a single repeat at the recovery edge (never backward,
+    # never sustained), and neither frame shows ACTIVE (2) against a camera request of 1 (documented; report section 8).
+    for request in (1, 2):
+      loop = Loop()
+      loop.set_speed(10.)
+      loop.engage()
+      for _ in range(10):
+        loop.step(enabled=True, lat_active=True, angle=5.)
+      loop.bench.values['MDPS']['MDPS_ADASAciActvSta_Lv2'] = 1   # openpilot stopped steering: the MDPS is benign
+      loop.bench.cam_values['LFA_ALT']['ADAS_ActvACILvl2Sta'] = request
+      start = len(loop.camera)
+      for _ in range(10):
+        loop.rx()                          # un-block: the camera gets benign real frames
+      assert {kind for kind, _ in loop.camera[start:]} == {'real'}
+      for _ in range(5):
+        loop.step()                        # resume mirroring (not steering: the MDPS stays benign)
+      counters = [dat[2] for _, dat in loop.camera[start:]]
+      repeats = [i for i in range(1, len(counters)) if counters[i] == counters[i - 1]]
+      assert len(repeats) == 1, (request, counters)          # exactly one repeat, at the recovery edge
+      assert all((b - a) % 256 < 128 for a, b in zip(counters, counters[1:], strict=False)), (request, counters)
+      if request == 1:  # a request of 1 (the fault condition) must never see an ACTIVE frame
+        assert all(mdps_lv2(dat) != 2 for _, dat in loop.camera[start:]), [(k, mdps_lv2(d)) for k, d in loop.camera[start:]]
+
+  def test_steering_without_a_camera_request_never_leaks_active(self):
+    # the op_lfa gate in isolation (review r4): openpilot steers while the camera sends no request to mirror, so no copy
+    # flows and rx_since_copy is long past the un-block cap (the camera is being fed real frames). The MDPS then goes 1 -> 2;
+    # at the transition frame the last stored real Lv2 is still 1, so only openpilot's own steer request (op_lfa_active) keeps
+    # the panda from forwarding that first ACTIVE frame. (Removing the op_lfa term lets exactly that frame leak.)
+    loop = Loop()
+    loop.set_speed(10.)
+    del loop.bench.cam_values['LFA_ALT']
+    for _ in range(20):
+      loop.step()
+    assert loop.camera and loop.camera[-1][0] == 'real'  # un-blocked: no camera request to mirror, the MDPS is benign
+    loop.engage()
+    for _ in range(50):
+      loop.step(enabled=True, lat_active=True, angle=5.)
+    assert loop.bench.values['MDPS']['MDPS_ADASAciActvSta_Lv2'] == 2  # openpilot's steering drove the real MDPS ACTIVE
+    assert not [1 for kind, dat in loop.camera if kind == 'real' and mdps_lv2(dat) == 2]  # the ACTIVE frame never leaked
 
 
 class TestIoniq9CameraFaultReplay(unittest.TestCase):
@@ -703,14 +811,18 @@ class TestIoniq9CameraFaultReplay(unittest.TestCase):
       cls.frames = [(t, addr, src, bytes.fromhex(dat)) for t, addr, src, dat in json.load(f)['frames']]
 
   def replay(self, copies: bool):
+    # openpilot's own logged frames (src 128) are skipped: the recording holds only 0xEA and the two 0xCB streams, no wheel
+    # speeds, so the panda refuses the logged steer commands (its speed filter never fills). The real MDPS already reacts to
+    # them. The op_lfa gate is therefore exercised with full context in the controller and safety suites, not here; this
+    # replay drives the real-frame history and the Lv2 gate on the actual fault data.
     lib = libsafety_py.libsafety
     param = HyundaiSafetyFlags.EV_GAS | HyundaiSafetyFlags.CAMERA_SCC | HyundaiSafetyFlags.CANFD_ANGLE_STEERING
     assert lib.set_safety_hooks(structs.CarParams.SafetyModel.hyundaiCanfd, int(param)) == 0
     lib.init_tests()
-    camera_dat, seen, refused, counter = None, [], 0, 0
+    camera_dat, seen, refused = None, [], 0
     for t, addr, src, dat in self.frames:
       lib.set_timer(t)
-      if src == 128:  # openpilot's LFA_ALT, as logged: not replayed, the MDPS already reacts to it
+      if src == 128:
         continue
       if (addr, src) == (MDPS, E) and lib.safety_fwd_hook(E, MDPS) == CAM:
         seen.append((t, 'real', mdps_lv2(dat), camera_dat[3] >> 4 if camera_dat else None))
@@ -718,8 +830,7 @@ class TestIoniq9CameraFaultReplay(unittest.TestCase):
       if src == CAM:
         camera_dat = dat
       elif copies and camera_dat is not None:
-        counter = (counter + 1) % 256
-        addr_c, copy, bus = create_mdps_copy(CanBus(None, {0: {}, 1: {}, 2: {}}), dat, camera_dat[3] >> 4, counter)
+        addr_c, copy, bus = create_mdps_copy(CanBus(None, {0: {}, 1: {}, 2: {}}), dat, camera_dat[3] >> 4)
         if lib.safety_tx_hook(libsafety_py.make_CANPacket(addr_c, bus, copy)):
           seen.append((t, 'copy', mdps_lv2(copy), camera_dat[3] >> 4))
         else:
@@ -731,19 +842,32 @@ class TestIoniq9CameraFaultReplay(unittest.TestCase):
     camera = {d[3] >> 4 for t, a, s, d in self.frames if (a, s) == (LFA_ALT, CAM)}
     assert camera == {1}
     assert real[0][1] == 1 and real[-1][1] == 2 and len(real) > 90
+    # the op_lfa gate's premise on car data: openpilot requests the steer (its 0xCB lvl2==2) before the real MDPS reports
+    # ACTIVE, so on the car the panda has the request in hand and blocks the 1->2 transition frame. Record the lead in frames.
+    order = [(a, s, mdps_lv2(d) if a == MDPS else d[3] >> 4) for t, a, s, d in self.frames]
+    first_op_active = next(i for i, (a, s, v) in enumerate(order) if (a, s) == (LFA_ALT, 128) and v == 2)
+    first_mdps_active = next(i for i, (a, s, v) in enumerate(order) if (a, s) == (MDPS, E) and v == 2)
+    assert first_op_active < first_mdps_active, (first_op_active, first_mdps_active)
 
-  def test_without_copies_the_panda_starves_the_camera(self):
-    # S4's recorded fault frames (the real MDPS ACTIVE against the camera's request of 1, test_fixture) never reach the
-    # camera: in angle mode the panda blocks the real MDPS 0xEA for the whole mode, so with no copy the camera gets no 0xEA
+  def test_without_copies_forwards_only_the_lv2_transition(self):
+    # with no copies and no steer context in the recording (so op_lfa cannot be set), the panda's Lv2 gate alone keeps every
+    # sustained-ACTIVE frame from the camera: of the real frames it forwards, exactly one is ACTIVE — the 1->2 transition,
+    # where the stored real Lv2 still lags at 1 (the leak the op_lfa gate closes on the car; see test_fixture). This replay
+    # does NOT prove the leak closed — it pins the Lv2 gate in isolation; op_lfa is proven in the closed-loop suites.
     seen, _ = self.replay(copies=False)
-    assert seen == []
+    reals = [x for x in seen if x[1] == 'real']
+    active = [x for x in reals if x[2] == 2]
+    assert len(active) == 1                       # only the transition frame, never the sustained ACTIVE run
+    assert active[0] is reals[-1]                 # and it is the last real frame forwarded (the 1->2 edge)
 
   def test_with_copies_the_camera_sees_its_own_request(self):
+    # the deployed fix on the real fault data: openpilot mirrors every real MDPS frame, so the camera sees only copies carrying
+    # its own request (1) — never an ACTIVE frame, and no copy the panda refuses
     seen, refused = self.replay(copies=True)
     assert refused == 0
     copies = [x for x in seen if x[1] == 'copy']
-    assert copies and all(lv2 == own for _, _, lv2, own in copies)
-    assert not [x for x in seen if x[1] == 'real']  # the real MDPS never reaches the camera in angle mode
+    assert copies and all(lv2 == own for _, _, lv2, own in copies)   # every copy shows the camera's own request
+    assert not [x for x in seen if x[1] == 'real']                   # the real MDPS never reaches the camera while mirroring
 
 
 class TestIoniq9AngleSteeringRefused(unittest.TestCase):

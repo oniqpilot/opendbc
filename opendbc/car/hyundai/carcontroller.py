@@ -75,12 +75,12 @@ class CarController(CarControllerBase):
       self.VM = VehicleModel(get_safety_CP())
       self.apply_angle_last = 0.
       self.angle_gain = 0  # raw counts of ANGLE_GAIN_SCALE
-      # The panda blocks the real MDPS 0xEA from the camera for the whole angle mode, so openpilot's copies are the camera's
-      # only 0xEA stream. The copy counter is therefore a counter the controller owns outright: seeded once from the real
-      # MDPS counter, then +1 per emitted copy. It never derives a step from the real frame, so it cannot drift or alias
-      # mod 256 no matter how long openpilot stalls — a missing copy is a gap the camera times out on, not a discontinuity.
-      self.mdps_copy_counter = -1    # -1 until the first copy; then free-running, +1 per emitted copy
-      self.mdps_last_copy_ts = 0     # rx time of the real MDPS frame behind the last copy, so a frozen frame is not re-mirrored
+      # The MDPS copy carries the real frame's own counter (hyundaicanfd.create_mdps_copy), so the camera's 0xEA counter is
+      # the real MDPS counter — continuous whether the camera reads a copy or (when the copies stop and the panda un-blocks)
+      # the real frame itself. The controller owns no counter state; it mirrors each new real frame while the camera request
+      # is fresh within the panda's own window (aligned, so neither stricter nor looser than the panda). mdps_last_copy_ts
+      # avoids re-mirroring a frozen/stale MDPS frame (which would repeat a counter and burn a panda copy slot).
+      self.mdps_last_copy_ts = 0
 
   def update(self, CC, CS, now_nanos):
     actuators = CC.actuators
@@ -299,20 +299,17 @@ class CarController(CarControllerBase):
       hyundaicanfd.create_angle_car_lfa(self.packer, self.CAN, lat_active),
     ]
 
-    # Mirror the real MDPS to the camera with only the Lv2 nibble set to the camera's own LFA_ALT request. The panda blocks
-    # the real MDPS 0xEA from the camera for the whole angle mode, so our copies are the camera's only 0xEA stream and the
-    # copy counter is the controller's own free-running counter (+1 per copy). The controller cannot observe which copies
-    # the panda accepts, so the guarantee is only about the stream the camera does see: a copy is emitted sparingly enough
-    # that the panda accepts it, and between two accepted copies the counter steps by exactly +1. We emit at most one copy
-    # per real MDPS frame (self.mdps_last_copy_ts, so a frozen/stale MDPS frame is not re-mirrored), only while the camera's
-    # own request is fresh relative to that frame (rx times, tighter than the panda's window). A short MDPS frame (the
-    # parser can accept a sub-DBC payload whose checksum/counter pass) is not a frame we can mirror.
+    # Mirror each new real MDPS frame to the camera with only the Lv2 nibble set to the camera's own LFA_ALT request; the copy
+    # keeps the real frame's counter, so the camera's 0xEA counter is the real MDPS counter. We mirror while a camera request
+    # is fresh within the panda's own freshness window (MDPS_CAMERA_REQ_FRESH_NANOS, aligned to HYUNDAI_CAMERA_LV2_FRESH_FRAMES)
+    # and the real frame is new (its rx time advanced, so a frozen/stale frame is not re-mirrored, which would repeat a counter
+    # and burn a panda copy slot). Aligning to the panda's window keeps the controller from being stricter than the panda while
+    # the real MDPS is blocked (which would blank the camera, r4 #1) and from being looser (sending copies the panda rejects).
+    # A short MDPS frame (the parser can accept a sub-DBC payload whose checksum/counter pass) is not one we can mirror.
     camera_req = len(CS.camera_lfa_alt_dat) >= 4
-    fresh = CS.mdps_ts > 0 and CS.camera_lfa_alt_ts > 0 and \
-            (CS.mdps_ts - CS.camera_lfa_alt_ts) < hyundaicanfd.MDPS_CAMERA_REQ_FRESH * 1e9
+    fresh = 0 <= (CS.mdps_ts - CS.camera_lfa_alt_ts) < hyundaicanfd.MDPS_CAMERA_REQ_FRESH_NANOS
     new_frame = CS.mdps_ts != self.mdps_last_copy_ts
     if len(CS.mdps_dat) == hyundaicanfd.MDPS_LEN and camera_req and fresh and new_frame:
-      self.mdps_copy_counter = CS.mdps_dat[2] if self.mdps_copy_counter < 0 else (self.mdps_copy_counter + 1) % 256
       self.mdps_last_copy_ts = CS.mdps_ts
-      msgs.append(hyundaicanfd.create_mdps_copy(self.CAN, CS.mdps_dat, CS.camera_lfa_alt_dat[3] >> 4, self.mdps_copy_counter))
+      msgs.append(hyundaicanfd.create_mdps_copy(self.CAN, CS.mdps_dat, CS.camera_lfa_alt_dat[3] >> 4))
     return msgs

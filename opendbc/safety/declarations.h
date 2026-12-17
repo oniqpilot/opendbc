@@ -338,6 +338,9 @@ typedef struct {
   uint8_t hyundai_mdps_rx_next;            // next ring slot
   uint8_t hyundai_mdps_rx_count;           // filled ring slots
   uint8_t hyundai_mdps_tx_since_rx;        // copies sent since the last real MDPS frame
+  uint8_t hyundai_mdps_rx_since_copy;      // real MDPS frames since the last accepted copy (un-blocks the real MDPS at the cap)
+  uint8_t hyundai_mdps_last_lv2;           // the last real MDPS ADASAciActvSta_Lv2 nibble: never forward an ACTIVE (2) frame
+  uint8_t hyundai_op_lfa_active;           // real MDPS frames before openpilot's last LFA_ALT steer request (lvl2==2) ages out
   uint8_t hyundai_camera_lv2[HYUNDAI_CAMERA_LV2_HISTORY];  // the camera's own LFA_ALT ADAS_ActvACILvl2Sta, ring
   uint8_t hyundai_camera_lv2_next;
   uint8_t hyundai_camera_lv2_count;

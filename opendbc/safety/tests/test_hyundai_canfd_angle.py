@@ -30,6 +30,11 @@ WHEELBASE = 3.13
 MAX_LAT = 3.0 + 9.81 * 0.06  # ISO 11270 lateral accel and jerk plus road roll, as lateral.h
 STEER_ANGLE_MAX = 175.0
 
+# mirrors of the MDPS-copy #defines in hyundai_canfd.h
+MDPS_FWD_UNBLOCK_FRAMES = 5   # real frames with no accepted copy before the real MDPS may be forwarded
+OP_LFA_ACTIVE_FRAMES = 5      # real frames openpilot's last steer request (lvl2==2) keeps the real MDPS blocked
+CAMERA_LV2_FRESH_FRAMES = 10  # real frames the camera's last LFA_ALT request stays fresh
+
 
 def angle_from_curvature(curvature: float, speed: float) -> float:
   curvature_factor = 1.0 / (1.0 - SLIP_FACTOR * speed ** 2) / WHEELBASE
@@ -314,8 +319,9 @@ class TestHyundaiCanfdAngleSteeringBase(hyundai_common.HyundaiButtonBase, common
 
   # *** MDPS copy to the camera (0xEA on bus 2) ***
   # The camera faulted (FCA / LCA / DAS) seeing the MDPS report angle control for openpilot's request. It gets the real MDPS
-  # frame with MDPS_ADASAciActvSta_Lv2 (byte 18 bits 0-3) its own LFA_ALT request; the panda blocks the real MDPS 0xEA from
-  # the camera for the whole angle mode (hyundai_canfd_fwd_hook), so openpilot's copies are the camera's only 0xEA stream.
+  # frame with MDPS_ADASAciActvSta_Lv2 (byte 18 bits 0-3) its own LFA_ALT request, keeping the real counter; the panda blocks
+  # the real MDPS 0xEA from the camera while copies flow (hyundai_canfd_fwd_hook), so during steering openpilot's copies are
+  # the camera's only 0xEA stream, and forwards the real one again once the copies stop for HYUNDAI_MDPS_FWD_UNBLOCK_FRAMES.
 
   def test_rx_reads_only_signal_bits(self):
     # the copy must equal a real MDPS frame in every bit, so the safety keeps whole real MDPS frames (hyundai_mdps_rx);
@@ -427,28 +433,59 @@ class TestHyundaiCanfdAngleSteeringBase(hyundai_common.HyundaiButtonBase, common
         self.assertEqual(lv2 in allowed, self._tx(self._copy(real, lv2)), f"{requests=} {lv2=}")
 
   def test_mdps_forwarding(self):
-    # the real MDPS never reaches the camera in angle mode: blocked from the start, whether or not openpilot sends a copy,
-    # so a real frame is never interleaved with the copies. Neighbouring addresses and the camera's own 0xEA still forward.
+    # the real MDPS is kept from the camera while copies flow (each accepted copy resets the un-block counter), so during
+    # steering the camera sees only copies. The panda forwards the real MDPS again only when it is SAFE: the copies have
+    # stopped for MDPS_FWD_UNBLOCK_FRAMES real frames AND the real MDPS is no longer ACTIVE (the EPS has released angle
+    # control, Lv2 back to 1). The ACTIVE frame that faulted the camera is never forwarded, however long the copies are gone.
+    # The camera's own 0xEA and neighbouring addresses always forward.
     self._camera_lfa_alt(1)
-    real = self._real_mdps()
-    self.assertFalse(self._camera_gets_real_mdps())  # blocked before any copy
-    self.assertTrue(self._tx(self._copy(real, 1)))
+    real = self._real_mdps(lv2=2)
+    self.assertFalse(self._camera_gets_real_mdps())      # blocked before the first copy (one is expected)
     for _ in range(5):
-      self.assertFalse(self._camera_gets_real_mdps())  # still blocked, copy or not
+      self.assertTrue(self._tx(self._copy(real, 1)))     # each copy resets the un-block counter
+      real = self._real_mdps(lv2=2)
+      self.assertFalse(self._camera_gets_real_mdps())    # still blocked: copies are flowing
       self.assertEqual(0, self.safety.safety_fwd_hook(2, 0xEA))  # the camera's own 0xEA still reaches the MDPS bus
       self.assertEqual(2, self.safety.safety_fwd_hook(0, 0xEB))  # a neighbouring address forwards as usual
-      real = self._real_mdps()
+    # the copies stop while the MDPS is still ACTIVE (openpilot crashed mid-steer): the real stays blocked, however long
+    for _ in range(10):
+      self._real_mdps(lv2=2)
+      self.assertFalse(self._camera_gets_real_mdps())    # the ACTIVE fault frame is never forwarded
+    # the EPS releases angle control: with the MDPS INACTIVE and the copies long gone, the real forwards again
+    self._real_mdps(lv2=1)
+    self.assertTrue(self._camera_gets_real_mdps())       # un-blocked: a benign (INACTIVE) real MDPS reaches the camera
+    self._camera_lfa_alt(1)                              # the camera request is still being sent
+    real = self._real_mdps(lv2=1)
+    self.assertTrue(self._tx(self._copy(real, 1)))       # a copy blocks it again
     self.assertFalse(self._camera_gets_real_mdps())
 
+  def test_mdps_forwarding_blocked_while_openpilot_steers(self):
+    # the 1->2 leak: openpilot steers (LFA_ALT lvl2==2) but its copies have lapsed (e.g. the camera's own request went stale,
+    # so the controller stopped mirroring). The real MDPS is one frame from reporting ACTIVE; the panda must keep it from the
+    # camera even though the copies have been gone past MDPS_FWD_UNBLOCK_FRAMES and the last stored real Lv2 is still 1. The
+    # steer request ages out in real MDPS frames, so a crash mid-steer cannot hold the block once the MDPS is INACTIVE.
+    self.safety.set_controls_allowed(True)
+    self._reset_speed_measurement(10)
+    self._reset_angle_measurement(0)
+    self._camera_lfa_alt(1)
+    for _ in range(MDPS_FWD_UNBLOCK_FRAMES + 5):
+      self.assertTrue(self._tx(self._angle_cmd_msg(0, True)))  # openpilot steering: the steer request is set each frame
+      self._real_mdps(lv2=1)                                   # the MDPS has not caught up to ACTIVE yet (one frame behind)
+      self.assertFalse(self._camera_gets_real_mdps())          # blocked: openpilot is steering, copies gone or not
+    # openpilot crashes: no more LFA_ALT, no more copies. The steer request ages out, the MDPS stays INACTIVE, so it forwards
+    for _ in range(OP_LFA_ACTIVE_FRAMES):
+      self._real_mdps(lv2=1)
+    self.assertTrue(self._camera_gets_real_mdps())             # un-blocked only after the steer request aged out
+
   def test_mdps_copy_reset_by_init(self):
-    # init clears the copy state (camera request and real-frame history): a copy is refused until both are seen again. The
-    # real MDPS stays blocked from the camera across init — the fwd hook blocks it for the whole angle mode.
+    # init clears the copy state (camera request, real-frame history, un-block counter): a copy is refused until both the
+    # request and a real frame return, and the real MDPS is blocked again (rx_since_copy reset to 0 expects a copy).
     self._camera_lfa_alt(1)
     real = self._real_mdps()
     self.assertTrue(self._tx(self._copy(real, 1)))
     self.assertFalse(self._camera_gets_real_mdps())
     self._reset_safety_hooks()
-    self.assertFalse(self._camera_gets_real_mdps())  # still blocked after init
+    self.assertFalse(self._camera_gets_real_mdps())  # blocked again after init
     self.assertFalse(self._tx(self._copy(real, 1)))  # state cleared: refused until the camera request and a real frame return
 
   def test_mdps_copy_lapsed_request_not_revived(self):
