@@ -274,11 +274,15 @@ class CarController(CarControllerBase):
     cruise_on = CS.out.cruiseState.enabled or not self.CP.pcmCruise
     lat_active = CC.latActive and CC.enabled and cruise_on and not CS.out.brakePressed
     # below the low-speed gate (CarState.low_speed_gate): hand the wheel back, not in one frame. Aim at the measured angle and
-    # take the gain down by ANGLE_GAIN_STEP_DOWN a frame; at 0 (at once if not steering already) stop. The other exits above
-    # stay immediate: the panda exits controls on them.
+    # take the gain down by ANGLE_GAIN_STEP_DOWN a frame to ANGLE_GAIN_MIN, the lowest the fork steered with; from there stop
+    # (level 1, gain 0: the step every disengagement makes), at once if not steering already. The other exits above stay
+    # immediate: the panda exits controls on them.
     releasing = lat_active and CS.low_speed_gate
     if releasing:
-      self.angle_gain = max(self.angle_gain - self.params.ANGLE_GAIN_STEP_DOWN, 0)
+      if self.angle_gain <= self.params.ANGLE_GAIN_MIN:
+        self.angle_gain = 0
+      else:
+        self.angle_gain = max(self.angle_gain - self.params.ANGLE_GAIN_STEP_DOWN, self.params.ANGLE_GAIN_MIN)
       lat_active = self.angle_gain > 0
     target_angle = CS.out.steeringAngleDeg if releasing else CC.actuators.steeringAngleDeg
     # the speed the panda uses is the wheel speed mean (vEgoRaw), filtered down by 1 m/s: this stays inside its limits

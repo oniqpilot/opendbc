@@ -614,7 +614,8 @@ class TestIoniq9LowSpeedGate(unittest.TestCase):
 
   def test_release(self):
     # steering at 20 km/h, then below the gate while the model asks for more: the command goes to the measured angle (the
-    # driver holds the wheel at -20) at the usual rate and the gain down 20 a frame, then level 1. Nothing after that.
+    # driver holds the wheel at -20) at the usual rate and the gain down 20 a frame to 25 (the lowest the fork steered with),
+    # then level 1 with gain 0, the step every disengagement makes. Nothing after that.
     steady = self.drive(20, 100, angle=-30.)[-1][0]
     assert (steady['lvl2'], steady['gain'], steady['angle']) == (2, 250, -300)
     self.loop.follow_angle = False
@@ -625,10 +626,10 @@ class TestIoniq9LowSpeedGate(unittest.TestCase):
     assert all(gate for _, gate in frames[first:])
     assert (before['lvl2'], before['gain']) == (2, 250) and before['angle'] < -500  # above the gate it followed the model
     release = [f for f in gated if f['lvl2'] == 2]
-    assert gated[:len(release)] == release and 0 < len(release) <= 13, gated[:15]  # contiguous, from the gate's first frame
-    gains = [before['gain']] + [f['gain'] for f in release] + [gated[len(release)]['gain']]
+    assert gated[:len(release)] == release and len(release) == 12, gated[:15]  # contiguous, from the gate's first frame
+    gains = [before['gain']] + [f['gain'] for f in release]
     assert all(0 < a - b <= CarControllerParams.ANGLE_GAIN_STEP_DOWN for a, b in zip(gains, gains[1:], strict=False)), gains
-    assert gains[-1] == 0
+    assert gains[-1] == CarControllerParams.ANGLE_GAIN_MIN == min(gains) and gated[len(release)]['gain'] == 0, gains
     angles = [before['angle']] + [f['angle'] for f in release]
     assert angles[-1] < -300  # still far from the measured -200 when the ramp ends: every release frame moved toward it
     assert all(10 <= b - a <= 11 for a, b in zip(angles, angles[1:], strict=False)), angles  # at the rate limit, not the model
@@ -656,12 +657,12 @@ class TestIoniq9LowSpeedGate(unittest.TestCase):
     assert all(0 <= b - a <= CarControllerParams.ANGLE_GAIN_STEP_UP for a, b in zip(gains, gains[1:], strict=False)), gains
 
   def test_release_while_the_driver_steers(self):
-    # the driver steering: the gain is already down at 25, so the hand-back takes two frames
+    # the driver steering: the gain is already down at 25, so the wheel is handed back on the gate's first frame
     self.drive(20, 100, angle=-30.)
     self.loop.bench.values['MDPS']['MDPS_StrTqSnsrVal'] = 400
     assert self.drive(20, 30, angle=-30.)[-1][0]['gain'] == CarControllerParams.ANGLE_GAIN_MIN
     gated = [f for f, gate in self.drive(12.5, 50, angle=-30.) if gate]
-    assert [f['gain'] for f in gated[:3]] == [5, 0, 0] and [f['lvl2'] for f in gated[:3]] == [2, 1, 1]
+    assert [(f['lvl2'], f['gain']) for f in gated[:3]] == [(1, 0)] * 3
 
   def test_brake_during_release(self):
     # the brake mid-release: level 1 on that frame (the panda exits controls on it), not the rest of the ramp

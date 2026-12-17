@@ -38,8 +38,8 @@ class CarControllerParams:
   ANGLE_GAIN_STEP_DOWN = 20
   # Angle cars with a minSteerSpeed (the Ioniq 9) do not steer slowly: controlsd stops lateral at minSteerSpeed, abruptly and
   # without hysteresis, so the port starts first. Below minSteerSpeed + LOW_SPEED_RELEASE_MARGIN the controller tracks the
-  # measured angle and takes the gain down by ANGLE_GAIN_STEP_DOWN a frame (250 -> 0 in 13 frames, 0.4 km/h at 1 m/s^2), then
-  # stops; it steers again only from minSteerSpeed + LOW_SPEED_RESUME_MARGIN, so a steady crawl at the gate does not chatter.
+  # measured angle and takes the gain down by ANGLE_GAIN_STEP_DOWN a frame to ANGLE_GAIN_MIN (250 -> 25 in 12 frames, 0.4 km/h
+  # at 1 m/s^2), then stops; it steers again only from minSteerSpeed + LOW_SPEED_RESUME_MARGIN, so a steady crawl at the gate does not chatter.
   LOW_SPEED_RELEASE_MARGIN = 1. * CV.KPH_TO_MS
   LOW_SPEED_RESUME_MARGIN = 3. * CV.KPH_TO_MS
 
