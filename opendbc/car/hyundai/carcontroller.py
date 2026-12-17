@@ -75,7 +75,11 @@ class CarController(CarControllerBase):
       self.VM = VehicleModel(get_safety_CP())
       self.apply_angle_last = 0.
       self.angle_gain = 0  # raw counts of ANGLE_GAIN_SCALE
-      self.mdps_copy_counter = -1  # the MDPS copy's rolling counter sent to the camera (seeded from the real MDPS)
+      # the MDPS copy's counter, derived from what the camera last received (a forwarded real frame or our last copy),
+      # so the camera-facing 0xEA counter steps by exactly +1 whether it reads a copy or a real frame the panda forwarded
+      self.mdps_camera_counter = -1   # the counter the camera last saw / will see next (-1 until the first real frame)
+      self.mdps_last_real_counter = -1  # the last real MDPS counter the controller processed
+      self.mdps_fwd_block = 0         # the controller's model of the panda's 0xEA forward block (real frames)
 
   def update(self, CC, CS, now_nanos):
     actuators = CC.actuators
@@ -294,18 +298,25 @@ class CarController(CarControllerBase):
       hyundaicanfd.create_angle_car_lfa(self.packer, self.CAN, lat_active),
     ]
 
-    # every frame, steering or not, so the camera reads one MDPS stream: the real MDPS, but with the angle control state
-    # the camera itself requests (ADAS_ActvACILvl2Sta, LFA_ALT bits 28-31)
-    # a short MDPS frame (the parser accepts a sub-DBC payload whose checksum/counter pass) cannot be mirrored safely
-    if len(CS.mdps_dat) == hyundaicanfd.MDPS_LEN and len(CS.camera_lfa_alt_dat) >= 4:
-      # the camera's 0xEA counter must advance by one each frame and never jump backward. Normally it just runs on
-      # (+1); but if the real MDPS counter has moved ahead of ours — the panda forwarded real frames while the
-      # controller stalled — jump one past the real frame so the camera does not see the counter go back.
-      from_real = (CS.mdps_dat[2] + 1) % 256
-      if self.mdps_copy_counter < 0:
-        self.mdps_copy_counter = from_real
-      else:
-        gap = (from_real - self.mdps_copy_counter) % 256
-        self.mdps_copy_counter = from_real if 1 < gap <= 128 else (self.mdps_copy_counter + 1) % 256
-      msgs.append(hyundaicanfd.create_mdps_copy(self.CAN, CS.mdps_dat, CS.camera_lfa_alt_dat[3] >> 4, self.mdps_copy_counter))
+    # Mirror the real MDPS to the camera every frame (steering or not) with only the Lv2 nibble set to the camera's own
+    # request. The camera-facing 0xEA counter must step by exactly +1 per frame the camera receives, whether that is one
+    # of our copies or a real frame the panda forwarded. The panda forwards the real 0xEA to the camera only while our
+    # copies are not flowing — it blocks it for hyundaicanfd.MDPS_FWD_BLOCK_FRAMES real frames after each accepted copy —
+    # so we track what the camera last saw by replaying that same forward/block decision on the real frames we receive,
+    # and set the copy one past it. A short MDPS frame (the parser accepts a sub-DBC payload whose checksum/counter pass)
+    # is not a frame we can mirror.
+    if len(CS.mdps_dat) == hyundaicanfd.MDPS_LEN:
+      real_counter = CS.mdps_dat[2]
+      n_new = 1 if self.mdps_last_real_counter < 0 else (real_counter - self.mdps_last_real_counter) % 256
+      for i in range(n_new):
+        rc = real_counter if self.mdps_last_real_counter < 0 else (self.mdps_last_real_counter + 1 + i) % 256
+        if self.mdps_fwd_block > 0:
+          self.mdps_fwd_block -= 1       # the panda still blocks the real 0xEA: the camera does not see this frame
+        else:
+          self.mdps_camera_counter = rc  # the panda forwards it: this is the counter the camera last saw
+      self.mdps_last_real_counter = real_counter
+      if len(CS.camera_lfa_alt_dat) >= 4:
+        self.mdps_camera_counter = (self.mdps_camera_counter + 1) % 256    # our copy: one past what the camera last saw
+        self.mdps_fwd_block = hyundaicanfd.MDPS_FWD_BLOCK_FRAMES           # the copy re-engages the panda's forward block
+        msgs.append(hyundaicanfd.create_mdps_copy(self.CAN, CS.mdps_dat, CS.camera_lfa_alt_dat[3] >> 4, self.mdps_camera_counter))
     return msgs

@@ -5,6 +5,7 @@ from opendbc.car.crc import CRC16_XMODEM
 from opendbc.car.hyundai.values import HyundaiFlags
 
 MDPS_LEN = 24  # 0xEA DBC length; the parser can accept a shorter payload whose checksum/counter pass, which we must not mirror
+MDPS_FWD_BLOCK_FRAMES = 3  # real MDPS frames the panda stops forwarding 0xEA to the camera after a copy; must match the panda (HYUNDAI_MDPS_FWD_BLOCK_FRAMES)
 
 
 class CanBus(CanBusBase):

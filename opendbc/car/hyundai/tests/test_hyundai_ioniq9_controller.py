@@ -626,18 +626,35 @@ class TestIoniq9MdpsCopy(unittest.TestCase):
     assert not [addr for addr, _, _ in sends if addr == MDPS]
 
   def test_counter_does_not_jump_back_after_a_stall(self):
-    # the camera-facing MDPS counter must not go backward when mirroring resumes after a controller stall: while stalled
-    # the panda forwards the real MDPS (its counter running on), so the resuming copy must continue one past it
+    # the camera-facing MDPS counter must not go backward when mirroring resumes after a controller stall, for any stall
+    # length: while stalled the panda forwards the real MDPS (its counter running on), so the resuming copy must continue
+    # exactly one past the last real frame the camera saw. 128 RX-only steps put the real counter a full modulo window
+    # ahead, which a gap heuristic gets wrong.
     self.loop.engage()
     for _ in range(50):
       self.loop.step(enabled=True, lat_active=True, angle=5.)
-    for _ in range(6):  # openpilot stalls: the real MDPS reaches the camera, its counter advancing
+    for _ in range(128):  # a long stall: the real MDPS reaches the camera, its counter running on
       self.loop.rx()
     self.loop.step(enabled=True, lat_active=True, angle=5.)  # resume: one copy
-    last_real = [dat for kind, dat in self.loop.camera if kind == 'real'][-1]
+    reals = [dat for kind, dat in self.loop.camera if kind == 'real']
     last_kind, last_copy = self.loop.camera[-1]
-    assert last_kind == 'copy'
-    assert (last_copy[2] - last_real[2]) % 256 == 1, (last_copy[2], last_real[2])  # one past the last real frame seen
+    assert reals and last_kind == 'copy'
+    assert (last_copy[2] - reals[-1][2]) % 256 == 1, (last_copy[2], reals[-1][2])  # one past the last real frame seen
+
+  def test_counter_steps_by_one_when_no_real_frame_is_forwarded(self):
+    # a skipped controller frame (one rx() without a copy) lets two real frames arrive, but the panda blocks both (no
+    # copy lapsed the block), so the camera sees only copies. The next copy counter must advance by one, not by the two
+    # real frames that elapsed.
+    self.loop.engage()
+    for _ in range(50):
+      self.loop.step(enabled=True, lat_active=True, angle=5.)
+    before = self.loop.camera[-1]
+    assert before[0] == 'copy'
+    self.loop.rx()  # one real frame arrives; the panda still blocks it
+    self.loop.step(enabled=True, lat_active=True, angle=5.)  # a second real frame (blocked), then our copy
+    after = self.loop.camera[-1]
+    assert [k for k, _ in self.loop.camera[-2:]] == ['copy', 'copy']  # both intervening real frames were blocked
+    assert (after[1][2] - before[1][2]) % 256 == 1, (after[1][2], before[1][2])
 
 
 class TestIoniq9CameraFaultReplay(unittest.TestCase):
