@@ -73,7 +73,8 @@ static uint32_t hyundai_canfd_get_checksum(const CANPacket_t *msg) {
 // seeing "ACTIVE" for an angle request it never sent (openpilot's), it latched FCA / LCA / DAS faults within 0.54 s (Ioniq 9,
 // 2026-12-17). openpilot sends it the real MDPS frame with only that nibble set to the camera's own request, as the oniqpilot
 // fork did on the car. The copy keeps the real frame's own counter (byte 2), so the camera's 0xEA counter is the real MDPS
-// counter whether it reads a copy or the real frame (best effort: a gap skips counters, a recovery may repeat one). The panda
+// counter whether it reads a copy or the real frame (best effort: a gap skips counters; when copies resume after the real
+// frame was forwarded, the camera may see one counter repeat, or step back once if openpilot's copy lags a frame). The panda
 // blocks the real 0xEA from the camera while openpilot is mirroring (hyundai_canfd_mdps_blocked), so during steering the
 // camera sees only copies (Lv2 = its own request, not openpilot's). The block holds, and the real MDPS is forwarded again,
 // only when it is safe to show the camera a real frame:
@@ -102,12 +103,6 @@ static bool hyundai_canfd_mdps_blocked(void) {
 }
 
 static void hyundai_canfd_mdps_rx(const CANPacket_t *msg) {
-  if (!hyundai_canfd_mdps_blocked()) {
-    // the camera got this real frame (the fwd hook ran first, on this same state): only it may be copied now, so a late copy
-    // of an older frame cannot step the camera's counter back
-    safety.hyundai_mdps_rx_count = 0U;
-    safety.hyundai_mdps_rx_next = 0U;
-  }
   for (uint32_t i = 0U; i < HYUNDAI_MDPS_LEN; i++) {
     safety.hyundai_mdps_rx[safety.hyundai_mdps_rx_next][i] = msg->data[i];
   }
@@ -138,9 +133,8 @@ static void hyundai_canfd_camera_lfa_alt_rx(const CANPacket_t *msg) {
   safety.hyundai_camera_lv2_fresh = HYUNDAI_CAMERA_LV2_FRESH_FRAMES;
 }
 
-// The copy is a recent real MDPS frame (the last few, fresh; only the last one once a real frame was forwarded), its counter
-// included, with a valid checksum, and in byte 18 bits 0-3
-// (MDPS_ADASAciActvSta_Lv2) one of the camera's last requests. Anything else would show the camera an MDPS that is not there.
+// The copy is a recent real MDPS frame (the last few, fresh), its counter included, with a valid checksum, and in byte 18
+// bits 0-3 (MDPS_ADASAciActvSta_Lv2) one of the camera's last requests. Anything else would show the camera an MDPS that is not there.
 static bool hyundai_canfd_mdps_copy_violation(const CANPacket_t *msg) {
   bool violation = (safety.hyundai_mdps_rx_count == 0U) || (safety.hyundai_mdps_tx_since_rx >= HYUNDAI_MDPS_MAX_COPIES_PER_RX) ||
                    (safety.hyundai_camera_lv2_count == 0U) || (safety.hyundai_camera_lv2_fresh == 0U) ||

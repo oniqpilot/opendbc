@@ -506,20 +506,18 @@ class TestHyundaiCanfdAngleSteeringBase(hyundai_common.HyundaiButtonBase, common
     self.assertTrue(self._camera_gets_real_mdps())
 
   def test_mdps_late_copy_after_a_forwarded_frame(self):
-    # review r5 #3: in the fallback the panda forwards real N, then real N+1, and only then openpilot's copy of N arrives.
-    # Accepting it would show the camera N, N+1, N. After a forwarded real frame only that frame may be copied: the late copy
-    # is refused, the copy of N+1 is accepted (a single repeat, documented) and blocks the real MDPS again.
+    # review r5 #3, documented residual (not fixed): in the fallback the panda forwards real N, then real N+1, and only then
+    # openpilot's copy of N arrives. It is a recent real frame, so it is accepted and the camera sees N, N+1, N — one step
+    # back, once, at the recovery edge; mirroring then resumes (the real MDPS is blocked again). Refusing it would keep a
+    # controller that is steadily one frame late from ever resuming the mirror while idle (report section 8).
     self._unblocked_without_copies()
     self._camera_lfa_alt(1)
-    frame_n = self._real_mdps(lv2=1)
+    frame_n = self._real_mdps(lv2=1, angle=0)
     self.assertTrue(self._camera_gets_real_mdps())            # N+1 forwards too
-    frame_n1 = self._real_mdps(lv2=1)
-    self.assertFalse(self._tx(self._copy(frame_n, 1)))       # late copy of N: the camera's counter would step back
-    self.assertTrue(self._tx(self._copy(frame_n1, 1)))       # copy of the last forwarded frame: accepted
+    self._real_mdps(lv2=1, angle=0)
+    self.assertTrue(self._tx(self._copy(frame_n, 1)))        # the late copy of N: accepted (the documented back-step)
     self.assertFalse(self._camera_gets_real_mdps())           # mirroring resumed: the real MDPS is blocked again
-    frame_n2 = self._real_mdps(lv2=1)
-    self.assertTrue(self._tx(self._copy(frame_n1, 1)))       # blocked again: a lagging copy of a recent frame is fine
-    self.assertTrue(self._tx(self._copy(frame_n2, 1)))
+    self.assertFalse(self._tx(self._copy(frame_n, 1, counter=(frame_n[2] + 100) % 256)))  # a copy cannot invent a counter
 
   def test_mdps_copy_reset_by_init(self):
     # init clears the copy state (camera request, real-frame history, un-block counter): a copy is refused until both the
