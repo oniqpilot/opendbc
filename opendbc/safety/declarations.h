@@ -345,6 +345,8 @@ typedef struct {
   uint8_t hyundai_camera_lv2_next;
   uint8_t hyundai_camera_lv2_count;
   uint8_t hyundai_camera_lv2_fresh;        // real MDPS frames before the camera's last LFA_ALT counts as stale
+  // angle steering, openpilot longitudinal: acc_main_on is the camera's own SCC_CONTROL MainMode_ACC (its MAIN), fresh
+  uint8_t hyundai_camera_main_fresh;        // real MDPS frames before the camera's last SCC_CONTROL counts as stale
 
   bool tesla_stock_aeb;
   // Only rising edges while controls are not allowed are considered for these systems:
@@ -392,6 +394,7 @@ typedef struct {
   bool hyundai_canfd_alt_buttons;
   bool hyundai_canfd_lka_steer_msg_alt;
   bool hyundai_canfd_angle_steering;  // steering by angle on LFA_ALT (0xCB), camera-SCC harness only
+  bool hyundai_camera_main_gate;      // openpilot longitudinal needs the camera's MAIN on (CAN-FD angle steering only)
 
   bool nissan_alt_eps;
 

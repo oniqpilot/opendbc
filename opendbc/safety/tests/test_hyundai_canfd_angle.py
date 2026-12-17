@@ -558,6 +558,134 @@ class TestHyundaiCanfdAngleSteeringLong(hyundai_common.HyundaiLongitudinalBase, 
 
   DISABLED_ECU_UDS_MSG = (0x7D0, 0)
 
+  CAMERA_MAIN_FRESH_FRAMES = 10  # HYUNDAI_CAMERA_MAIN_FRESH_FRAMES, in real MDPS frames
+
+  def setUp(self):
+    # the camera's MAIN as a live camera shows it before each real MDPS and button frame (the stock tests engage with SET and
+    # steer for many MDPS frames); None: the test sends the camera's SCC_CONTROL itself
+    self.camera_main: int | None = 1
+    self.camera_scc_packer = common.CANPackerSafety(self.DBC)  # its own counter: our SCC_CONTROL shares the address
+    super().setUp()
+
+  def _camera_scc(self, main, acc_mode=0):
+    msg = self.camera_scc_packer.make_can_msg_safety("SCC_CONTROL", 2, {"MainMode_ACC": main, "ACCMode": acc_mode})
+    return self.safety.safety_rx_hook(msg)
+
+  def _rx(self, msg):
+    if self.camera_main is not None and msg.bus == self.PT_BUS and msg.addr in (0xEA, 0x1CF, 0x1AA):
+      self._camera_scc(self.camera_main)
+    return super()._rx(msg)
+
+  # these compare the state an RX frame leaves with and without a change to it: no camera frame in between
+  def test_rx_checksum(self):
+    self.camera_main = None
+    super().test_rx_checksum()
+
+  def test_rx_counter(self):
+    self.camera_main = None
+    super().test_rx_counter()
+
+  def test_rx_reads_only_signal_bits(self):
+    self.camera_main = None
+    super().test_rx_reads_only_signal_bits()
+
+  def _press_set(self):
+    self._rx(self._button_msg(Buttons.SET))
+    self._rx(self._button_msg(Buttons.NONE))
+
+  def _mdps(self, n):
+    for _ in range(n):
+      self._rx(self._angle_meas_msg(0))
+
+  def test_set_needs_the_camera_main(self):
+    # the camera boots with MAIN off and is silent until it sends: SET / RES grant nothing until its SCC_CONTROL shows MAIN on
+    self.camera_main = None
+    for btn in (Buttons.SET, Buttons.RESUME):
+      self._reset_safety_hooks()
+      self._rx(self._button_msg(btn))
+      self._rx(self._button_msg(Buttons.NONE))
+      self.assertFalse(self.safety.get_controls_allowed(), "no camera SCC_CONTROL yet")
+      self.assertTrue(self._camera_scc(0))
+      self._rx(self._button_msg(btn))
+      self._rx(self._button_msg(Buttons.NONE))
+      self.assertFalse(self.safety.get_controls_allowed(), "camera MAIN off")
+      self.assertTrue(self._camera_scc(1))
+      self._rx(self._button_msg(btn))
+      self._rx(self._button_msg(Buttons.NONE))
+      self.assertTrue(self.safety.get_controls_allowed(), "camera MAIN on")
+      self.assertTrue(self.safety.get_acc_main_on())
+
+  def test_camera_main_off_exits(self):
+    # MAIN switched off while engaged: the camera's next SCC_CONTROL exits, whatever its ACCMode
+    for acc_mode in (0, 1, 2, 4):
+      self.camera_main = 1
+      self._press_set()
+      self.assertTrue(self.safety.get_controls_allowed())
+      self.assertTrue(self._camera_scc(1, acc_mode))
+      self.assertTrue(self.safety.get_controls_allowed())
+      self.assertTrue(self._camera_scc(0, acc_mode))
+      self.assertFalse(self.safety.get_controls_allowed(), acc_mode)
+
+  def test_main_toggled_while_engaged(self):
+    # off -> on again does not re-enter: only the driver's next SET / RES does
+    self._press_set()
+    self.camera_main = None
+    self._camera_scc(0)
+    self.assertFalse(self.safety.get_controls_allowed())
+    self._camera_scc(1)
+    self._mdps(3)
+    self._camera_scc(1)
+    self.assertFalse(self.safety.get_controls_allowed())
+    self._press_set()
+    self.assertTrue(self.safety.get_controls_allowed())
+
+  def test_stale_camera_scc_exits(self):
+    # counted in real MDPS frames: the camera's SCC_CONTROL every 2 keeps controls; none for CAMERA_MAIN_FRESH_FRAMES exits,
+    # and SET grants nothing until a fresh frame shows MAIN on again
+    self._press_set()
+    self.camera_main = None
+    for _ in range(50):
+      self._camera_scc(1)
+      self._mdps(2)
+    self.assertTrue(self.safety.get_controls_allowed())
+    self._camera_scc(1)
+    self._mdps(self.CAMERA_MAIN_FRESH_FRAMES - 1)
+    self.assertTrue(self.safety.get_controls_allowed())
+    self._mdps(1)
+    self.assertFalse(self.safety.get_controls_allowed())
+    self.assertFalse(self.safety.get_acc_main_on())
+    self._press_set()
+    self.assertFalse(self.safety.get_controls_allowed(), "stale MAIN is not on")
+    self._camera_scc(1)
+    self._press_set()
+    self.assertTrue(self.safety.get_controls_allowed())
+
+  def test_invalid_camera_scc_exits(self):
+    # a bad checksum or broken counter on the camera's SCC_CONTROL exits (RX check), as a missing one does after 1 s
+    self._press_set()
+    self.camera_main = None
+    msg = self.camera_scc_packer.make_can_msg_safety("SCC_CONTROL", 2, {"MainMode_ACC": 1})
+    msg.data[0] ^= 0xFF
+    self.assertFalse(self.safety.safety_rx_hook(msg))
+    self.assertFalse(self.safety.get_controls_allowed())
+
+  def test_camera_main_is_read_on_bus_2_only(self):
+    # our own SCC_CONTROL (MainMode_ACC 1, bus 0) never stands in for the camera's
+    self.camera_main = None
+    self._reset_safety_hooks()
+    self._rx(self.packer.make_can_msg_safety("SCC_CONTROL", 0, {"MainMode_ACC": 1}))
+    self._press_set()
+    self.assertFalse(self.safety.get_controls_allowed())
+
+  def test_camera_main_gate_does_not_outlive_the_mode(self):
+    # the gate is mode setup, not mode state: a hyundai (CAN) longitudinal mode set after this one engages on SET without any
+    # camera SCC_CONTROL, as it always did
+    self.safety.set_safety_hooks(CarParams.SafetyModel.hyundai, HyundaiSafetyFlags.LONG)
+    can_packer = common.CANPackerSafety("hyundai_can_generated")
+    for buttons in (Buttons.SET, Buttons.NONE):
+      self.safety.safety_rx_hook(can_packer.make_can_msg_safety("CLU11", 0, {"CF_Clu_CruiseSwState": buttons}))
+    self.assertTrue(self.safety.get_controls_allowed())
+
   def _accel_msg(self, accel, aeb_req=False, aeb_decel=0, accel_value=None):
     values = {"aReqRaw": accel, "aReqValue": accel if accel_value is None else accel_value}
     return self.packer.make_can_msg_safety("SCC_CONTROL", 0, values)
@@ -582,6 +710,15 @@ class TestHyundaiCanfdAngleSteeringLong(hyundai_common.HyundaiLongitudinalBase, 
     self.assertFalse(self.safety.get_relay_malfunction())
     self._rx(common.make_msg(0, 0x1A0, 32))
     self.assertTrue(self.safety.get_relay_malfunction())
+
+
+class TestHyundaiCanfdAngleSteeringLongAltButtons(TestHyundaiCanfdAngleSteeringLong):
+  # the same angle longitudinal mode on the alternative button message: the camera MAIN gate needs its own RX list
+  SAFETY_PARAM = TestHyundaiCanfdAngleSteeringLong.SAFETY_PARAM | HyundaiSafetyFlags.CANFD_ALT_BUTTONS
+
+  def _button_msg(self, buttons, main_button=0, bus=None):
+    values = {"CRUISE_BUTTONS": buttons, "ADAPTIVE_CRUISE_MAIN_BTN": main_button}
+    return self.packer.make_can_msg_safety("CRUISE_BUTTONS_ALT", self.PT_BUS if bus is None else bus, values)
 
 
 class TestHyundaiCanfdAngleFlagIgnoredBase(common.SafetyTestBase):

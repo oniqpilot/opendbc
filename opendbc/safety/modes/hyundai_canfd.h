@@ -94,6 +94,14 @@ static uint32_t hyundai_canfd_get_checksum(const CANPacket_t *msg) {
 #define HYUNDAI_OP_LFA_ACTIVE_FRAMES 5U        // real frames openpilot's last steer request (lvl2==2) keeps the real blocked
 #define HYUNDAI_MDPS_LV2_ACTIVE 2U             // MDPS_ADASAciActvSta_Lv2 "ACTIVE": the fault value, never forwarded
 
+// Angle steering with openpilot longitudinal: the camera keeps its own SCC and its MAIN (SCC_CONTROL MainMode_ACC on bus 2,
+// 50 Hz) while openpilot's SCC_CONTROL drives the car. The camera boots with MAIN off and turns it on only at the driver's
+// MAIN press (Ioniq 9, 2026-12-17); it stays on through the camera's own brake exit (ACCMode 4). openpilot controls are
+// allowed only while the camera's MAIN is on: SET / RES enter controls only then, and MAIN off, a stale camera SCC_CONTROL
+// or an invalid one (checksum / counter, RX check) exits them. Staleness is counted in real MDPS frames (100 Hz), like the
+// MDPS copy, so the two safety copies agree: two per camera frame, at most 4 in the logs.
+#define HYUNDAI_CAMERA_MAIN_FRESH_FRAMES 10U   // ~100 ms without the camera's SCC_CONTROL: its MAIN is unknown
+
 // true while the real MDPS 0xEA is kept from the camera (see above). The fwd hook sees no payload and runs before the RX hook,
 // so a frame is forwarded on the state its predecessors left; the Lv2 and op-LFA terms cover that one-frame lag.
 static bool hyundai_canfd_mdps_blocked(void) {
@@ -116,6 +124,23 @@ static void hyundai_canfd_mdps_rx(const CANPacket_t *msg) {
   }
   if (safety.hyundai_op_lfa_active > 0U) {
     safety.hyundai_op_lfa_active--;  // openpilot's steer request ages out in real MDPS frames (a crash cannot hold the block)
+  }
+  if (safety_setup.hyundai_camera_main_gate) {
+    if (safety.hyundai_camera_main_fresh > 0U) {
+      safety.hyundai_camera_main_fresh--;
+    }
+    if (safety.hyundai_camera_main_fresh == 0U) {
+      safety.acc_main_on = false;  // the camera's MAIN is unknown: no controls until a fresh frame shows it on
+      exit_controls();
+    }
+  }
+}
+
+static void hyundai_canfd_camera_main_rx(const CANPacket_t *msg) {
+  safety.acc_main_on = GET_BIT(msg, 66U);  // MainMode_ACC
+  safety.hyundai_camera_main_fresh = HYUNDAI_CAMERA_MAIN_FRESH_FRAMES;
+  if (!safety.acc_main_on) {
+    exit_controls();
   }
 }
 
@@ -179,6 +204,11 @@ static void hyundai_canfd_rx_hook(const CANPacket_t *msg) {
 
   if (safety_setup.hyundai_canfd_angle_steering && msg_matches(msg, 0xcbU, 2U)) {
     hyundai_canfd_camera_lfa_alt_rx(msg);
+  }
+
+  // the camera's own SCC_CONTROL: its MAIN gates openpilot longitudinal (before the buttons, which it gates)
+  if (safety_setup.hyundai_camera_main_gate && msg_matches(msg, 0x1a0U, 2U)) {
+    hyundai_canfd_camera_main_rx(msg);
   }
 
   // cruise buttons
@@ -458,6 +488,7 @@ static safety_config hyundai_canfd_init(uint16_t param) {
   // LFA_ALT is on E-CAN bus 0 only with the camera-SCC harness; other configs never allow it
   safety_setup.hyundai_canfd_angle_steering = GET_FLAG(param, HYUNDAI_PARAM_CANFD_ANGLE_STEERING) &&
                                               safety_setup.hyundai_camera_scc && !safety_setup.hyundai_canfd_lka_steer_msg;
+  safety_setup.hyundai_camera_main_gate = safety_setup.hyundai_longitudinal && safety_setup.hyundai_canfd_angle_steering;
 
   safety_config ret;
   if (safety_setup.hyundai_longitudinal) {
@@ -477,14 +508,17 @@ static safety_config hyundai_canfd_init(uint16_t param) {
         HYUNDAI_CANFD_ALT_BUTTONS_RX_CHECKS(0)
       };
 
+      // the camera's own SCC_CONTROL (bus 2) carries its MAIN, which gates controls (hyundai_canfd_camera_main_rx)
       static const RxCheck hyundai_canfd_angle_long_rx_checks[] = {
         HYUNDAI_CANFD_STD_BUTTONS_RX_CHECKS(0)
         HYUNDAI_CANFD_CAMERA_LFA_ALT_CHECK
+        HYUNDAI_CANFD_SCC_ADDR_CHECK(2)
       };
 
       static const RxCheck hyundai_canfd_alt_buttons_angle_long_rx_checks[] = {
         HYUNDAI_CANFD_ALT_BUTTONS_RX_CHECKS(0)
         HYUNDAI_CANFD_CAMERA_LFA_ALT_CHECK
+        HYUNDAI_CANFD_SCC_ADDR_CHECK(2)
       };
 
       static const CanMsg hyundai_canfd_lfa_steering_camera_scc_tx_msgs[] = {

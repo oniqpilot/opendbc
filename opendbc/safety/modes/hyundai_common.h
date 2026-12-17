@@ -29,6 +29,7 @@ static void hyundai_common_init(uint16_t param) {
   safety_setup.hyundai_alt_limits_2 = GET_FLAG(param, HYUNDAI_PARAM_ALT_LIMITS_2);
 
   safety.hyundai_last_button_interaction = HYUNDAI_PREV_BUTTON_SAMPLES;
+  safety_setup.hyundai_camera_main_gate = false;  // set by the CAN-FD angle mode only
 
 #ifdef ALLOW_DEBUG
   const uint16_t HYUNDAI_PARAM_LONGITUDINAL = 4;
@@ -61,10 +62,11 @@ static void hyundai_common_cruise_buttons_check(const uint8_t cruise_button, con
   }
 
   if (safety_setup.hyundai_longitudinal) {
-    // enter controls on falling edge of resume or set
+    // enter controls on falling edge of resume or set; with the camera MAIN gate, only while the camera's MAIN is on
     bool set = (cruise_button != HYUNDAI_BTN_SET) && (safety.cruise_button_prev == HYUNDAI_BTN_SET);
     bool res = (cruise_button != HYUNDAI_BTN_RESUME) && (safety.cruise_button_prev == HYUNDAI_BTN_RESUME);
-    if (set || res) {
+    bool main_ok = !safety_setup.hyundai_camera_main_gate || safety.acc_main_on;
+    if ((set || res) && main_ok) {
       enter_controls();
     }
 
