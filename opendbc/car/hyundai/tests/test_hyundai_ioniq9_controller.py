@@ -13,6 +13,7 @@ import numpy as np
 
 from opendbc.can.packer import CANPacker
 from opendbc.car import structs
+from opendbc.car.can_definitions import CanData
 from opendbc.car.hyundai.carcontroller import get_safety_CP
 from opendbc.car.hyundai.hyundaicanfd import CanBus, create_mdps_copy, hkg_can_fd_checksum
 from opendbc.car.hyundai.tests.test_hyundai_ioniq9 import CAM, DT, E, Bench
@@ -600,6 +601,43 @@ class TestIoniq9MdpsCopy(unittest.TestCase):
     for _ in range(20):
       assert not [s for s in loop.step() if s[0] == MDPS]
     assert [kind for kind, _ in loop.camera] == ['real'] * 20
+
+  def test_short_mdps_frame_is_not_mirrored(self):
+    # the parser stores an MDPS payload shorter than the DBC length when its checksum and counter pass; the mirror must
+    # not index past it (IndexError at byte 18) nor emit a malformed copy
+    frames = self.loop.bench.frames
+
+    def short_mdps():
+      out = []
+      for f in frames():
+        if f.address == MDPS:
+          dat = bytearray(f.dat[:16])  # 16 of 24 bytes
+          dat[0:2] = hkg_can_fd_checksum(MDPS, None, dat).to_bytes(2, 'little')  # valid over the short frame
+          f = CanData(MDPS, bytes(dat), f.src)
+        out.append(f)
+      return out
+
+    self.loop.bench.frames = short_mdps
+    self.loop.rx()
+    self.loop.bench.frames = frames
+    assert len(self.loop.bench.CI.CS.mdps_dat) == 16 and self.loop.bench.CI.CS.camera_lfa_alt_dat  # parser took it
+    # apply directly on the short-frame state (step() would re-run rx() and overwrite it with a full frame)
+    _, sends = self.loop.CI.apply(structs.CarControl().as_reader(), self.loop.bench.t)  # must not raise
+    assert not [addr for addr, _, _ in sends if addr == MDPS]
+
+  def test_counter_does_not_jump_back_after_a_stall(self):
+    # the camera-facing MDPS counter must not go backward when mirroring resumes after a controller stall: while stalled
+    # the panda forwards the real MDPS (its counter running on), so the resuming copy must continue one past it
+    self.loop.engage()
+    for _ in range(50):
+      self.loop.step(enabled=True, lat_active=True, angle=5.)
+    for _ in range(6):  # openpilot stalls: the real MDPS reaches the camera, its counter advancing
+      self.loop.rx()
+    self.loop.step(enabled=True, lat_active=True, angle=5.)  # resume: one copy
+    last_real = [dat for kind, dat in self.loop.camera if kind == 'real'][-1]
+    last_kind, last_copy = self.loop.camera[-1]
+    assert last_kind == 'copy'
+    assert (last_copy[2] - last_real[2]) % 256 == 1, (last_copy[2], last_real[2])  # one past the last real frame seen
 
 
 class TestIoniq9CameraFaultReplay(unittest.TestCase):

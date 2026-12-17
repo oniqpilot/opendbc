@@ -93,6 +93,13 @@ static void hyundai_canfd_mdps_rx(const CANPacket_t *msg) {
 }
 
 static void hyundai_canfd_camera_lfa_alt_rx(const CANPacket_t *msg) {
+  // After a lapse (>= HYUNDAI_CAMERA_LV2_FRESH_FRAMES real MDPS frames with no camera request) the stored requests have
+  // expired. Drop them before adding this one, so an expired request cannot be revived by this frame and then wrongly
+  // accept a controller copy that is still carrying it.
+  if (safety.hyundai_camera_lv2_fresh == 0U) {
+    safety.hyundai_camera_lv2_count = 0U;
+    safety.hyundai_camera_lv2_next = 0U;
+  }
   safety.hyundai_camera_lv2[safety.hyundai_camera_lv2_next] = msg->data[3] >> 4;  // ADAS_ActvACILvl2Sta, bits 28-31
   safety.hyundai_camera_lv2_next = (uint8_t)((safety.hyundai_camera_lv2_next + 1U) % HYUNDAI_CAMERA_LV2_HISTORY);
   safety.hyundai_camera_lv2_count = safety_min_uint8(safety.hyundai_camera_lv2_count + 1U, (uint8_t)HYUNDAI_CAMERA_LV2_HISTORY);

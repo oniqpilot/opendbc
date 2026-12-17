@@ -252,7 +252,8 @@ class CarState(CarStateBase):
     ret.steeringPressed = self.update_steering_pressed(abs(ret.steeringTorque) > self.params.STEER_THRESHOLD, 5)
     ret.steerFaultTemporary = cp.vl["MDPS"]["MDPS_LkaFailSta"] != 0
     if self.CP.flags & HyundaiFlags.ANGLE_CONTROL:
-      cp_cam.vl["LFA_ALT"]  # parse the camera's LFA_ALT from the next frame on
+      # raw frames for the MDPS copy to the camera; LFA_ALT is registered at nan frequency (see get_can_parsers_canfd) so a
+      # missing/stale camera request never invalidates CarState.canValid — the copy just stops and the panda forwards the real MDPS
       self.mdps_dat = cp.message_states[0xEA].dat
       self.camera_lfa_alt_dat = cp_cam.message_states[0xCB].dat
 
@@ -317,9 +318,15 @@ class CarState(CarStateBase):
         # this message is 50Hz but the ECU frequently stops transmitting for ~0.5s
         ("CRUISE_BUTTONS", 1)
       ]
+    cam_msgs = []
+    if CP.flags & HyundaiFlags.ANGLE_CONTROL:
+      # the camera's own angle-control request, mirrored into the MDPS copy. Parsed for its raw bytes only
+      # (message_states[0xCB].dat); nan frequency marks it ignore_alive so a missing/stale camera request never
+      # invalidates CarState.canValid.
+      cam_msgs += [("LFA_ALT", float("nan"))]
     return {
       Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], msgs, CanBus(CP).ECAN),
-      Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], [], CanBus(CP).CAM),
+      Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], cam_msgs, CanBus(CP).CAM),
     }
 
   def get_can_parsers(self, CP):

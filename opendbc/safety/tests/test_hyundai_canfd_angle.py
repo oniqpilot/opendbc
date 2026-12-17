@@ -452,6 +452,20 @@ class TestHyundaiCanfdAngleSteeringBase(hyundai_common.HyundaiButtonBase, common
     self.assertTrue(self._camera_gets_real_mdps())
     self.assertFalse(self._tx(self._copy(real, 1)))
 
+  def test_mdps_copy_lapsed_request_not_revived(self):
+    # a camera request that went stale (10 real MDPS frames with no LFA_ALT) must not be made eligible again by the next
+    # camera frame refreshing the whole history: a copy still carrying the expired request stays refused
+    self._camera_lfa_alt(1)
+    real = self._real_mdps(lv2=2)
+    self.assertTrue(self._tx(self._copy(real, 1)))  # request 1 fresh and in history
+    for _ in range(10):  # 10 real frames, no camera frame: request 1 expires
+      real = self._real_mdps(lv2=2)
+    self.assertFalse(self._tx(self._copy(real, 1)))  # stale: refused
+    self._camera_lfa_alt(2)  # a new request after the lapse
+    real = self._real_mdps(lv2=2)
+    self.assertFalse(self._tx(self._copy(real, 1)))  # the expired request 1 must not be revived by this frame
+    self.assertTrue(self._tx(self._copy(real, 2)))   # only the new request is eligible
+
 
 class TestHyundaiCanfdAngleSteering(TestHyundaiCanfdAngleSteeringBase):
   pass

@@ -389,6 +389,26 @@ class TestIoniq9CarState(unittest.TestCase):
     cs, _ = bench.step(100)
     assert not cs.canValid
 
+  def test_camera_request_never_gates_canvalid(self):
+    # LFA_ALT (0xCB) is the camera's own request, mirrored into the MDPS copy. It must not be a required input for
+    # CarState.canValid: if it is absent or drops out the copy just stops and the panda forwards the real MDPS.
+    # never seen: absent from startup must not invalidate the camera bus (the strongest check — an aliveness-gating
+    # registration would fail here immediately)
+    bench = Bench()
+    del bench.cam_values['LFA_ALT']  # only LFA_ALT absent; the other camera frames stay live
+    cs, _ = bench.step(50)
+    assert cs.canValid and bench.CI.CS.camera_lfa_alt_dat == b""
+    # dropout after being present: still valid, past its timeout, then recovers
+    bench = Bench()
+    cs, _ = bench.step(200)
+    assert cs.canValid and bench.CI.CS.camera_lfa_alt_dat
+    del bench.cam_values['LFA_ALT']
+    cs, _ = bench.step(50)
+    assert cs.canValid
+    bench.cam_values['LFA_ALT'] = {'ADAS_ActvACILvl2Sta': 1}
+    cs, _ = bench.step(10)
+    assert cs.canValid and bench.CI.CS.camera_lfa_alt_dat
+
 
 class TestIoniq9Radar(unittest.TestCase):
   def test_front_tracks(self):

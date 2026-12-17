@@ -75,7 +75,7 @@ class CarController(CarControllerBase):
       self.VM = VehicleModel(get_safety_CP())
       self.apply_angle_last = 0.
       self.angle_gain = 0  # raw counts of ANGLE_GAIN_SCALE
-      self.mdps_copy_counter = -1  # the MDPS copy's counter, seeded from the real MDPS
+      self.mdps_copy_counter = -1  # the MDPS copy's rolling counter sent to the camera (seeded from the real MDPS)
 
   def update(self, CC, CS, now_nanos):
     actuators = CC.actuators
@@ -296,9 +296,16 @@ class CarController(CarControllerBase):
 
     # every frame, steering or not, so the camera reads one MDPS stream: the real MDPS, but with the angle control state
     # the camera itself requests (ADAS_ActvACILvl2Sta, LFA_ALT bits 28-31)
-    if CS.mdps_dat and CS.camera_lfa_alt_dat:
+    # a short MDPS frame (the parser accepts a sub-DBC payload whose checksum/counter pass) cannot be mirrored safely
+    if len(CS.mdps_dat) == hyundaicanfd.MDPS_LEN and len(CS.camera_lfa_alt_dat) >= 4:
+      # the camera's 0xEA counter must advance by one each frame and never jump backward. Normally it just runs on
+      # (+1); but if the real MDPS counter has moved ahead of ours — the panda forwarded real frames while the
+      # controller stalled — jump one past the real frame so the camera does not see the counter go back.
+      from_real = (CS.mdps_dat[2] + 1) % 256
       if self.mdps_copy_counter < 0:
-        self.mdps_copy_counter = CS.mdps_dat[2]
-      self.mdps_copy_counter = (self.mdps_copy_counter + 1) % 256
+        self.mdps_copy_counter = from_real
+      else:
+        gap = (from_real - self.mdps_copy_counter) % 256
+        self.mdps_copy_counter = from_real if 1 < gap <= 128 else (self.mdps_copy_counter + 1) % 256
       msgs.append(hyundaicanfd.create_mdps_copy(self.CAN, CS.mdps_dat, CS.camera_lfa_alt_dat[3] >> 4, self.mdps_copy_counter))
     return msgs

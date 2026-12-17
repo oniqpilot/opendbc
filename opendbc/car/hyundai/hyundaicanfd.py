@@ -4,6 +4,8 @@ from opendbc.car.can_definitions import CanData
 from opendbc.car.crc import CRC16_XMODEM
 from opendbc.car.hyundai.values import HyundaiFlags
 
+MDPS_LEN = 24  # 0xEA DBC length; the parser can accept a shorter payload whose checksum/counter pass, which we must not mirror
+
 
 class CanBus(CanBusBase):
   def __init__(self, CP, fingerprint=None, lka_steering=None) -> None:
