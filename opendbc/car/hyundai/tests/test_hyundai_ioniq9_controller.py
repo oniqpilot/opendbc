@@ -202,8 +202,11 @@ class TestIoniq9AngleSteering(unittest.TestCase):
       loop.set_speed(v)
       # vEgo settles, across the low-speed gate both ways (the release ramp, the restart), openpilot asking for the measured
       # angle so that it steers again past the start window when above the gate
-      for _ in range(50 + CarControllerParams.START_AGREE_FRAMES + CarControllerParams.START_WINDOW_FRAMES):
-        assert all(allowed for *_, allowed in loop.step(enabled=True, lat_active=True, angle=loop.measured())), v
+      for i in range(50 + CarControllerParams.START_AGREE_FRAMES + CarControllerParams.START_WINDOW_FRAMES):
+        sends = loop.step(enabled=True, lat_active=True, angle=loop.measured())
+        assert all(allowed for *_, allowed in sends), v
+        if i >= 50 and v < LOW_SPEED_RESUME:  # vEgo settled below the gate, the request at the wheel: the gate holds it
+          assert lfa_alt_fields(only(sends, LFA_ALT)[2])['lvl2'] == 1, v
       for target in (90., -400., 0.):
         for _ in range(150):
           sends = loop.step(enabled=True, lat_active=True, angle=target)
@@ -711,7 +714,7 @@ class TestIoniq9LowSpeedGate(unittest.TestCase):
     # engaged and crawling: openpilot asks to steer, the controller never does; the camera still gets its copies
     self.drive(10, 100)  # releases
     start = len(self.loop.camera)
-    frames = self.drive(10, 300, angle=-60.)
+    frames = self.drive(10, 300, angle=self.loop.measured())  # at the wheel: the gate and the floor hold it, not the start check
     assert {(f['lvl2'], f['gain']) for f, _ in frames} == {(1, 0)}
     assert self.loop.lib.get_controls_allowed()
     seen = self.loop.camera[start:]
@@ -720,9 +723,9 @@ class TestIoniq9LowSpeedGate(unittest.TestCase):
   def test_no_chatter_at_a_crawl(self):
     # below the gate, speed between 12.5 and 14.6 km/h: no steering frame. From 15 km/h it starts as an engagement does.
     self.drive(12.5, 100)
-    for _ in range(15):
+    for _ in range(15):  # the request at the wheel: the gate alone holds it, not the start check
       for kph in (12.5, 14.6):
-        assert {f['lvl2'] for f, _ in self.drive(kph, 20, angle=-30.)} == {1}, kph
+        assert {f['lvl2'] for f, _ in self.drive(kph, 20, angle=self.loop.measured())} == {1}, kph
     gains = [f['gain'] for f, _ in self.drive(15.5, 100, angle=self.loop.measured()) if f['lvl2'] == 2]
     assert gains[0] == CarControllerParams.ANGLE_GAIN_MIN and gains[-1] == CarControllerParams.ANGLE_GAIN_MAX, gains
     assert all(0 <= b - a <= CarControllerParams.ANGLE_GAIN_STEP_UP for a, b in zip(gains, gains[1:], strict=False)), gains
