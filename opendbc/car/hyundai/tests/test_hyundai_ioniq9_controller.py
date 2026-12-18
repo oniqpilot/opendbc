@@ -268,6 +268,22 @@ class TestIoniq9AngleSteering(unittest.TestCase):
       assert max(deltas) == math.ceil(rate * 10 - 1e-6) and min(deltas) >= math.floor(rate * 10), (v, deltas)
       assert abs((angles[-1] - angles[0]) / 50 - rate * 10) < 0.25, (v, angles)  # the mean rate, not only its rounding
 
+  def test_rate_on_this_frames_wheel_speed(self):
+    # the rate follows vEgoRaw (the wheel speeds, as the panda), not the filtered vEgo: steering at 15 km/h, the wheels drop
+    # to 2.5 m/s in one frame (a step vEgo's filter follows slowly): from that frame 0.98 deg a frame, not 1.1
+    loop = self.loop
+    loop.set_speed(15 * KPH)
+    for _ in range(50):
+      loop.step()
+    loop.engage()
+    loop.start_steering()
+    loop.set_speed(2.5)
+    angles = [lfa_alt_fields(only(loop.step(enabled=True, lat_active=True, angle=150.), LFA_ALT)[2])['angle'] for _ in range(5)]
+    # vEgo is still above 2.9 m/s (1.05 deg a frame or more on it) on the 5th frame
+    assert loop.cs.vEgo > 2.9 and loop.cs.vEgoRaw == 2.5, (loop.cs.vEgo, loop.cs.vEgoRaw)
+    deltas = [b - a for a, b in zip(angles, angles[1:], strict=False)]
+    assert max(deltas) == 10 and min(deltas) >= 9 and angles[-1] - angles[0] <= 40, deltas
+
   def test_gain(self):
     loop = self.loop
     loop.engage()
@@ -759,10 +775,10 @@ class TestIoniq9TrackingHold(unittest.TestCase):
       assert {self.frame(r)['lvl2'] for r in requests} == {2}, kph
 
   def test_threshold_and_frames(self):
-    # the command steady at 20 deg; the wheel held 29.9 deg off for 1 s: never; 30.5 off for 19 frames: never; for 20: the
-    # 20th frame begins the hand-back (gain 250 -> 230)
-    for wheel, frames, holds in ((-9.9, 100, False), (-10.5, self.FRAMES - 1, False), (-10.5, self.FRAMES, True),
-                                 (49.9, 100, False), (50.5, self.FRAMES, True)):
+    # the command steady at 20 deg; the wheel held 29.9 or exactly 30 deg off for 1 s: never (more than 30); 30.5 off for
+    # 19 frames: never; for 20: the 20th frame begins the hand-back (gain 250 -> 230)
+    for wheel, frames, holds in ((-9.9, 100, False), (-10., 100, False), (-10.5, self.FRAMES - 1, False),
+                                 (-10.5, self.FRAMES, True), (49.9, 100, False), (50.5, self.FRAMES, True)):
       self.setUp()
       self.wheel(wheel)
       out = [self.frame(20.) for _ in range(frames)]
@@ -773,6 +789,32 @@ class TestIoniq9TrackingHold(unittest.TestCase):
         assert gains[:frames - 1] == [250] * (frames - 1) and gains[frames - 1] == 230, (wheel, gains)
       else:
         assert set(gains) == {250} and {f['lvl2'] for f in out} == {2}, (wheel, gains)
+
+  def test_frames_in_a_row(self):
+    # 19 frames 40 deg off, one back at the command, 19 off again, over and over: never 20 in a row, never handed back
+    out = []
+    for _ in range(10):
+      for wheel in [-20.] * (self.FRAMES - 1) + [20.]:
+        self.wheel(wheel)
+        out.append(self.frame(20.))
+    assert {f['lvl2'] for f in out} == {2} and {f['gain'] for f in out} == {250}
+
+  def test_driver_override(self):
+    # the driver turns the wheel 60 deg away and holds it there (pressed): the gain gives way to 25 as before, and once the
+    # command has been 30 deg from the wheel for 0.2 s it is handed back at once (level 1, gain 0) instead of pulling it
+    # back when the driver lets go. It steers again once openpilot's request follows the wheel (within 15 deg for 0.2 s)
+    self.loop.bench.values['MDPS']['MDPS_StrTqSnsrVal'] = 400
+    self.wheel(80.)
+    out = [self.frame(20.) for _ in range(60)]
+    gains = [f['gain'] for f in out]
+    first_held = [f['lvl2'] for f in out].index(1)
+    assert gains[first_held - 1] == CarControllerParams.ANGLE_GAIN_MIN and first_held == self.FRAMES - 1, gains
+    assert all(self.held(f) for f in out[first_held:])
+    self.loop.bench.values['MDPS']['MDPS_StrTqSnsrVal'] = 0
+    out = [self.frame(20.) for _ in range(100)]
+    assert all(self.held(f) for f in out), 'the driver let go: no snap back while the request stays 60 deg off'
+    out = [self.frame(75.) for _ in range(self.AGREE)]
+    assert [f['lvl2'] for f in out] == [1] * (self.AGREE - 1) + [2] and out[-1]['gain'] == CarControllerParams.ANGLE_GAIN_MIN
 
   def test_hand_back_and_agree_again(self):
     # the wheel held at 0 while openpilot asks for 60: the command moves toward 60 at the usual rate until it has been more
