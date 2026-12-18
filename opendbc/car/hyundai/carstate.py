@@ -21,6 +21,8 @@ BUTTONS_DICT = {Buttons.RES_ACCEL: ButtonType.accelCruise, Buttons.SET_DECEL: Bu
                 Buttons.GAP_DIST: ButtonType.gapAdjustCruise, Buttons.CANCEL: ButtonType.cancel}
 
 
+DISPLAY_ONLY_CAM_ADDRS = (0x161, 0x1E0)  # CCNC_0x161, LFAHDA_CLUSTER: raw bytes for the cluster copies only
+
 class CarState(CarStateBase):
   def __init__(self, CP):
     super().__init__(CP)
@@ -372,9 +374,16 @@ class CarState(CarStateBase):
         # the camera's cluster frame, copied with openpilot's set speed and LFA state (raw bytes only; nan frequency: a missing
         # or stale frame never invalidates canValid, the panda then forwards the camera's own)
         cam_msgs += [("CCNC_0x161", float("nan")), ("LFAHDA_CLUSTER", float("nan"))]
+    cp_cam = CANParser(DBC[CP.carFingerprint][Bus.pt], cam_msgs, CanBus(CP).CAM)
+    # display only: their rolling counter is not checked either, so a camera that repeats or skips one never makes CarState
+    # CAN-invalid (canValid counts every parsed message's counter). The checksum still is, and the panda compares every copy
+    # with the camera frame it follows, counter included
+    for addr in DISPLAY_ONLY_CAM_ADDRS:
+      if addr in cp_cam.message_states:
+        cp_cam.message_states[addr].ignore_counter = True
     return {
       Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], msgs, CanBus(CP).ECAN),
-      Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], cam_msgs, CanBus(CP).CAM),
+      Bus.cam: cp_cam,
     }
 
   def get_can_parsers(self, CP):

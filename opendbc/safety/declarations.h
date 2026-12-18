@@ -367,6 +367,9 @@ typedef struct {
   bool hyundai_cluster_cam_valid;          // that frame is 32 bytes with a valid checksum (an invalid one is never copied)
   bool hyundai_cluster_cam_copied;         // openpilot's copy of that frame was accepted: one copy per camera frame
   uint8_t hyundai_cluster_copy_fresh;      // camera 0x161 frames the camera's own is still blocked for, after an accepted copy
+  bool hyundai_cluster_cam_blocked;        // that frame was kept from the car (its copy is then the cluster's only version)
+  bool hyundai_cluster_prev_main;          // acc_main_on when the last copy was accepted
+  bool hyundai_cluster_prev_controls;      // controls_allowed then
   uint32_t hyundai_cluster_cam_ts;         // safety_ts of the camera's latest 0x161
   uint32_t hyundai_cluster_cam_tick;       // safety_mode_cnt then (the microsecond timer wraps)
 

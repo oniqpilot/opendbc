@@ -92,7 +92,7 @@ CLUSTER_LFA_ACTIVE = 2  # LFA_ICON GREEN
 CLUSTER_LFA_ACTIVE_CAMERA = (2, 5)  # LFA_ICON GREEN, CYAN: the camera claims a steering it does not do
 
 
-def create_ccnc_copy(CAN, cam_dat: bytes, engaged: bool, main_on: bool, set_speed: float, lat_active: bool) -> CanData:
+def create_ccnc_copy(CAN, cam_dat: bytes, engaged: bool, main_on: bool, set_speed: float | None, lat_active: bool) -> CanData:
   """The camera's CCNC_0x161 (bus 2) to the cluster (bus 0) with openpilot's set speed, its color and the LFA icon.
 
   The ccNC cluster draws them from this frame, which the camera fills from its own SCC and LFA: under openpilot
@@ -100,7 +100,7 @@ def create_ccnc_copy(CAN, cam_dat: bytes, engaged: bool, main_on: bool, set_spee
   (byte 26 bits 0-3), SETSPEED_HUD (byte 22 bits 5-7) and LFA_ICON (byte 28 bits 0-2) change; every warning, pop-up and
   chime, the counter and bit 227 stay the camera's (the panda refuses anything else, hyundai_canfd.h).
     - engaged: white, openpilot's set speed; MAIN on, not engaged: gray, openpilot's set speed; MAIN off: the camera's;
-    - a set speed outside 1..254 (unset) keeps the camera's byte. No 30 floor;
+    - no set speed (None, unset) or one outside 1..254 keeps the camera's byte. No 30 floor;
     - LFA: green while openpilot steers; gray while it does not and the camera claims an active LFA (MAIN on); else the camera's.
   """
   dat = bytearray(cam_dat)
@@ -108,8 +108,8 @@ def create_ccnc_copy(CAN, cam_dat: bytes, engaged: bool, main_on: bool, set_spee
   if color is not None:
     dat[26] = (dat[26] & 0xF0) | color
     dat[22] = (dat[22] & 0x1F) | (color << 5)
-    speed = round(set_speed)
-    if 1 <= speed <= 254:
+    speed = None if set_speed is None else round(set_speed)
+    if speed is not None and 1 <= speed <= 254:
       dat[25] = speed
   lfa = dat[28] & 0x7
   if lat_active:

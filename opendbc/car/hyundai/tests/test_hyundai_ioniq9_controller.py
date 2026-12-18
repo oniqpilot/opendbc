@@ -14,7 +14,7 @@ import numpy as np
 from opendbc.can.packer import CANPacker
 from opendbc.car import structs
 from opendbc.car.can_definitions import CanData
-from opendbc.car import DT_CTRL, gen_empty_fingerprint
+from opendbc.car import Bus, DT_CTRL, gen_empty_fingerprint
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.hyundai.carcontroller import get_safety_CP
 from opendbc.car.hyundai.interface import CarInterface
@@ -270,6 +270,56 @@ class TestIoniq9ClusterCopy(unittest.TestCase):
     self.assertTrue(all(cluster_fields(d)['setspeed'] == 0 and cluster_fields(d)['speed'] == 30 for _, d in stream))
     self.assertEqual([], self.loop.refused)
 
+  def test_imperial_unset_keeps_the_camera_speed(self):
+    # DISTANCE_UNIT 1 (mph), MAIN on, no set speed yet: the 255 km/h sentinel is unset, not 158 mph; the camera's 30 stays
+    self.loop.bench.values['CRUISE_BUTTONS_ALT']['DISTANCE_UNIT'] = 1
+    stream = self.run_frames(20)
+    self.assertFalse(self.loop.CI.CS.is_metric)
+    self.assertTrue(stream)
+    self.assertEqual({30}, {cluster_fields(d)['speed'] for _, d in stream})
+    self.assertEqual({1}, {cluster_fields(d)['setspeed'] for kind, d in stream if kind == 'copy'})
+    stream = self.run_frames(20, set_speed_kph=40 * CV.MPH_TO_KPH)  # a chosen 40 mph shows as 40
+    self.assertEqual({40}, {cluster_fields(d)['speed'] for _, d in stream[1:]})
+    self.assertEqual([], self.loop.refused)
+
+  def test_main_off_while_steering_keeps_every_camera_frame(self):
+    # the camera's MAIN goes off just before its next 0x161, which carries a new warning, and the panda sees it a frame before
+    # openpilot does (CarState and carControl still engaged and steering): the copy of that blocked frame still shows engaged
+    # and is accepted, so every camera frame reaches the cluster (as itself or its copy), the warning included
+    self.loop.start_steering(set_speed_kph=40.)
+    kw = dict(enabled=True, lat_active=True, angle=self.loop.measured(), long_active=True, set_speed_kph=40.)
+    self.run_frames(10, **kw)
+    while (self.loop.bench.counter + 1) % 5:  # the next step carries a camera 0x161
+      self.loop.step(**kw)
+    start_cam, start = len(self.loop.cam_cluster), len(self.loop.cluster)
+    _, off, _ = self.loop.bench.pt.make_can_msg("SCC_CONTROL", CAM, {**self.loop.bench.cam_values['SCC_CONTROL'],
+                                                                     'MainMode_ACC': 0, 'ACCMode': 0})
+    self.loop.lib.safety_rx_hook(libsafety_py.make_CANPacket(SCC_CONTROL, CAM, bytes(off)))  # the panda only
+    self.assertFalse(self.loop.lib.get_controls_allowed())
+    self.loop.cluster_values = CAMERA_CLUSTER | {"ALERTS_2": 3, "SOUNDS_1": 1}
+    self.loop.step(**kw)
+    self.assertEqual('copy', self.loop.cluster[-1][0])  # the blocked frame's copy, engaged: accepted
+    self.assertEqual((3, 2), (cluster_fields(self.loop.cluster[-1][1])['setspeed'], cluster_fields(self.loop.cluster[-1][1])['lfa']))
+    self.loop.bench.cam_values['SCC_CONTROL'].update({'MainMode_ACC': 0, 'ACCMode': 0})
+    self.run_frames(30, set_speed_kph=40.)
+    sent = self.loop.cam_cluster[start_cam:]
+    got = self.loop.cluster[start:]
+    self.assertEqual([], self.loop.refused)
+    self.assertEqual({d[2] for d in sent}, {d[2] for _, d in got})
+    self.assertTrue(all(cluster_fields(d)['lfa'] != 2 for _, d in got[1:]))
+    self.assert_truthful(got)
+
+  def test_lfa_green_needs_engaged(self):
+    # a frame whose CarState shows MAIN off while carControl still steers: no green (the panda would refuse it)
+    self.loop.start_steering(set_speed_kph=40.)
+    kw = dict(enabled=True, lat_active=True, angle=self.loop.measured(), long_active=True, set_speed_kph=40.)
+    self.run_frames(10, **kw)
+    self.loop.bench.cam_values['SCC_CONTROL'].update({'MainMode_ACC': 0, 'ACCMode': 0})
+    stream = self.run_frames(20, **kw)
+    self.assertTrue(stream)
+    self.assertTrue(all(cluster_fields(d)['lfa'] != 2 for kind, d in stream if kind == 'copy'))
+    self.assertEqual([], self.loop.refused)
+
   def test_controller_stall(self):
     # openpilot stops sending: the camera's next frame but one reaches the cluster, then every camera frame unchanged
     self.run_frames(20, enabled=True, long_active=True, set_speed_kph=25.)
@@ -288,6 +338,24 @@ class TestIoniq9ClusterCopy(unittest.TestCase):
     for _ in range(20):
       sends += self.loop.step(enabled=True, long_active=True, set_speed_kph=25.)
     self.assertNotIn(CCNC, {a for a, *_ in sends})
+
+
+class TestIoniq9DisplayOnlyCounters(unittest.TestCase):
+  """A bad rolling counter on the display-only camera frames (0x161, 0x1E0) never makes CarState CAN-invalid."""
+
+  def test_repeated_counter(self):
+    for name in ("CCNC_0x161", "LFAHDA_CLUSTER"):
+      loop = Loop(alpha_long=True)
+      for _ in range(50):
+        loop.step()
+      self.assertTrue(loop.cs.canValid, name)
+      for _ in range(6):  # six checksum-valid frames, counter 1 each: the first sets the counter, five then fail it
+        _, dat, _ = loop.bench.pt.make_can_msg(name, CAM, {**(CAMERA_CLUSTER if name == "CCNC_0x161" else {}), "COUNTER": 1})
+        loop.bench.t += DT
+        cs = loop.CI.update([(loop.bench.t, loop.bench.frames() + [CanData(CCNC if name == "CCNC_0x161" else LFAHDA_CLUSTER,
+                                                                           bytes(dat), CAM)])])
+        self.assertTrue(cs.canValid, name)
+      self.assertEqual(1, loop.CI.can_parsers[Bus.cam].message_states[CCNC if name == "CCNC_0x161" else LFAHDA_CLUSTER].dat[2])
 
 
 class TestIoniq9ClusterCopyStockLong(unittest.TestCase):

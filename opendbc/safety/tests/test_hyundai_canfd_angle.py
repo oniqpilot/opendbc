@@ -1110,6 +1110,76 @@ class TestHyundaiCanfdAngleSteeringLong(hyundai_common.HyundaiLongitudinalBase, 
     self.assertFalse(self._tx(cluster_copy(cam, lfa=2)))
     self.assertTrue(self._tx(cluster_copy(cam, setspeed=1, hud=1, speed=40, lfa=1)))
 
+  def test_cluster_main_off_race_keeps_the_alert(self):
+    # openpilot builds the copy of a blocked frame before it sees what the panda saw first: here the camera's MAIN goes off
+    # with the camera's next 0x161, which carries a new warning. That frame is kept from the cluster, so its copy (still
+    # engaged, green) is the only version of the warning: it is accepted on the state the last accepted copy was checked
+    # under, for that one frame. The camera's next frame then passes (the grace never blocks), and copies resume on the
+    # panda's own state
+    for exit_by in ("main_off", "brake"):
+      self._reset_safety_hooks()
+      self.camera_main = 1
+      self._engage()
+      cam, fwd = self._cluster(1)
+      self.assertTrue(fwd)
+      self.assertTrue(self._tx(cluster_copy(cam, setspeed=3, hud=3, speed=40, lfa=2)))
+      if exit_by == "main_off":
+        self.camera_main = None
+        self.assertTrue(self._camera_scc(0))
+      else:
+        self._rx(self._user_brake_msg(1))
+      self.assertFalse(self.safety.get_controls_allowed(), exit_by)
+      alert, fwd = self._cluster(2, {"ALERTS_2": 3, "SOUNDS_1": 1, "LFA_ICON": 3})
+      self.assertFalse(fwd, exit_by)                                                         # blocked: the copy stands in
+      self.assertFalse(self._tx(cluster_copy(alert, setspeed=3, hud=3, speed=40, lfa=2, flip_bit=8 * 9)), exit_by)
+      self.assertTrue(self._tx(cluster_copy(alert, setspeed=3, hud=3, speed=40, lfa=2)), exit_by)  # the warning arrives
+      nxt, fwd = self._cluster(3, {"ALERTS_2": 3, "SOUNDS_1": 1, "LFA_ICON": 3})
+      self.assertTrue(fwd, exit_by)                                                          # the grace blocks nothing
+      self.assertFalse(self._tx(cluster_copy(nxt, setspeed=3, hud=3, speed=40, lfa=2)), exit_by)  # no grace again
+      self.assertFalse(self._tx(cluster_copy(nxt, lfa=2)), exit_by)
+      self.assertTrue(self._tx(cluster_copy(nxt)), exit_by)                                  # the panda's state now
+
+  def test_cluster_standby_grace_after_main_off(self):
+    # standby (gray, openpilot's set speed) needs the camera's MAIN: a blocked frame's copy may still show it once after MAIN
+    # goes off; a copy accepted with MAIN off leaves no standby grace for the blocked frame after it
+    camera = {"SETSPEED": 0, "SETSPEED_HUD": 0}
+    cam, _ = self._cluster(1, camera)
+    self.assertTrue(self._tx(cluster_copy(cam, setspeed=1, hud=1, speed=40)))
+    self.camera_main = None
+    self.assertTrue(self._camera_scc(0))
+    cam, fwd = self._cluster(2, camera)
+    self.assertFalse(fwd)
+    self.assertTrue(self._tx(cluster_copy(cam, setspeed=1, hud=1, speed=40)))  # the grace
+    cam, fwd = self._cluster(3, camera)
+    self.assertTrue(fwd)
+    self.assertFalse(self._tx(cluster_copy(cam, setspeed=1, hud=1, speed=40)))
+    self.assertTrue(self._tx(cluster_copy(cam)))                                # MAIN off: the camera's own
+    cam, fwd = self._cluster(4, camera)
+    self.assertFalse(fwd)
+    self.assertFalse(self._tx(cluster_copy(cam, setspeed=1, hud=1, speed=40)))  # no grace: accepted with MAIN off
+    self.assertFalse(self._tx(cluster_copy(cam, speed=40)))
+    self.assertTrue(self._tx(cluster_copy(cam)))
+
+  def test_cluster_grace_only_for_a_blocked_frame(self):
+    # a forwarded frame already reached the cluster: its copy gets no grace after controls exit
+    self._engage()
+    cam, _ = self._cluster(1)
+    self.assertTrue(self._tx(cluster_copy(cam, setspeed=3, lfa=2)))
+    for counter in (2, 3):
+      cam, fwd = self._cluster(counter)  # 2 blocked, its copy missing; 3 forwarded
+    self.assertTrue(fwd)
+    self.camera_main = None
+    self.assertTrue(self._camera_scc(0))
+    self.assertFalse(self._tx(cluster_copy(cam, setspeed=3)))
+    self.assertFalse(self._tx(cluster_copy(cam, lfa=2)))
+    self.assertTrue(self._tx(cluster_copy(cam)))
+    # that copy was accepted with controls off: the blocked frame after it gets no engaged grace either
+    cam, fwd = self._cluster(4)
+    self.assertFalse(fwd)
+    self.assertFalse(self._tx(cluster_copy(cam, setspeed=3)))
+    self.assertFalse(self._tx(cluster_copy(cam, lfa=2)))
+    self.assertTrue(self._tx(cluster_copy(cam)))
+
   def test_cluster_copy_reset_by_init(self):
     self._engage()
     cam, _ = self._cluster(1)

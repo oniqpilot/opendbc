@@ -27,6 +27,7 @@ CANCEL_BUTTON_DELAY_FRAMES = 10
 # angle steering with openpilot longitudinal: LFAHDA_CLUSTER is the camera's own frame when one arrived this recently (20 Hz),
 # else the zero frame
 LFAHDA_FRESH_FRAMES = 20
+V_CRUISE_UNSET_KPH = 255  # openpilot's vCruiseCluster when no set speed is chosen
 
 
 def get_safety_CP():
@@ -227,8 +228,11 @@ class CarController(CarControllerBase):
       if len(CS.cluster_dat) == hyundaicanfd.CLUSTER_LEN:
         main_on = CS.out.cruiseState.available
         engaged = CC.enabled and main_on and not CS.out.brakePressed
-        can_sends.append(hyundaicanfd.create_ccnc_copy(self.CAN, CS.cluster_dat, engaged, main_on, set_speed_in_units,
-                                                       self.lat_active_sent))
+        # unset (vCruiseCluster 255 km/h) is decided in km/h: in mph the sentinel would read as a 158 set speed
+        set_speed = None if round(hud_control.setSpeed * CV.MS_TO_KPH) >= V_CRUISE_UNSET_KPH else set_speed_in_units
+        # green only beside engaged: the steering this frame's LFA_ALT asked for under the state this frame's CAN shows
+        can_sends.append(hyundaicanfd.create_ccnc_copy(self.CAN, CS.cluster_dat, engaged, main_on, set_speed,
+                                                       self.lat_active_sent and engaged))
 
     # LFA and HDA icons
     if self.angle_control and cluster_copy and CS.lfahda_ts != self.lfahda_ts:

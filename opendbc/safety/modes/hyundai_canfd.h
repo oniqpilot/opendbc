@@ -410,7 +410,11 @@ static bool hyundai_canfd_spas_request_violation(const CANPacket_t *msg) {
 // Every other bit is the camera's latest frame, which must be valid (32 bytes, checksum), recent and not yet copied, so a
 // warning, chime or fault reaches the cluster in the copy as in the camera's own frame. The camera's own 0x161 is kept from
 // the car (hyundai_canfd_fwd_hook) only for HYUNDAI_CLUSTER_UNBLOCK_FRAMES camera frame after an accepted copy: when the
-// copies stop or fall a frame behind, the camera's next frame reaches the cluster unchanged. A copy can follow a camera frame
+// copies stop or fall a frame behind, the camera's next frame reaches the cluster unchanged. A blocked frame's copy is the
+// only version of it the cluster gets (a new warning may be in it), so it may still show the state the last accepted copy was
+// checked under: openpilot built it before it saw a change the panda saw first (the camera's MAIN off, a brake, a cancel).
+// That grace covers one frame only: a copy accepted by it does not block the camera's next frame, and the state it showed
+// is not kept. A copy can follow a camera frame
 // that was forwarded (the first copy, or the first after a lapse): the cluster then gets that counter twice, the camera's
 // frame and the copy, once per restart. The frame is captured by the rx_tx hook, which sees every received frame, not by an
 // RX check: a missing or invalid cluster frame must not exit controls. A panda that never calls the rx_tx hook captures
@@ -428,6 +432,7 @@ static bool hyundai_canfd_cluster_blocked(void) {
 
 // the camera's own 0x161 (bus 2). The fwd hook has already decided it on the state the frames before left
 static void hyundai_canfd_cluster_rx(const CANPacket_t *msg) {
+  safety.hyundai_cluster_cam_blocked = hyundai_canfd_cluster_blocked();
   if (safety.hyundai_cluster_copy_fresh > 0U) {
     safety.hyundai_cluster_copy_fresh--;
   }
@@ -442,13 +447,13 @@ static void hyundai_canfd_cluster_rx(const CANPacket_t *msg) {
   safety.hyundai_cluster_cam_tick = safety.safety_mode_cnt;
 }
 
-// a color the copy may show: the camera's own, standby while the camera's MAIN is on, engaged while controls are allowed
-static bool hyundai_canfd_cluster_color_ok(uint8_t value, uint8_t camera, uint8_t engaged) {
-  return (value == camera) || ((value == HYUNDAI_CLUSTER_STANDBY) && safety.acc_main_on) ||
-         ((value == engaged) && safety.controls_allowed);
+// a color the copy may show: the camera's own, standby while MAIN is on, engaged while controls are allowed (main_on and
+// controls: the state the copy is checked under)
+static bool hyundai_canfd_cluster_color_ok(uint8_t value, uint8_t camera, uint8_t engaged, bool main_on, bool controls) {
+  return (value == camera) || ((value == HYUNDAI_CLUSTER_STANDBY) && main_on) || ((value == engaged) && controls);
 }
 
-static bool hyundai_canfd_cluster_copy_violation(const CANPacket_t *msg) {
+static bool hyundai_canfd_cluster_copy_violation(const CANPacket_t *msg, bool main_on, bool controls) {
   const uint8_t *cam = safety.hyundai_cluster_cam;
   bool violation = !safety.hyundai_cluster_cam_valid || safety.hyundai_cluster_cam_copied ||
                    hyundai_canfd_spas_expired(safety.hyundai_cluster_cam_ts, safety.hyundai_cluster_cam_tick,
@@ -466,13 +471,15 @@ static bool hyundai_canfd_cluster_copy_violation(const CANPacket_t *msg) {
   }
 
   const uint8_t setspeed = msg->data[26] & 0xFU;
-  violation = violation || !hyundai_canfd_cluster_color_ok(setspeed, cam[26] & 0xFU, HYUNDAI_CLUSTER_ENGAGED);
-  violation = violation || !hyundai_canfd_cluster_color_ok(msg->data[22] >> 5, cam[22] >> 5, HYUNDAI_CLUSTER_ENGAGED);
-  violation = violation || !hyundai_canfd_cluster_color_ok(msg->data[28] & 0x7U, cam[28] & 0x7U, HYUNDAI_CLUSTER_LFA_ACTIVE);
+  violation = violation || !hyundai_canfd_cluster_color_ok(setspeed, cam[26] & 0xFU, HYUNDAI_CLUSTER_ENGAGED, main_on, controls);
+  violation = violation || !hyundai_canfd_cluster_color_ok(msg->data[22] >> 5, cam[22] >> 5, HYUNDAI_CLUSTER_ENGAGED, main_on,
+                                                           controls);
+  violation = violation || !hyundai_canfd_cluster_color_ok(msg->data[28] & 0x7U, cam[28] & 0x7U, HYUNDAI_CLUSTER_LFA_ACTIVE,
+                                                           main_on, controls);
 
   // openpilot's set speed only beside openpilot's cruise state
-  const bool openpilot_state = ((setspeed == HYUNDAI_CLUSTER_STANDBY) && safety.acc_main_on) ||
-                               ((setspeed == HYUNDAI_CLUSTER_ENGAGED) && safety.controls_allowed);
+  const bool openpilot_state = ((setspeed == HYUNDAI_CLUSTER_STANDBY) && main_on) ||
+                               ((setspeed == HYUNDAI_CLUSTER_ENGAGED) && controls);
   violation = violation || ((msg->data[25] != cam[25]) && !openpilot_state);
   return violation;
 }
@@ -583,11 +590,18 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *msg) {
 
   // the cluster display copy (allowed on bus 0 with angle steering and openpilot longitudinal only)
   if (msg->addr == HYUNDAI_CLUSTER_ADDR) {
-    if (hyundai_canfd_cluster_copy_violation(msg)) {
-      tx = false;
-    } else {
+    const bool now_ok = !hyundai_canfd_cluster_copy_violation(msg, safety.acc_main_on, safety.controls_allowed);
+    // a blocked frame's copy may show the state the last accepted copy was checked under (see the cluster copy above)
+    const bool grace_ok = !now_ok && safety.hyundai_cluster_cam_blocked &&
+                          !hyundai_canfd_cluster_copy_violation(msg, safety.hyundai_cluster_prev_main || safety.acc_main_on,
+                                                                safety.hyundai_cluster_prev_controls || safety.controls_allowed);
+    if (now_ok || grace_ok) {
       safety.hyundai_cluster_cam_copied = true;
-      safety.hyundai_cluster_copy_fresh = HYUNDAI_CLUSTER_UNBLOCK_FRAMES;
+      safety.hyundai_cluster_copy_fresh = now_ok ? HYUNDAI_CLUSTER_UNBLOCK_FRAMES : 0U;
+      safety.hyundai_cluster_prev_main = safety.acc_main_on;
+      safety.hyundai_cluster_prev_controls = safety.controls_allowed;
+    } else {
+      tx = false;
     }
   }
 
