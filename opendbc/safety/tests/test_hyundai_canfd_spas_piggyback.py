@@ -384,6 +384,16 @@ class TestSpasPiggyback(TestSpasPiggybackBase):
     self.assertTrue(self.safety.safety_tx_held(libsafety_py.make_CANPacket(SPAS2, 0, bytes(SPAS2_LEN))))
 
 
+class TestSpasPiggybackLong(TestSpasPiggyback):
+  """bundle-3 review r1 (4): with openpilot longitudinal the panda takes its TX table from the long branch of init; every
+  piggyback test above runs again there (a valid request accepted, held and sent behind the next stock frame)"""
+  SAFETY_PARAM = IONIQ_9 | int(HyundaiSafetyFlags.LONG) | PIGGYBACK
+
+  def test_long_mode_is_set(self):
+    self.assertTrue(self.safety.safety_a.setup.hyundai_longitudinal)
+    self.assertTrue(self.safety.safety_a.setup.hyundai_canfd_spas_piggyback)
+
+
 class TestSpasPiggybackRedundancy(TestSpasPiggybackBase):
 
   def _assert_fault(self):
