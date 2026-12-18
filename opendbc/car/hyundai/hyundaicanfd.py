@@ -85,6 +85,42 @@ def create_mdps_copy(CAN, mdps_dat: bytes, camera_lv2: int) -> CanData:
   return CanData(0xEA, bytes(dat), CAN.CAM)
 
 
+CLUSTER_LEN = 32  # CCNC_0x161
+CLUSTER_STANDBY = 1  # SETSPEED / SETSPEED_HUD / LFA_ICON GRAY
+CLUSTER_ENGAGED = 3  # SETSPEED / SETSPEED_HUD WHITE
+CLUSTER_LFA_ACTIVE = 2  # LFA_ICON GREEN
+CLUSTER_LFA_ACTIVE_CAMERA = (2, 5)  # LFA_ICON GREEN, CYAN: the camera claims a steering it does not do
+
+
+def create_ccnc_copy(CAN, cam_dat: bytes, engaged: bool, main_on: bool, set_speed: float, lat_active: bool) -> CanData:
+  """The camera's CCNC_0x161 (bus 2) to the cluster (bus 0) with openpilot's set speed, its colour and the LFA icon.
+
+  The ccNC cluster draws them from this frame, which the camera fills from its own SCC and LFA: under openpilot
+  longitudinal it showed the camera's set speed (never below 30) and LFA state. Only SETSPEED_SPEED (byte 25), SETSPEED
+  (byte 26 bits 0-3), SETSPEED_HUD (byte 22 bits 5-7) and LFA_ICON (byte 28 bits 0-2) change; every warning, pop-up and
+  chime, the counter and bit 227 stay the camera's (the panda refuses anything else, hyundai_canfd.h).
+    - engaged: white, openpilot's set speed; MAIN on, not engaged: gray, openpilot's set speed; MAIN off: the camera's;
+    - a set speed outside 1..254 (unset) keeps the camera's byte. No 30 floor;
+    - LFA: green while openpilot steers; gray while it does not and the camera claims an active LFA (MAIN on); else the camera's.
+  """
+  dat = bytearray(cam_dat)
+  colour = CLUSTER_ENGAGED if engaged else CLUSTER_STANDBY if main_on else None
+  if colour is not None:
+    dat[26] = (dat[26] & 0xF0) | colour
+    dat[22] = (dat[22] & 0x1F) | (colour << 5)
+    speed = round(set_speed)
+    if 1 <= speed <= 254:
+      dat[25] = speed
+  lfa = dat[28] & 0x7
+  if lat_active:
+    lfa = CLUSTER_LFA_ACTIVE
+  elif lfa in CLUSTER_LFA_ACTIVE_CAMERA and main_on:
+    lfa = CLUSTER_STANDBY
+  dat[28] = (dat[28] & 0xF8) | lfa
+  dat[0:2] = hkg_can_fd_checksum(0x161, None, dat).to_bytes(2, "little")
+  return CanData(0x161, bytes(dat), CAN.ECAN)
+
+
 def create_angle_car_lfa(packer, CAN, lat_active):
   # LFA (0x12A) on an angle car requests nothing: no torque, ActToiSta 0 and nothing in byte 12, which the panda checks.
   # The rest is the LFA state as the oniqpilot fork sent it on the car.

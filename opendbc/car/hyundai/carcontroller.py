@@ -70,6 +70,7 @@ class CarController(CarControllerBase):
     self.last_button_frame = 0
     self.cancel_counter = 0
     self.spas_blink_last = 0
+    self.lat_active_sent = False  # angle cars: LFA_ALT requested steering (level 2) this frame
 
     self.angle_control = bool(CP.flags & HyundaiFlags.ANGLE_CONTROL)
     if self.angle_control:
@@ -210,6 +211,18 @@ class CarController(CarControllerBase):
     if self.frame % 5 == 0 and lka_steering:
       can_sends.append(hyundaicanfd.create_suppress_lfa(self.packer, self.CAN, CS.lfa_block_msg,
                                                         self.CP.flags & HyundaiFlags.CANFD_LKA_STEER_MSG_ALT))
+
+    # the ccNC cluster's set speed, its colour and the LFA icon (angle steering with openpilot longitudinal: the panda allows the
+    # copy only then). One copy of each new camera CCNC_0x161, as the MDPS copy: CarState sets cluster_pending, cleared here.
+    # Engaged and steering as the panda sees them this frame (brake, the camera's MAIN), so the panda never refuses the colour
+    cluster_copy = self.CP.openpilotLongitudinalControl and self.CP.safetyConfigs[-1].safetyParam & HyundaiSafetyFlags.CANFD_ANGLE_STEERING
+    if self.angle_control and cluster_copy and CS.cluster_pending:
+      CS.cluster_pending = False
+      if len(CS.cluster_dat) == hyundaicanfd.CLUSTER_LEN:
+        main_on = CS.out.cruiseState.available
+        engaged = CC.enabled and main_on and not CS.out.brakePressed
+        can_sends.append(hyundaicanfd.create_ccnc_copy(self.CAN, CS.cluster_dat, engaged, main_on, set_speed_in_units,
+                                                       self.lat_active_sent))
 
     # LFA and HDA icons
     if self.frame % 5 == 0 and (not lka_steering or lka_steering_long):
@@ -362,6 +375,7 @@ class CarController(CarControllerBase):
       self.angle_gain = min(max(target, self.angle_gain - self.params.ANGLE_GAIN_STEP_DOWN),
                             self.angle_gain + self.params.ANGLE_GAIN_STEP_UP)
 
+    self.lat_active_sent = lat_active
     msgs = [
       hyundaicanfd.create_angle_steering(self.packer, self.CAN, lat_active, self.apply_angle_last,
                                          self.angle_gain * self.params.ANGLE_GAIN_SCALE),

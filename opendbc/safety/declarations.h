@@ -283,6 +283,7 @@ typedef struct {
 #define HYUNDAI_MDPS_LEN 24U
 #define HYUNDAI_MDPS_RX_HISTORY 4U
 #define HYUNDAI_CAMERA_LV2_HISTORY 3U
+#define HYUNDAI_CLUSTER_LEN 32U
 
 typedef struct {
   // This can be set by the safety hooks
@@ -361,6 +362,13 @@ typedef struct {
   uint32_t hyundai_spas_stock_ts;          // the last valid stock SPAS2
   uint32_t hyundai_spas_request_tick;      // safety_mode_cnt (1 Hz, never wraps) at those two times: the microsecond
   uint32_t hyundai_spas_stock_tick;        // timestamps alone wrap every 71.6 min
+  // cluster display copy (CCNC_0x161 on bus 0, see hyundai_canfd.h): the camera's latest 0x161 and openpilot's copies of it
+  uint8_t hyundai_cluster_cam[HYUNDAI_CLUSTER_LEN];  // the camera's latest 0x161 (bus 2), as received
+  bool hyundai_cluster_cam_valid;          // that frame is 32 bytes with a valid checksum (an invalid one is never copied)
+  bool hyundai_cluster_cam_copied;         // openpilot's copy of that frame was accepted: one copy per camera frame
+  uint8_t hyundai_cluster_copy_fresh;      // camera 0x161 frames the camera's own is still blocked for, after an accepted copy
+  uint32_t hyundai_cluster_cam_ts;         // safety_ts of the camera's latest 0x161
+  uint32_t hyundai_cluster_cam_tick;       // safety_mode_cnt then (the microsecond timer wraps)
 
   bool tesla_stock_aeb;
   // Only rising edges while controls are not allowed are considered for these systems:
@@ -410,6 +418,7 @@ typedef struct {
   bool hyundai_canfd_angle_steering;  // steering by angle on LFA_ALT (0xCB), camera-SCC harness only
   bool hyundai_camera_main_gate;      // openpilot longitudinal needs the camera's MAIN on (CAN-FD angle steering only)
   bool hyundai_canfd_spas_piggyback;  // SPAS2 blinker piggyback, angle steering (camera-SCC harness) only
+  bool hyundai_canfd_cluster_copy;    // openpilot's CCNC_0x161 display copy, angle steering with openpilot longitudinal only
 
   bool nissan_alt_eps;
 

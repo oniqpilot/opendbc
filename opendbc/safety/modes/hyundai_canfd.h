@@ -396,8 +396,92 @@ static bool hyundai_canfd_spas_request_violation(const CANPacket_t *msg) {
   return violation;
 }
 
+// Cluster display copy (angle steering with openpilot longitudinal only, safety_setup.hyundai_canfd_cluster_copy). The ccNC
+// cluster draws the set speed, its colour and the LFA icon from the camera's CCNC_0x161 (bus 2, 20 Hz), which also carries
+// every OEM warning, pop-up and chime of the ADAS camera (FCA / BCA / LCA, ALERTS_*, SOUNDS_*). The camera runs its own SCC
+// under openpilot longitudinal, so the cluster showed the camera's set speed (never below 30) and LFA state, not openpilot's.
+// openpilot sends one copy of each camera frame on bus 0 that differs from it only in:
+//   - SETSPEED_SPEED (byte 25): the set speed, only while the copy shows openpilot's cruise state (SETSPEED 1 or 3, below);
+//   - SETSPEED (byte 26 bits 0-3) and SETSPEED_HUD (byte 22 bits 5-7): the camera's value, 1 GRAY (standby) while the
+//     camera's MAIN is on (acc_main_on, the panda's controls gate), or 3 WHITE (engaged) while controls are allowed;
+//   - LFA_ICON (byte 28 bits 0-2; bit 3 stays the camera's): the camera's value, 1 GRAY while MAIN is on, or 2 GREEN while
+//     controls are allowed;
+//   - its checksum. The counter is the camera frame's own.
+// Every other bit is the camera's latest frame, which must be valid (32 bytes, checksum), recent and not yet copied, so a
+// warning, chime or fault reaches the cluster in the copy as in the camera's own frame. The camera's own 0x161 is kept from
+// the car (hyundai_canfd_fwd_hook) only for HYUNDAI_CLUSTER_UNBLOCK_FRAMES camera frame after an accepted copy: when the
+// copies stop or fall a frame behind, the camera's next frame reaches the cluster unchanged. A copy can follow a camera frame
+// that was forwarded (the first copy, or the first after a lapse): the cluster then gets that counter twice, the camera's
+// frame and the copy, once per restart. The frame is captured by the rx_tx hook, which sees every received frame, not by an
+// RX check: a missing or invalid cluster frame must not exit controls. A panda that never calls the rx_tx hook captures
+// nothing, refuses every copy and forwards the camera's frame as before.
+#define HYUNDAI_CLUSTER_ADDR 0x161U
+#define HYUNDAI_CLUSTER_COPY_MAX_AGE_US 100000U  // a copy this long after its camera frame (two camera periods) is refused
+#define HYUNDAI_CLUSTER_UNBLOCK_FRAMES 1U        // camera frames kept from the car per accepted copy: a stall loses one
+#define HYUNDAI_CLUSTER_STANDBY 1U               // SETSPEED / SETSPEED_HUD / LFA_ICON GRAY
+#define HYUNDAI_CLUSTER_ENGAGED 3U               // SETSPEED / SETSPEED_HUD WHITE
+#define HYUNDAI_CLUSTER_LFA_ACTIVE 2U            // LFA_ICON GREEN
+
+static bool hyundai_canfd_cluster_blocked(void) {
+  return safety.hyundai_cluster_copy_fresh > 0U;
+}
+
+// the camera's own 0x161 (bus 2). The fwd hook has already decided it on the state the frames before left
+static void hyundai_canfd_cluster_rx(const CANPacket_t *msg) {
+  if (safety.hyundai_cluster_copy_fresh > 0U) {
+    safety.hyundai_cluster_copy_fresh--;
+  }
+  const bool valid = (GET_LEN(msg) == HYUNDAI_CLUSTER_LEN) &&
+                     (hyundai_common_canfd_compute_checksum(msg) == hyundai_canfd_get_checksum(msg));
+  for (uint32_t i = 0U; i < HYUNDAI_CLUSTER_LEN; i++) {
+    safety.hyundai_cluster_cam[i] = msg->data[i];
+  }
+  safety.hyundai_cluster_cam_valid = valid;
+  safety.hyundai_cluster_cam_copied = false;
+  safety.hyundai_cluster_cam_ts = safety_ts;
+  safety.hyundai_cluster_cam_tick = safety.safety_mode_cnt;
+}
+
+// a colour the copy may show: the camera's own, standby while the camera's MAIN is on, engaged while controls are allowed
+static bool hyundai_canfd_cluster_colour_ok(uint8_t value, uint8_t camera, uint8_t engaged) {
+  return (value == camera) || ((value == HYUNDAI_CLUSTER_STANDBY) && safety.acc_main_on) ||
+         ((value == engaged) && safety.controls_allowed);
+}
+
+static bool hyundai_canfd_cluster_copy_violation(const CANPacket_t *msg) {
+  const uint8_t *cam = safety.hyundai_cluster_cam;
+  bool violation = !safety.hyundai_cluster_cam_valid || safety.hyundai_cluster_cam_copied ||
+                   hyundai_canfd_spas_expired(safety.hyundai_cluster_cam_ts, safety.hyundai_cluster_cam_tick,
+                                              HYUNDAI_CLUSTER_COPY_MAX_AGE_US) ||
+                   (hyundai_common_canfd_compute_checksum(msg) != hyundai_canfd_get_checksum(msg));
+
+  // bits that stay the camera's, by byte: all but SETSPEED_HUD (byte 22 bits 5-7), SETSPEED_SPEED (byte 25), SETSPEED (byte 26
+  // bits 0-3) and LFA_ICON (byte 28 bits 0-2; bit 3, 227, stays the camera's)
+  static const uint8_t keep[HYUNDAI_CLUSTER_LEN] = {
+    0x00U, 0x00U, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU,
+    0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0x1FU, 0xFFU, 0xFFU, 0x00U, 0xF0U, 0xFFU, 0xF8U, 0xFFU, 0xFFU, 0xFFU,
+  };
+  for (uint32_t i = 0U; i < HYUNDAI_CLUSTER_LEN; i++) {
+    violation = violation || ((msg->data[i] & keep[i]) != (cam[i] & keep[i]));
+  }
+
+  const uint8_t setspeed = msg->data[26] & 0xFU;
+  violation = violation || !hyundai_canfd_cluster_colour_ok(setspeed, cam[26] & 0xFU, HYUNDAI_CLUSTER_ENGAGED);
+  violation = violation || !hyundai_canfd_cluster_colour_ok(msg->data[22] >> 5, cam[22] >> 5, HYUNDAI_CLUSTER_ENGAGED);
+  violation = violation || !hyundai_canfd_cluster_colour_ok(msg->data[28] & 0x7U, cam[28] & 0x7U, HYUNDAI_CLUSTER_LFA_ACTIVE);
+
+  // openpilot's set speed only beside openpilot's cruise state
+  const bool openpilot_state = ((setspeed == HYUNDAI_CLUSTER_STANDBY) && safety.acc_main_on) ||
+                               ((setspeed == HYUNDAI_CLUSTER_ENGAGED) && safety.controls_allowed);
+  violation = violation || ((msg->data[25] != cam[25]) && !openpilot_state);
+  return violation;
+}
+
 static bool hyundai_canfd_rx_tx_hook(const CANPacket_t *msg, CANPacket_t *to_send) {
   bool send = false;
+  if (safety_setup.hyundai_canfd_cluster_copy && msg_matches(msg, HYUNDAI_CLUSTER_ADDR, 2U)) {
+    hyundai_canfd_cluster_rx(msg);
+  }
   if (safety_setup.hyundai_canfd_spas_piggyback) {
     hyundai_canfd_spas_expire();
   }
@@ -482,6 +566,8 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *msg) {
     } else if ((msg->data[3] >> 4) == HYUNDAI_MDPS_LV2_ACTIVE) {
       // openpilot is steering: the real MDPS is about to report ACTIVE, so keep it from the camera even if copies lapse
       safety.hyundai_op_lfa_active = HYUNDAI_OP_LFA_ACTIVE_FRAMES;  // aged out by real MDPS frames only, never cleared here
+    } else {
+      // not steering: the guard ages out by itself
     }
   }
 
@@ -492,6 +578,16 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *msg) {
     } else {
       safety.hyundai_mdps_tx_since_rx = safety_min_uint8(safety.hyundai_mdps_tx_since_rx + 1U, 255U);
       safety.hyundai_mdps_rx_since_copy = 0U;  // a copy reached the camera: keep blocking the real MDPS from it
+    }
+  }
+
+  // the cluster display copy (allowed on bus 0 with angle steering and openpilot longitudinal only)
+  if (msg->addr == HYUNDAI_CLUSTER_ADDR) {
+    if (hyundai_canfd_cluster_copy_violation(msg)) {
+      tx = false;
+    } else {
+      safety.hyundai_cluster_cam_copied = true;
+      safety.hyundai_cluster_copy_fresh = HYUNDAI_CLUSTER_UNBLOCK_FRAMES;
     }
   }
 
@@ -634,6 +730,11 @@ static safety_config hyundai_canfd_init(uint16_t param) {
     HYUNDAI_CANFD_LFA_STEERING_CAMERA_SCC_ANGLE_TX_MSGS(longitudinal) \
     {0x16A, 0, 32, .check_relay = false, .held = true}, /* SPAS2 */ \
 
+  // openpilot longitudinal: openpilot's copy of the camera's CCNC_0x161 to the cluster. No relay check: the camera's own frame
+  // reaches the car whenever no fresh copy stands in for it (hyundai_canfd_fwd_hook)
+#define HYUNDAI_CANFD_CLUSTER_COPY_TX_MSGS \
+    {HYUNDAI_CLUSTER_ADDR, 0, 32, .check_relay = false}, /* CCNC_0x161 */ \
+
   hyundai_common_init(param);
 
   safety_setup.hyundai_canfd_alt_buttons = GET_FLAG(param, HYUNDAI_PARAM_CANFD_ALT_BUTTONS);
@@ -644,6 +745,7 @@ static safety_config hyundai_canfd_init(uint16_t param) {
   safety_setup.hyundai_camera_main_gate = safety_setup.hyundai_longitudinal && safety_setup.hyundai_canfd_angle_steering;
   safety_setup.hyundai_canfd_spas_piggyback = GET_FLAG(param, HYUNDAI_PARAM_CANFD_SPAS_PIGGYBACK) &&
                                              safety_setup.hyundai_canfd_angle_steering;
+  safety_setup.hyundai_canfd_cluster_copy = safety_setup.hyundai_longitudinal && safety_setup.hyundai_canfd_angle_steering;
 
   safety_config ret;
   if (safety_setup.hyundai_longitudinal) {
@@ -682,10 +784,12 @@ static safety_config hyundai_canfd_init(uint16_t param) {
 
       static const CanMsg hyundai_canfd_lfa_steering_camera_scc_angle_tx_msgs[] = {
         HYUNDAI_CANFD_LFA_STEERING_CAMERA_SCC_ANGLE_TX_MSGS(true)
+        HYUNDAI_CANFD_CLUSTER_COPY_TX_MSGS
       };
 
       static const CanMsg hyundai_canfd_lfa_steering_camera_scc_angle_spas_tx_msgs[] = {
         HYUNDAI_CANFD_LFA_STEERING_CAMERA_SCC_ANGLE_SPAS_TX_MSGS(true)
+        HYUNDAI_CANFD_CLUSTER_COPY_TX_MSGS
       };
 
       if (safety_setup.hyundai_canfd_angle_steering) {
@@ -811,8 +915,12 @@ static safety_config hyundai_canfd_init(uint16_t param) {
 // In angle mode the real MDPS 0xEA is kept from the camera while openpilot is mirroring (hyundai_canfd_mdps_blocked): a
 // bounded fallback — only benign (Lv2 != ACTIVE) real frames ever reach the camera — rather than the permanent gap a
 // whole-mode block gives on a controller stall or crash (see the copy comment at the top; tests test_mdps_forwarding*).
+// The camera's CCNC_0x161 is kept from the cluster only while openpilot's copies stand in for it (hyundai_canfd_cluster_blocked).
 static bool hyundai_canfd_fwd_hook(int bus_num, int addr) {
-  return (bus_num == 0) && (addr == 0xEA) && safety_setup.hyundai_canfd_angle_steering && hyundai_canfd_mdps_blocked();
+  const bool mdps = (bus_num == 0) && (addr == 0xEA) && safety_setup.hyundai_canfd_angle_steering && hyundai_canfd_mdps_blocked();
+  const bool cluster = (bus_num == 2) && (addr == (int)HYUNDAI_CLUSTER_ADDR) && safety_setup.hyundai_canfd_cluster_copy &&
+                       hyundai_canfd_cluster_blocked();
+  return mdps || cluster;
 }
 
 static const safety_hooks hyundai_canfd_hooks = {

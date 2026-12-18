@@ -63,6 +63,11 @@ class CarState(CarStateBase):
     self.mdps_ts = 0
     self.mdps_pending = False
     self.low_speed_gate = True  # angle cars with a minSteerSpeed: below it (with hysteresis), see CarControllerParams.LOW_SPEED_*
+    # angle control with openpilot longitudinal: the camera's latest CCNC_0x161, for openpilot's display copy to the cluster, and
+    # cluster_pending: a new camera frame not yet copied (set here, cleared by the controller, like mdps_pending)
+    self.cluster_dat = b""
+    self.cluster_ts = 0
+    self.cluster_pending = False
 
     self.cruise_info = {}
 
@@ -277,6 +282,14 @@ class CarState(CarStateBase):
         self.mdps_pending = True  # a camera-only update leaves the cached frame, and the pending flag, as they are
       self.mdps_ts = mdps_ts
 
+    if self.CP.flags & HyundaiFlags.ANGLE_CONTROL and self.CP.openpilotLongitudinalControl:
+      cluster_state = cp_cam.message_states[0x161]
+      self.cluster_dat = cluster_state.dat
+      cluster_ts = cluster_state.timestamps[-1] if cluster_state.timestamps else 0
+      if cluster_ts != self.cluster_ts:
+        self.cluster_pending = True
+      self.cluster_ts = cluster_ts
+
     # TODO: alt signal usage may be described by cp.vl['BLINKERS']['USE_ALT_LAMP']
     left_blinker_sig, right_blinker_sig = "LEFT_LAMP", "RIGHT_LAMP"
     if self.CP.carFingerprint in (CAR.HYUNDAI_KONA_EV_2ND_GEN, CAR.HYUNDAI_IONIQ_9):
@@ -351,6 +364,9 @@ class CarState(CarStateBase):
       cam_msgs += [("LFA_ALT", float("nan"))]
       if CP.openpilotLongitudinalControl:
         cam_msgs += [("SCC_CONTROL", 50)]  # the camera's own SCC: its MAIN gates openpilot longitudinal
+        # the camera's cluster frame, copied with openpilot's set speed and LFA state (raw bytes only; nan frequency: a missing
+        # or stale frame never invalidates canValid, the panda then forwards the camera's own)
+        cam_msgs += [("CCNC_0x161", float("nan"))]
     return {
       Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], msgs, CanBus(CP).ECAN),
       Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], cam_msgs, CanBus(CP).CAM),
