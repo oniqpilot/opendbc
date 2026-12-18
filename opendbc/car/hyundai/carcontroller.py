@@ -314,7 +314,9 @@ class CarController(CarControllerBase):
     """One frame of the tracking hold (CarControllerParams.TRACK_HOLD_*), before the start check. steering: level 2 is being
     sent and not held by the start check. The command sent on the previous frame far from the measured angle for
     TRACK_HOLD_FRAMES frames in a row: the wheel is held, so this frame begins a new start (held, its clock from 0)."""
-    if not steering or abs(self.apply_angle_last - measured) <= self.params.TRACK_HOLD_ERROR:
+    # the angle on the bus is the command in whole 0.1 deg (the packer rounds it), so the error is that one, not the unrounded
+    # command: one that rounds to exactly TRACK_HOLD_ERROR away was never sent further out
+    if not steering or abs(round(self.apply_angle_last * 10) / 10 - measured) <= self.params.TRACK_HOLD_ERROR:
       self.track_frames = 0
       return
     self.track_frames += 1

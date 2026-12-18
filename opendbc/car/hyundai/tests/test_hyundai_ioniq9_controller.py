@@ -790,6 +790,17 @@ class TestIoniq9TrackingHold(unittest.TestCase):
       else:
         assert set(gains) == {250} and {f['lvl2'] for f in out} == {2}, (wheel, gains)
 
+  def test_sent_angle_decides(self):
+    # the wheel held at 0, the request steady past 30 deg: 30.025 goes out as 30.0 (never beyond the threshold), so no
+    # hand-back in 60 frames; 30.2 goes out as 30.2: handed back
+    for request, holds in ((30.025, False), (30.2, True)):
+      self.setUp()
+      self.wheel(0.)
+      out = [self.frame(request) for _ in range(60)]
+      assert (min(f['lvl2'] for f in out) == 1) == holds, (request, [f['lvl2'] for f in out])
+      if not holds:
+        assert {f['lvl2'] for f in out} == {2} and {f['gain'] for f in out} == {250} and out[-1]['angle'] == 300
+
   def test_frames_in_a_row(self):
     # 19 frames 40 deg off, one back at the command, 19 off again, over and over: never 20 in a row, never handed back
     out = []
