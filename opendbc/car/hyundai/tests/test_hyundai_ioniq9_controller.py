@@ -1005,6 +1005,15 @@ class TestIoniq9StartAgreement(unittest.TestCase):
       angles = [f['angle'] for f in out[at_60 + 20 - 1:]]
       assert all(b - a == 1 for a, b in zip(angles, angles[1:], strict=False)), (at_60, angles)
 
+  def test_late_window_outlives_the_deadline(self):
+    # review r2: the late agreement's window goes on past the deadline frame itself. The wheel at 0: 60 deg asked for 279
+    # frames then 0 for 21 (it agrees on the 299th frame, the 300th is the deadline still at 0), then 60 from the 301st:
+    # the window is not over, so the command moves 0.1 deg a frame toward 60 with level 2 on, not at the usual rate
+    out = [self.frame(r) for r in [60.] * 279 + [0.] * 21 + [60.] * 10]
+    assert [f['lvl2'] for f in out[self.HOLD_MAX - 2:]] == [2] * 12 and out[self.HOLD_MAX - 1]['angle'] == 0
+    angles = [f['angle'] for f in out[self.HOLD_MAX - 1:]]
+    assert all(b - a == 1 for a, b in zip(angles, angles[1:], strict=False)), angles
+
   def assert_fresh_start(self, out, restored):
     """out from the frame steering is allowed again: held for HOLD_MAX - 1 frames at 60 deg off, started by the deadline"""
     lvl2 = [f['lvl2'] for f in out]
