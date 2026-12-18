@@ -610,13 +610,16 @@ class TestIoniq9RawLayout(unittest.TestCase):
     assert self.feed((0x3a6, raw(8, byte_values={5: 0x30}))).tailgate_open is False
     assert self.feed((0x3a6, raw(8, byte_values={5: 0x05}))).tailgate_open is None  # lower nibble: not the state
 
-  def test_headlamp_is_byte_5(self):
-    lamps = self.feed((0x41a, raw(8, byte_values={5: 0x45})))
-    assert lamps.low_beam and lamps.high_beam
-    lamps = self.feed((0x41a, raw(8, byte_values={5: 0x41})))
-    assert lamps.low_beam and lamps.high_beam is False
-    lamps = self.feed((0x41a, raw(8, byte_values={5: 0x40})))
-    assert lamps.low_beam is False and lamps.high_beam is False
+  def test_headlamp_is_byte_5_bits(self):
+    # every byte 5 value logged on the car (2026-12-12/13/17/18): bit 0 low, bit 2 high, bit 6 AUTO
+    for value, want in ((0x45, (True, True, True)), (0x41, (True, False, True)), (0x40, (False, False, True)),
+                        (0x01, (True, False, False)), (0x00, (False, False, False))):
+      lamps = self.feed((0x41a, raw(8, byte_values={5: value})))
+      assert (lamps.low_beam, lamps.high_beam, lamps.auto_headlamp) == want, hex(value)
+    # a bit never seen on the car: the whole field is unknown
+    for value in (0x42, 0x80, 0x10):
+      lamps = self.feed((0x41a, raw(8, byte_values={5: value})))
+      assert (lamps.low_beam, lamps.high_beam, lamps.auto_headlamp) == (None, None, None), hex(value)
 
 
 if __name__ == "__main__":
