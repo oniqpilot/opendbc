@@ -21,6 +21,8 @@ BUTTONS_DICT = {Buttons.RES_ACCEL: ButtonType.accelCruise, Buttons.SET_DECEL: Bu
                 Buttons.GAP_DIST: ButtonType.gapAdjustCruise, Buttons.CANCEL: ButtonType.cancel}
 
 
+DISPLAY_ONLY_CAM_ADDRS = (0x161, 0x1E0)  # CCNC_0x161, LFAHDA_CLUSTER: raw bytes for the cluster copies only
+
 class CarState(CarStateBase):
   def __init__(self, CP):
     super().__init__(CP)
@@ -62,6 +64,13 @@ class CarState(CarStateBase):
     self.camera_lfa_alt_dat = b""
     self.mdps_ts = 0
     self.mdps_pending = False
+    # angle control with openpilot longitudinal: the camera's latest CCNC_0x161, for openpilot's display copy to the cluster, and
+    # cluster_pending: a new camera frame not yet copied (set here, cleared by the controller, like mdps_pending)
+    self.cluster_dat = b""
+    self.cluster_ts = 0
+    self.cluster_pending = False
+    self.lfahda_dat = b""  # the camera's latest LFAHDA_CLUSTER (0x1E0), which the panda keeps from the car
+    self.lfahda_ts = 0
 
     self.cruise_info = {}
 
@@ -268,6 +277,17 @@ class CarState(CarStateBase):
         self.mdps_pending = True  # a camera-only update leaves the cached frame, and the pending flag, as they are
       self.mdps_ts = mdps_ts
 
+    if self.CP.flags & HyundaiFlags.ANGLE_CONTROL and self.CP.openpilotLongitudinalControl:
+      cluster_state = cp_cam.message_states[0x161]
+      self.cluster_dat = cluster_state.dat
+      cluster_ts = cluster_state.timestamps[-1] if cluster_state.timestamps else 0
+      if cluster_ts != self.cluster_ts:
+        self.cluster_pending = True
+      self.cluster_ts = cluster_ts
+      lfahda_state = cp_cam.message_states[0x1E0]
+      self.lfahda_dat = lfahda_state.dat
+      self.lfahda_ts = lfahda_state.timestamps[-1] if lfahda_state.timestamps else 0
+
     # TODO: alt signal usage may be described by cp.vl['BLINKERS']['USE_ALT_LAMP']
     left_blinker_sig, right_blinker_sig = "LEFT_LAMP", "RIGHT_LAMP"
     if self.CP.carFingerprint in (CAR.HYUNDAI_KONA_EV_2ND_GEN, CAR.HYUNDAI_IONIQ_9):
@@ -342,9 +362,19 @@ class CarState(CarStateBase):
       cam_msgs += [("LFA_ALT", float("nan"))]
       if CP.openpilotLongitudinalControl:
         cam_msgs += [("SCC_CONTROL", 50)]  # the camera's own SCC: its MAIN gates openpilot longitudinal
+        # the camera's cluster frame, copied with openpilot's set speed and LFA state (raw bytes only; nan frequency: a missing
+        # or stale frame never invalidates canValid, the panda then forwards the camera's own)
+        cam_msgs += [("CCNC_0x161", float("nan")), ("LFAHDA_CLUSTER", float("nan"))]
+    cp_cam = CANParser(DBC[CP.carFingerprint][Bus.pt], cam_msgs, CanBus(CP).CAM)
+    # display only: their rolling counter is not checked either, so a camera that repeats or skips one never makes CarState
+    # CAN-invalid (canValid counts every parsed message's counter). The checksum still is, and the panda compares every copy
+    # with the camera frame it follows, counter included
+    for addr in DISPLAY_ONLY_CAM_ADDRS:
+      if addr in cp_cam.message_states:
+        cp_cam.message_states[addr].ignore_counter = True
     return {
       Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], msgs, CanBus(CP).ECAN),
-      Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], cam_msgs, CanBus(CP).CAM),
+      Bus.cam: cp_cam,
     }
 
   def get_can_parsers(self, CP):
