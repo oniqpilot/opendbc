@@ -34,7 +34,11 @@ FRAMES = {
 
 # TAILGATE_STATE (upper nibble of byte 5): 3 closed, 5 open; anything else while it moves
 TAILGATE_CLOSED, TAILGATE_OPEN = 0x3, 0x5
-HEADLAMP_OFF, HEADLAMP_LOW, HEADLAMP_HIGH = 0x40, 0x41, 0x45  # high beam keeps the low-beam bit
+# HEADLAMP_STATE is a bit field (logs 2026-12-12/13/17/18: 0x00, 0x01, 0x40, 0x41, 0x45): bit 0 low beam, bit 2 high
+# beam, bit 6 the stalk on AUTO. 0x01 is a manually lit low beam, 0x00 the stalk off or on the position lamps.
+# Any other bit set has never been seen: the whole field reads unknown.
+HEADLAMP_LOW, HEADLAMP_HIGH, HEADLAMP_AUTO = 0x01, 0x04, 0x40
+HEADLAMP_KNOWN = HEADLAMP_LOW | HEADLAMP_HIGH | HEADLAMP_AUTO
 
 
 @dataclass(frozen=True)
@@ -52,6 +56,7 @@ class Ioniq9Body:
   tcs_brake_light: bool | None = None    # TCS BrakeLight request
   low_beam: bool | None = None
   high_beam: bool | None = None
+  auto_headlamp: bool | None = None      # the lamp stalk on AUTO
   front_left_door_open: bool | None = None
   front_right_door_open: bool | None = None
   rear_left_door_open: bool | None = None
@@ -96,9 +101,10 @@ class Ioniq9BodyDecoder:
 
     if (head := self._fresh('HEADLAMP_41A')) is not None:
       state = int(head['HEADLAMP_STATE'])
-      if state in (HEADLAMP_OFF, HEADLAMP_LOW, HEADLAMP_HIGH):
-        out['low_beam'] = state != HEADLAMP_OFF
-        out['high_beam'] = state == HEADLAMP_HIGH
+      if state & ~HEADLAMP_KNOWN == 0:
+        out['low_beam'] = bool(state & HEADLAMP_LOW)
+        out['high_beam'] = bool(state & HEADLAMP_HIGH)
+        out['auto_headlamp'] = bool(state & HEADLAMP_AUTO)
 
     if (doors := self._fresh('DOORS_LOCKS')) is not None:
       out['front_left_door_open'] = bool(doors['DRIVER_DOOR'])
