@@ -26,6 +26,10 @@ class CarControllerParams:
     # 1.1 was the oniqpilot fork's highest low-speed rate on the car.
     MAX_ANGLE_RATE=1.1,
   )
+  # Below 15 km/h the rate falls with vEgoRaw to 0.8 deg a frame at 0: the low half of CarrotPilot's (and the fork's) ramp,
+  # 0.8 at 0, 1.1 at 15 km/h (Carrot tapers back to 0.8 at 40 km/h; not taken: above 15 km/h stays as driven).
+  ANGLE_RATE_BP = [0., 15 * CV.KPH_TO_MS]
+  ANGLE_RATE_V = [0.8, 1.1]
   # ADAS_ACIAnglTqRedcGainVal while steering, in raw CAN counts of 0.004 (the panda allows up to 250 = 1.0, and 0 when
   # not steering). The controller ramps in whole counts, so a step on the wire is exactly the step here.
   # The fork drove with 250, starting each engagement and each driver override at 25.
@@ -36,31 +40,18 @@ class CarControllerParams:
   # per frame while the driver steers: 250 -> 25 in 12 frames (0.12 s). The fork dropped 20 counts per frame on
   # steeringPressed and the MDPS took it without fault (steps up to 43 in its drives); giving way fast is the safe direction.
   ANGLE_GAIN_STEP_DOWN = 20
-  # Angle cars with a minSteerSpeed (the Ioniq 9) do not steer slowly. controlsd stops lateral at minSteerSpeed abruptly, without
-  # hysteresis and a loop late, so the port starts first and also stops on this frame's speed:
-  #   - below minSteerSpeed + LOW_SPEED_RELEASE_MARGIN (13 km/h) the controller tracks the measured angle and takes the gain
-  #     down by ANGLE_GAIN_STEP_DOWN a frame (250 -> 25 in 12 frames, 0.4 km/h at 1 m/s^2), and faster if the car slows faster:
-  #     the gain never exceeds a ceiling falling with speed from ANGLE_GAIN_MAX there to ANGLE_GAIN_MIN at minSteerSpeed +
-  #     LOW_SPEED_FLOOR_MARGIN (12.3 km/h). From ANGLE_GAIN_MIN it stops (level 1, gain 0, as every disengagement). So any
-  #     deceleration up to 0.3 km/h a frame (8.3 m/s^2; the brake exits at once anyway) reaches minSteerSpeed at gain 25 or
-  #     less; the steepest ceiling step is about 11.6 counts per m/s^2 (40 at 3.5 m/s^2; the fork's drives took 43);
-  #   - at or below minSteerSpeed it never steers, whatever the previous loop asked;
-  #   - it steers again only from minSteerSpeed + LOW_SPEED_RESUME_MARGIN (15 km/h): a steady crawl at the gate does not chatter.
-  LOW_SPEED_FLOOR_MARGIN = 0.3 * CV.KPH_TO_MS
-  LOW_SPEED_RELEASE_MARGIN = 1. * CV.KPH_TO_MS
-  LOW_SPEED_RESUME_MARGIN = 3. * CV.KPH_TO_MS
   # Agree before steering (route 08, 2026-12-17: at 06:35:24 openpilot engaged at 14.8 km/h asking for -78 deg with the wheel
-  # at +3; at 06:37:51 it asked for 100 with the wheel at +28 and turned it to +70 in 0.45 s). Every start (an engagement, the
-  # low-speed gate opening, a stop for the brake or cruise) is held: level 1, gain 0, the command at the measured angle, as
-  # when not steering. It steers only once openpilot's request has been within START_AGREE_EXIT of the measured angle for
-  # START_AGREE_FRAMES frames in a row. For START_WINDOW_FRAMES after that, a request more than START_AGREE_ENTER from the
-  # measured angle holds it again, handing the wheel back as the low-speed gate does (gain down ANGLE_GAIN_STEP_DOWN a frame to
-  # ANGLE_GAIN_MIN, then level 1), until the request agrees again. From START_HOLD_MAX_FRAMES after the start (one clock for
-  # the whole start, not restarted by a hold in the window, checked first on every frame) it is never held again. A held
-  # start steers from there; for the rest of the window (a full one for a held start, what is left of a late agreement's)
-  # the command moves to the request by at most START_SLOW_RATE a frame instead of being held, and after it until within
-  # START_SLOW_CAUGHT of the request. The clock and the count only run while everything else allows steering (engaged,
-  # no brake, cruise on, above minSteerSpeed, the low-speed gate open); any frame that does not ends the start.
+  # at +3; at 06:37:51 it asked for 100 with the wheel at +28 and turned it to +70 in 0.45 s). Every start (an engagement, a
+  # pull-away from a stop, a stop for the brake or cruise, a tracking hold below) is held: level 1, gain 0, the command at the
+  # measured angle, as when not steering. It steers only once openpilot's request has been within START_AGREE_EXIT of the
+  # measured angle for START_AGREE_FRAMES frames in a row. For START_WINDOW_FRAMES after that, a request more than
+  # START_AGREE_ENTER from the measured angle holds it again, handing the wheel back (the command to the measured angle, gain
+  # down ANGLE_GAIN_STEP_DOWN a frame to ANGLE_GAIN_MIN, then level 1), until the request agrees again. From
+  # START_HOLD_MAX_FRAMES after the start (one clock for the whole start, not restarted by a hold in the window, checked first
+  # on every frame) it is never held again by the window. A held start steers from there; for the rest of the window (a full
+  # one for a held start, what is left of a late agreement's) the command moves to the request by at most START_SLOW_RATE a
+  # frame instead of being held, and after it until within START_SLOW_CAUGHT of the request. The clock and the count only run
+  # while everything else allows steering (engaged, no brake, cruise on, moving); any frame that does not ends the start.
   START_AGREE_EXIT = 15.  # deg
   START_AGREE_FRAMES = 20  # 0.2 s
   START_AGREE_ENTER = 30.  # deg
@@ -68,6 +59,16 @@ class CarControllerParams:
   START_HOLD_MAX_FRAMES = 300  # 3 s
   START_SLOW_RATE = 0.1  # deg a frame (10 deg/s)
   START_SLOW_CAUGHT = 1.  # deg
+  # Tracking hold, at any speed (2026-12-17, route 07: 7 s into steering in a garage at 12 km/h, no lane lines, the request
+  # ran to -84 deg while the driver held the wheel at -5..-10; steeringPressed flickered, so the gain kept climbing back and
+  # the MDPS pulled for about 2 s). While steering, the angle sent on the previous frame (rate limited: the MDPS follows it
+  # within a few degrees when nobody holds the wheel) more than TRACK_HOLD_ERROR from the measured angle for
+  # TRACK_HOLD_FRAMES frames in a row means the wheel is held: a new start (START_*, its clock from 0), so the wheel is
+  # handed back and steered again only once the request agrees with it. 30, not 20: route 08 06:36, a real 121 deg turn at
+  # 24 km/h the driver co-steered, ran 10-32 deg apart. Counted also while the command creeps at START_SLOW_RATE: a held
+  # wheel is handed back again once the creep is 30 deg from it, rather than pulled on to the request.
+  TRACK_HOLD_ERROR = 30.  # deg
+  TRACK_HOLD_FRAMES = 20  # 0.2 s
 
   def __init__(self, CP):
     self.STEER_DELTA_UP = 3
@@ -437,10 +438,9 @@ class CAR(Platforms):
   )
   HYUNDAI_IONIQ_9 = HyundaiCanFDPlatformConfig(
     [HyundaiCarDocs("Hyundai Ioniq 9 2025", "All", car_parts=CarParts.common([CarHarness.hyundai_m]))],
-    # minSteerSpeed: no lateral below 12 km/h (back from 15, CarControllerParams.LOW_SPEED_*). Stock v1.0 steers down to
-    # 0.3 m/s; in a garage at 8-12 km/h (2026-12-17, route 07) the model's path turned right with no lane lines and
-    # openpilot asked for -72 deg. That excursion began at 12.3 km/h.
-    CarSpecs(wheelbase=3.13, steerRatio=16.02, minSteerSpeed=12 * CV.KPH_TO_MS),
+    # no minSteerSpeed: lateral down to controlsd's 0.3 m/s and off at standstill, as stock v1.0 and CarrotPilot. The
+    # controller's start check (CarControllerParams.START_*) and tracking hold (TRACK_HOLD_*) guard a wrong request at a crawl.
+    CarSpecs(wheelbase=3.13, steerRatio=16.02),
     {Bus.pt: "hyundai_canfd_generated", Bus.radar: "hyundai_canfd_front_radar_generated"},
     flags=HyundaiFlags.EV | HyundaiFlags.ANGLE_CONTROL,
   )

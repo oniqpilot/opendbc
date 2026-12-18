@@ -82,6 +82,7 @@ class CarController(CarControllerBase):
       self.start_agree_frames = 0  # frames in a row with the request within START_AGREE_EXIT of the measured angle
       self.start_window = 0  # frames left in which a request off by START_AGREE_ENTER holds it again
       self.start_slow = False  # past START_HOLD_MAX_FRAMES: the command moves at START_SLOW_RATE (window, then catching up)
+      self.track_frames = 0  # steering frames in a row with the previous command more than TRACK_HOLD_ERROR from the wheel
 
   def update(self, CC, CS, now_nanos):
     actuators = CC.actuators
@@ -309,39 +310,44 @@ class CarController(CarControllerBase):
       if error > self.params.START_AGREE_ENTER:
         self.start_held = True
 
+  def update_track(self, steering, measured):
+    """One frame of the tracking hold (CarControllerParams.TRACK_HOLD_*), before the start check. steering: level 2 is being
+    sent and not held by the start check. The command sent on the previous frame far from the measured angle for
+    TRACK_HOLD_FRAMES frames in a row: the wheel is held, so this frame begins a new start (held, its clock from 0)."""
+    if not steering or abs(self.apply_angle_last - measured) <= self.params.TRACK_HOLD_ERROR:
+      self.track_frames = 0
+      return
+    self.track_frames += 1
+    if self.track_frames >= self.params.TRACK_HOLD_FRAMES:
+      self.track_frames = 0
+      self.start_held, self.start_frames, self.start_agree_frames, self.start_window, self.start_slow = True, 0, 0, 0, False
+
   def create_angle_steering_msgs(self, CC, CS):
     # steer only while the panda allows it: openpilot engaged and, this frame, no brake (the panda exits on it) and the
-    # stock cruise on (the panda exits when it goes off). CC comes from the previous loop, CS is this frame's CAN.
+    # stock cruise on (the panda exits when it goes off); and moving: never at standstill, on this frame's wheel speeds
+    # (controlsd stops lateral at 0.3 m/s, a loop late). CC comes from the previous loop, CS is this frame's CAN.
+    # These exits are immediate (level 1, gain 0 on this frame): the panda exits controls on the first two, and a stop is
+    # where every pull-away begins as a start.
     cruise_on = CS.out.cruiseState.enabled or not self.CP.pcmCruise
-    lat_active = CC.latActive and CC.enabled and cruise_on and not CS.out.brakePressed
-    # below the low-speed gate (CarState.low_speed_gate): hand the wheel back, not in one frame. Aim at the measured angle and
-    # take the gain down by ANGLE_GAIN_STEP_DOWN a frame, and faster when the car slows fast: never above a ceiling that falls
-    # with this frame's speed from ANGLE_GAIN_MAX at the gate to ANGLE_GAIN_MIN (the lowest the fork steered with) just above
-    # minSteerSpeed. From ANGLE_GAIN_MIN stop (level 1, gain 0: the step every disengagement makes), at once if not steering.
-    # At or below minSteerSpeed never steer, whatever the previous loop's latActive (controlsd's cut lags this frame's speed).
-    # The other exits above stay immediate: the panda exits controls on them.
-    min_steer_speed = self.CP.minSteerSpeed
-    if min_steer_speed > 0. and CS.out.vEgo <= min_steer_speed:
-      lat_active = False
+    lat_active = CC.latActive and CC.enabled and cruise_on and not CS.out.brakePressed and not CS.out.standstill
+    # a wheel held against the command hands it back (CarControllerParams.TRACK_HOLD_*), then the start check below
+    self.update_track(lat_active and not self.start_held and self.angle_gain > 0, CS.out.steeringAngleDeg)
     # agree before steering: every start is held until openpilot's request agrees with the wheel (CarControllerParams.START_*)
-    self.update_start(lat_active and not CS.low_speed_gate, CC.actuators.steeringAngleDeg, CS.out.steeringAngleDeg)
-    # held (always so below the low-speed gate): the gate's release when steering, else level 1 at once
+    self.update_start(lat_active, CC.actuators.steeringAngleDeg, CS.out.steeringAngleDeg)
+    # held: hand the wheel back when steering (the command to the measured angle, the gain down ANGLE_GAIN_STEP_DOWN a frame
+    # to ANGLE_GAIN_MIN, then level 1 with gain 0), else level 1 at once
     releasing = lat_active and self.start_held
     if releasing:
-      ceiling = self.params.ANGLE_GAIN_MAX
-      if CS.low_speed_gate:
-        ceiling = np.interp(CS.out.vEgo, [min_steer_speed + self.params.LOW_SPEED_FLOOR_MARGIN,
-                                          min_steer_speed + self.params.LOW_SPEED_RELEASE_MARGIN],
-                            [self.params.ANGLE_GAIN_MIN, self.params.ANGLE_GAIN_MAX])
       if self.angle_gain <= self.params.ANGLE_GAIN_MIN:
         self.angle_gain = 0
       else:
-        self.angle_gain = max(min(self.angle_gain - self.params.ANGLE_GAIN_STEP_DOWN, int(ceiling)), self.params.ANGLE_GAIN_MIN)
+        self.angle_gain = max(self.angle_gain - self.params.ANGLE_GAIN_STEP_DOWN, self.params.ANGLE_GAIN_MIN)
       lat_active = self.angle_gain > 0
     target_angle = CS.out.steeringAngleDeg if releasing else CC.actuators.steeringAngleDeg
-    if lat_active and self.start_slow:
-      target_angle = float(np.clip(target_angle, self.apply_angle_last - self.params.START_SLOW_RATE,
-                                   self.apply_angle_last + self.params.START_SLOW_RATE))
+    # the rate falls with speed below 15 km/h (CarControllerParams.ANGLE_RATE_*), and to START_SLOW_RATE on a capped start
+    rate = self.params.START_SLOW_RATE if lat_active and self.start_slow else \
+      float(np.interp(CS.out.vEgoRaw, self.params.ANGLE_RATE_BP, self.params.ANGLE_RATE_V))
+    target_angle = float(np.clip(target_angle, self.apply_angle_last - rate, self.apply_angle_last + rate))
     # the speed the panda uses is the wheel speed mean (vEgoRaw), filtered down by 1 m/s: this stays inside its limits
     self.apply_angle_last = apply_steer_angle_limits_vm(target_angle, self.apply_angle_last, CS.out.vEgoRaw,
                                                         CS.out.steeringAngleDeg, lat_active, self.params, self.VM)
@@ -350,7 +356,7 @@ class CarController(CarControllerBase):
       self.start_slow = False
 
     # torque reduction gain, in whole raw counts: 0 when not steering; starts at ANGLE_GAIN_MIN, ramps to ANGLE_GAIN_MAX,
-    # back down while the driver steers (or to 0 when held: below the low-speed gate or by the start check, above)
+    # back down while the driver steers (or to 0 when held by the start check or the tracking hold, above)
     if not lat_active:
       self.angle_gain = 0
     elif releasing:
