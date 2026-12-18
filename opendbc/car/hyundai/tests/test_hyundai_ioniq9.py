@@ -311,6 +311,7 @@ class Bench:
     self.tracks = {}  # slot -> signals
     self.silent_slots = set()  # slots whose frame is not sent
     self.raw_bits = {}  # pt message name -> absolute bit indexes set in the packed frame, checksum redone
+    self.raw_cam: bytes | None = None  # the camera's LFAHDA_CLUSTER body, when cam_values has it
 
   def frames(self):
     self.counter += 1  # the packer keeps the message counters
@@ -321,6 +322,13 @@ class Bench:
         dat = set_bits(dat, self.raw_bits[name], checksum_addr=addr)
       out.append((addr, dat, bus))
     out += [self.pt.make_can_msg(name, CAM, v) for name, v in self.cam_values.items()]
+    if self.raw_cam is not None and 'LFAHDA_CLUSTER' in self.cam_values:
+      # the camera's LFAHDA_CLUSTER with every bit given (the DBC names only some): its body, the packer's counter
+      i = next(i for i, m in enumerate(out) if m[0] == 0x1E0 and m[2] == CAM)
+      dat = bytearray(self.raw_cam)
+      dat[2] = out[i][1][2]
+      dat[0:2] = hkg_can_fd_checksum(0x1E0, None, dat).to_bytes(2, 'little')
+      out[i] = (0x1E0, bytes(dat), CAM)
     if self.counter % 5 == 0:  # radar at 20 Hz, all 32 slots, last one triggers the RadarData
       for slot in sorted(set(range(RADAR_CANFD_MSG_COUNT)) - self.silent_slots):
         out.append(self.radar.make_can_msg(f"RADAR_TRACK_{RADAR_CANFD_START_ADDR + slot:x}", A, self.tracks.get(slot, {'VALID_CNT': 0})))

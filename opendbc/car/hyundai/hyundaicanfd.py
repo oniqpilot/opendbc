@@ -200,6 +200,27 @@ def create_lfahda_cluster(packer, CAN, enabled):
   return packer.make_can_msg("LFAHDA_CLUSTER", CAN.ECAN, values)
 
 
+LFAHDA_CLUSTER_LEN = 16
+
+
+def create_lfahda_cluster_copy(packer, CAN, cam_dat: bytes, long_active: bool, lat_active: bool) -> CanData:
+  """LFAHDA_CLUSTER (0x1E0) from the camera's own frame, which the panda keeps from the car: only HDA_CntrlModSta
+  (bits 30-31) 2 while openpilot drives longitudinally and HDA_LFA_SymSta (bits 47-48) 2 while it steers, else 0, as the
+  zero frame (create_lfahda_cluster) has them. Every other field is the camera's: HDA_OptUsmSta / LFA_OptUsmSta (the zero
+  frame says "not applied") and the camera's pop-ups and their sounds (HDA_InfoPUDis*, HDA_LFA_WrnSnd), which the zero frame
+  cleared. The counter continues the packer's 0x1E0 sequence, so the cluster sees one counter whichever frame is sent."""
+  dat = bytearray(cam_dat)
+  dat[3] = (dat[3] & 0x3F) | ((2 if long_active else 0) << 6)
+  sym = 2 if lat_active else 0
+  dat[5] = (dat[5] & 0x7F) | ((sym & 1) << 7)
+  dat[6] = (dat[6] & 0xFE) | (sym >> 1)
+  counter = packer.counters.get(0x1E0, 0)
+  packer.counters[0x1E0] = (counter + 1) % 256
+  dat[2] = counter
+  dat[0:2] = hkg_can_fd_checksum(0x1E0, None, dat).to_bytes(2, "little")
+  return CanData(0x1E0, bytes(dat), CAN.ECAN)
+
+
 ACC_JERK = 5
 
 

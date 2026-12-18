@@ -24,6 +24,10 @@ MAX_ANGLE_CONSECUTIVE_FRAMES = 2
 # naturally on brake press. We send ~100 ms later if it fails to do so, or if we want to cancel for another reason.
 CANCEL_BUTTON_DELAY_FRAMES = 10
 
+# angle steering with openpilot longitudinal: LFAHDA_CLUSTER is the camera's own frame when one arrived this recently (20 Hz),
+# else the zero frame
+LFAHDA_FRESH_FRAMES = 20
+
 
 def get_safety_CP():
   # the panda checks every angle car with the HYUNDAI_IONIQ_9 vehicle model (steer_angle_cmd_checks_vm)
@@ -71,6 +75,8 @@ class CarController(CarControllerBase):
     self.cancel_counter = 0
     self.spas_blink_last = 0
     self.lat_active_sent = False  # angle cars: LFA_ALT requested steering (level 2) this frame
+    self.lfahda_ts = 0     # the camera's last LFAHDA_CLUSTER seen, and the frame it was new on
+    self.lfahda_frame = -LFAHDA_FRESH_FRAMES
 
     self.angle_control = bool(CP.flags & HyundaiFlags.ANGLE_CONTROL)
     if self.angle_control:
@@ -225,8 +231,15 @@ class CarController(CarControllerBase):
                                                        self.lat_active_sent))
 
     # LFA and HDA icons
+    if self.angle_control and cluster_copy and CS.lfahda_ts != self.lfahda_ts:
+      self.lfahda_ts, self.lfahda_frame = CS.lfahda_ts, self.frame
     if self.frame % 5 == 0 and (not lka_steering or lka_steering_long):
-      can_sends.append(hyundaicanfd.create_lfahda_cluster(self.packer, self.CAN, CC.enabled))
+      if self.angle_control and cluster_copy and self.frame - self.lfahda_frame <= LFAHDA_FRESH_FRAMES and \
+         len(CS.lfahda_dat) == hyundaicanfd.LFAHDA_CLUSTER_LEN:
+        can_sends.append(hyundaicanfd.create_lfahda_cluster_copy(self.packer, self.CAN, CS.lfahda_dat, CC.enabled,
+                                                                 self.lat_active_sent))
+      else:
+        can_sends.append(hyundaicanfd.create_lfahda_cluster(self.packer, self.CAN, CC.enabled))
 
     # blinkers
     if lka_steering and self.CP.flags & HyundaiFlags.CANFD_ENABLE_BLINKERS:

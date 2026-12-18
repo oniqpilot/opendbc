@@ -301,6 +301,98 @@ class TestIoniq9ClusterCopyStockLong(unittest.TestCase):
     self.assertEqual(loop.cam_cluster, [d for _, d in loop.cluster])
 
 
+def lfahda_fields(dat: bytes) -> dict:
+  """LFAHDA_CLUSTER: HDA_CntrlModSta (bits 30-31), HDA_LFA_SymSta (bits 47-48)"""
+  return {'mode': dat[3] >> 6, 'lfa': ((dat[5] >> 7) & 1) | ((dat[6] & 1) << 1)}
+
+
+def lfahda_rest(dat: bytes) -> bytes:
+  keep = bytearray(b'\xff' * 16)
+  keep[0] = keep[1] = keep[2] = 0
+  keep[3], keep[5], keep[6] = 0x3F, 0x7F, 0xFE
+  return bytes(d & k for d, k in zip(dat, keep, strict=True))
+
+
+class TestIoniq9LfahdaCopy(unittest.TestCase):
+  """openpilot long (alpha): LFAHDA_CLUSTER is the camera's own frame with only the HDA mode and LFA symbol openpilot's."""
+
+  def setUp(self):
+    self.loop = Loop(alpha_long=True)
+    # the camera's 0x1E0: options applied (HDA_OptUsmSta / LFA_OptUsmSta 2, bits 24-29) and a hands-off pop-up (bits 32-34)
+    self.cam = bytearray(16)
+    self.cam[3] = 0b010_010 | (1 << 6)  # HDA_OptUsmSta 2, LFA_OptUsmSta 2, HDA_CntrlModSta 1
+    self.cam[4] = 5                     # HDA_InfoPUDis 5
+    self.cam[7] = 0xA5                  # bits the DBC does not name
+    self.loop.set_speed(10.)
+    for _ in range(10):
+      self.loop.step()
+    self.loop.engage()
+
+  def camera_frame(self, on=True):
+    # the bench sends the camera's raw frame every 10 ms (counter advancing, checksum redone)
+    if not on:
+      self.loop.bench.cam_values.pop('LFAHDA_CLUSTER', None)
+      return
+    self.loop.bench.cam_values['LFAHDA_CLUSTER'] = {}
+    self.loop.bench.raw_cam = bytes(self.cam)
+
+  def sent(self, n, **kw):
+    out = []
+    for _ in range(n):
+      out += [s for s in self.loop.step(**kw) if s[0] == LFAHDA_CLUSTER]
+    self.assertTrue(all(allowed for *_, allowed in out))
+    return out
+
+  def test_copy_engaged_and_steering(self):
+    self.camera_frame()
+    self.loop.start_steering()
+    out = self.sent(50, enabled=True, lat_active=True, angle=self.loop.measured(), long_active=True)
+    self.assertEqual(10, len(out))
+    for _, bus, dat, _ in out:
+      self.assertEqual(E, bus)
+      self.assertEqual({'mode': 2, 'lfa': 2}, lfahda_fields(dat))
+      self.assertEqual(lfahda_rest(bytes(self.cam)), lfahda_rest(dat))
+      self.assertEqual(hkg_can_fd_checksum(LFAHDA_CLUSTER, None, bytearray(dat)), int.from_bytes(dat[0:2], 'little'))
+    counters = [dat[2] for _, _, dat, _ in out]
+    self.assertEqual([(counters[0] + i) % 256 for i in range(len(counters))], counters)
+
+  def test_copy_not_steering(self):
+    # engaged below the steering floor: HDA mode on, LFA symbol off; disengaged: both off, the camera's pop-up stays
+    self.camera_frame()
+    self.loop.set_speed(5 * KPH)
+    out = self.sent(20, enabled=True, lat_active=True, long_active=True)
+    self.assertEqual({(2, 0)}, {tuple(lfahda_fields(d).values()) for _, _, d, _ in out})
+    out = self.sent(20)
+    self.assertEqual({(0, 0)}, {tuple(lfahda_fields(d).values()) for _, _, d, _ in out})
+    self.assertTrue(all(d[4] == 5 for _, _, d, _ in out))
+
+  def test_zero_frame_without_the_camera(self):
+    # no camera 0x1E0, or none for LFAHDA_FRESH_FRAMES: the zero frame as before, one counter sequence across the switch
+    out = self.sent(20, enabled=True, long_active=True)
+    self.assertTrue(all(lfahda_rest(d) == bytes(16) for _, _, d, _ in out))
+    self.camera_frame()
+    out += self.sent(20, enabled=True, long_active=True)
+    self.assertEqual(lfahda_rest(bytes(self.cam)), lfahda_rest(out[-1][2]))
+    self.camera_frame(on=False)
+    stale = self.sent(30, enabled=True, long_active=True)
+    self.assertEqual(lfahda_rest(bytes(self.cam)), lfahda_rest(stale[0][2]))  # still fresh
+    self.assertEqual(bytes(16), lfahda_rest(stale[-1][2]))                  # stale: the zero frame
+    counters = [d[2] for _, _, d, _ in out + stale]
+    self.assertEqual([(counters[0] + i) % 256 for i in range(len(counters))], counters)
+
+
+class TestIoniq9LfahdaStockLong(unittest.TestCase):
+  def test_zero_frame(self):
+    # stock longitudinal: the zero frame, whatever the camera sends
+    loop = Loop(alpha_long=False)
+    loop.bench.cam_values['LFAHDA_CLUSTER'] = {}
+    loop.bench.raw_cam = bytes(range(16))
+    out = []
+    for _ in range(20):
+      out += [s for s in loop.step() if s[0] == LFAHDA_CLUSTER]
+    self.assertTrue(out and all(lfahda_rest(d) == bytes(16) for _, _, d, _ in out))
+
+
 class TestIoniq9LongitudinalCameraMain(unittest.TestCase):
   def test_set_needs_the_camera_main(self):
     # the camera boots with MAIN off: SET engages nothing (panda) and cruise is not available (openpilot's no-entry) until the

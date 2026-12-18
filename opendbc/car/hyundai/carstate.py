@@ -68,6 +68,8 @@ class CarState(CarStateBase):
     self.cluster_dat = b""
     self.cluster_ts = 0
     self.cluster_pending = False
+    self.lfahda_dat = b""  # the camera's latest LFAHDA_CLUSTER (0x1E0), which the panda keeps from the car
+    self.lfahda_ts = 0
 
     self.cruise_info = {}
 
@@ -289,6 +291,9 @@ class CarState(CarStateBase):
       if cluster_ts != self.cluster_ts:
         self.cluster_pending = True
       self.cluster_ts = cluster_ts
+      lfahda_state = cp_cam.message_states[0x1E0]
+      self.lfahda_dat = lfahda_state.dat
+      self.lfahda_ts = lfahda_state.timestamps[-1] if lfahda_state.timestamps else 0
 
     # TODO: alt signal usage may be described by cp.vl['BLINKERS']['USE_ALT_LAMP']
     left_blinker_sig, right_blinker_sig = "LEFT_LAMP", "RIGHT_LAMP"
@@ -366,7 +371,7 @@ class CarState(CarStateBase):
         cam_msgs += [("SCC_CONTROL", 50)]  # the camera's own SCC: its MAIN gates openpilot longitudinal
         # the camera's cluster frame, copied with openpilot's set speed and LFA state (raw bytes only; nan frequency: a missing
         # or stale frame never invalidates canValid, the panda then forwards the camera's own)
-        cam_msgs += [("CCNC_0x161", float("nan"))]
+        cam_msgs += [("CCNC_0x161", float("nan")), ("LFAHDA_CLUSTER", float("nan"))]
     return {
       Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], msgs, CanBus(CP).ECAN),
       Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], cam_msgs, CanBus(CP).CAM),
