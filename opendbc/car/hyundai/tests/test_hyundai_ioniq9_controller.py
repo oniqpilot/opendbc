@@ -16,7 +16,7 @@ from opendbc.car import structs
 from opendbc.car.can_definitions import CanData
 from opendbc.car import DT_CTRL, gen_empty_fingerprint
 from opendbc.car.common.conversions import Conversions as CV
-from opendbc.car.hyundai.carcontroller import get_safety_CP
+from opendbc.car.hyundai.carcontroller import get_safety_CP, packed_angle
 from opendbc.car.hyundai.interface import CarInterface
 from opendbc.car.hyundai.hyundaicanfd import CanBus, create_mdps_copy, hkg_can_fd_checksum
 from opendbc.car.hyundai.tests.test_hyundai_ioniq9 import CAM, DT, E, Bench
@@ -800,6 +800,37 @@ class TestIoniq9TrackingHold(unittest.TestCase):
       assert (min(f['lvl2'] for f in out) == 1) == holds, (request, [f['lvl2'] for f in out])
       if not holds:
         assert {f['lvl2'] for f in out} == {2} and {f['gain'] for f in out} == {250} and out[-1]['angle'] == 300
+
+  def test_sent_angle_halves_round_up(self):
+    # the packer rounds half counts toward +inf (not ties-to-even): 31.25 goes out as 31.3, 30.1 from the wheel at 1.2:
+    # handed back after FRAMES frames. (Python round() sent 31.2, exactly 30.0 away: never.)
+    self.setUp()
+    self.wheel(1.2)
+    out = [self.frame(31.25) for _ in range(120)]
+    assert out[-1]['angle'] == 313 or min(f['lvl2'] for f in out) == 1, [f['angle'] for f in out[-5:]]
+    first = [f['lvl2'] for f in out].index(1)
+    assert 313 in [f['angle'] for f in out[:first]] and out[first - 1]['gain'] < 250, (first, [f['angle'] for f in out])
+    # negative tie: -31.25 sent as -31.2 (toward +inf), the wheel at -1.2: 30.0 away, never handed back
+    self.setUp()
+    self.wheel(-1.2)
+    out = [self.frame(-31.25) for _ in range(120)]
+    assert {f['lvl2'] for f in out} == {2} and out[-1]['angle'] == -312, [f['angle'] for f in out[-5:]]
+    # and the wheel at +1.2 for the same request: -31.2 is 32.4 away: handed back
+    self.setUp()
+    self.wheel(1.2)
+    out = [self.frame(-31.25) for _ in range(120)]
+    assert min(f['lvl2'] for f in out) == 1
+
+  def test_packed_angle_matches_the_packer(self):
+    # property: the controller's quantiser equals a pack / unpack round trip through the CAN packer, over a sweep of
+    # whole and half counts, negatives included, and off-grid values
+    packer = CANPacker('hyundai_canfd_generated')
+    rng = np.random.default_rng(0)
+    values = [k / 20 for k in range(-3000, 3000)] + list(rng.uniform(-119.9, 119.9, 5000))
+    for v in values:
+      dat = packer.make_can_msg('LFA_ALT', 1, {'ADAS_StrAnglReqVal': v})[1]
+      wire = lfa_alt_fields(dat)['angle']
+      assert round(packed_angle(v) * 10) == wire, (v, wire, packed_angle(v))
 
   def test_frames_in_a_row(self):
     # 19 frames 40 deg off, one back at the command, 19 off again, over and over: never 20 in a row, never handed back
