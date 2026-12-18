@@ -397,7 +397,7 @@ static bool hyundai_canfd_spas_request_violation(const CANPacket_t *msg) {
 }
 
 // Cluster display copy (angle steering with openpilot longitudinal only, safety_setup.hyundai_canfd_cluster_copy). The ccNC
-// cluster draws the set speed, its colour and the LFA icon from the camera's CCNC_0x161 (bus 2, 20 Hz), which also carries
+// cluster draws the set speed, its color and the LFA icon from the camera's CCNC_0x161 (bus 2, 20 Hz), which also carries
 // every OEM warning, pop-up and chime of the ADAS camera (FCA / BCA / LCA, ALERTS_*, SOUNDS_*). The camera runs its own SCC
 // under openpilot longitudinal, so the cluster showed the camera's set speed (never below 30) and LFA state, not openpilot's.
 // openpilot sends one copy of each camera frame on bus 0 that differs from it only in:
@@ -442,8 +442,8 @@ static void hyundai_canfd_cluster_rx(const CANPacket_t *msg) {
   safety.hyundai_cluster_cam_tick = safety.safety_mode_cnt;
 }
 
-// a colour the copy may show: the camera's own, standby while the camera's MAIN is on, engaged while controls are allowed
-static bool hyundai_canfd_cluster_colour_ok(uint8_t value, uint8_t camera, uint8_t engaged) {
+// a color the copy may show: the camera's own, standby while the camera's MAIN is on, engaged while controls are allowed
+static bool hyundai_canfd_cluster_color_ok(uint8_t value, uint8_t camera, uint8_t engaged) {
   return (value == camera) || ((value == HYUNDAI_CLUSTER_STANDBY) && safety.acc_main_on) ||
          ((value == engaged) && safety.controls_allowed);
 }
@@ -466,9 +466,9 @@ static bool hyundai_canfd_cluster_copy_violation(const CANPacket_t *msg) {
   }
 
   const uint8_t setspeed = msg->data[26] & 0xFU;
-  violation = violation || !hyundai_canfd_cluster_colour_ok(setspeed, cam[26] & 0xFU, HYUNDAI_CLUSTER_ENGAGED);
-  violation = violation || !hyundai_canfd_cluster_colour_ok(msg->data[22] >> 5, cam[22] >> 5, HYUNDAI_CLUSTER_ENGAGED);
-  violation = violation || !hyundai_canfd_cluster_colour_ok(msg->data[28] & 0x7U, cam[28] & 0x7U, HYUNDAI_CLUSTER_LFA_ACTIVE);
+  violation = violation || !hyundai_canfd_cluster_color_ok(setspeed, cam[26] & 0xFU, HYUNDAI_CLUSTER_ENGAGED);
+  violation = violation || !hyundai_canfd_cluster_color_ok(msg->data[22] >> 5, cam[22] >> 5, HYUNDAI_CLUSTER_ENGAGED);
+  violation = violation || !hyundai_canfd_cluster_color_ok(msg->data[28] & 0x7U, cam[28] & 0x7U, HYUNDAI_CLUSTER_LFA_ACTIVE);
 
   // openpilot's set speed only beside openpilot's cruise state
   const bool openpilot_state = ((setspeed == HYUNDAI_CLUSTER_STANDBY) && safety.acc_main_on) ||

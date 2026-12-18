@@ -136,8 +136,10 @@ class Loop:
         self.bench.values['MDPS']['MDPS_EstStrAnglVal'] = lfa_alt_fields(dat)['angle'] / 10
       if (addr, bus) == (MDPS, CAM) and allowed:
         self.camera.append(('copy', bytes(dat)))
-      if (addr, bus) == (CCNC, E):
-        (self.cluster if allowed else self.refused).append(('copy', bytes(dat)) if allowed else bytes(dat))
+      if (addr, bus) == (CCNC, E) and allowed:
+        self.cluster.append(('copy', bytes(dat)))
+      elif (addr, bus) == (CCNC, E):
+        self.refused.append(bytes(dat))
     return out
 
   def measured(self):
@@ -185,7 +187,7 @@ CAMERA_CLUSTER = {"SETSPEED": 1, "SETSPEED_HUD": 1, "SETSPEED_SPEED": 30, "LFA_I
 
 
 class TestIoniq9ClusterCopy(unittest.TestCase):
-  """openpilot long (alpha): one copy of each camera CCNC_0x161 with openpilot's set speed, colour and LFA state."""
+  """openpilot long (alpha): one copy of each camera CCNC_0x161 with openpilot's set speed, color and LFA state."""
 
   def setUp(self):
     self.loop = Loop(alpha_long=True)
@@ -245,7 +247,7 @@ class TestIoniq9ClusterCopy(unittest.TestCase):
 
   def test_camera_lfa_green_without_openpilot_steering(self):
     # the camera's LFA claims to steer (its request mirrored back to it): gray, not green, while openpilot does not steer
-    self.loop.cluster_values["LFA_ICON"] = 2
+    self.loop.cluster_values = CAMERA_CLUSTER | {"LFA_ICON": 2}
     stream = self.run_frames(20, enabled=True, long_active=True)
     self.assertEqual({1}, {cluster_fields(d)['lfa'] for _, d in stream[1:]})
     self.assertEqual([], self.loop.refused)
@@ -260,9 +262,9 @@ class TestIoniq9ClusterCopy(unittest.TestCase):
     self.assertEqual([], self.loop.refused)
 
   def test_main_off(self):
-    # the driver switches MAIN off: the camera's own colour and set speed
+    # the driver switches MAIN off: the camera's own color and set speed
     self.loop.bench.cam_values['SCC_CONTROL'].update({'MainMode_ACC': 0, 'ACCMode': 0})
-    self.loop.cluster_values.update({"SETSPEED": 0, "SETSPEED_HUD": 0})
+    self.loop.cluster_values = CAMERA_CLUSTER | {"SETSPEED": 0, "SETSPEED_HUD": 0}
     self.run_frames(5)
     stream = self.run_frames(20, set_speed_kph=40.)
     self.assertTrue(all(cluster_fields(d)['setspeed'] == 0 and cluster_fields(d)['speed'] == 30 for _, d in stream))

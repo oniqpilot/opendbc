@@ -481,7 +481,7 @@ class TestHyundaiCanfdAngleSteeringBase(hyundai_common.HyundaiButtonBase, common
     # steering the camera sees only copies. The panda forwards the real MDPS again only when it is SAFE: the copies have
     # stopped for MDPS_FWD_UNBLOCK_FRAMES real frames AND the real MDPS is no longer ACTIVE (the EPS has released angle
     # control, Lv2 back to 1). The ACTIVE frame that faulted the camera is never forwarded, however long the copies are gone.
-    # The camera's own 0xEA and neighbouring addresses always forward.
+    # The camera's own 0xEA and neighboring addresses always forward.
     self._camera_lfa_alt(1)
     real = self._real_mdps(lv2=2)
     self.assertFalse(self._camera_gets_real_mdps())      # blocked before the first copy (one is expected)
@@ -490,7 +490,7 @@ class TestHyundaiCanfdAngleSteeringBase(hyundai_common.HyundaiButtonBase, common
       real = self._real_mdps(lv2=2)
       self.assertFalse(self._camera_gets_real_mdps())    # still blocked: copies are flowing
       self.assertEqual(0, self.safety.safety_fwd_hook(2, 0xEA))  # the camera's own 0xEA still reaches the MDPS bus
-      self.assertEqual(2, self.safety.safety_fwd_hook(0, 0xEB))  # a neighbouring address forwards as usual
+      self.assertEqual(2, self.safety.safety_fwd_hook(0, 0xEB))  # a neighboring address forwards as usual
     # the copies stop while the MDPS is still ACTIVE (openpilot crashed mid-steer): the real stays blocked, however long
     for _ in range(10):
       self._real_mdps(lv2=2)
@@ -595,7 +595,7 @@ def deliver_cluster(safety, dat: bytes, bus: int = 2) -> bool:
   return fwd != -1
 
 
-class ClusterCopyRefusedMixin:
+class TestHyundaiCanfdAngleSteeringStockLongBase(TestHyundaiCanfdAngleSteeringBase):
   # without openpilot longitudinal the cluster is the camera's: no copy on any bus, the camera's 0x161 always forwarded
   def test_cluster_copy_refused(self):
     for controls_allowed in (False, True):
@@ -609,7 +609,7 @@ class ClusterCopyRefusedMixin:
           self.assertFalse(self._tx(cluster_copy(cam, setspeed=3, lfa=2, bus=bus)), (controls_allowed, bus))
 
 
-class TestHyundaiCanfdAngleSteering(ClusterCopyRefusedMixin, TestHyundaiCanfdAngleSteeringBase):
+class TestHyundaiCanfdAngleSteering(TestHyundaiCanfdAngleSteeringStockLongBase):
   pass
 
 
@@ -895,7 +895,7 @@ class TestHyundaiCanfdAngleSteeringLong(hyundai_common.HyundaiLongitudinalBase, 
     self.assertEqual(-1, self.safety.safety_fwd_hook(2, 0x1A0))  # SCC_CONTROL stays openpilot's
 
   # *** cluster display copy (CCNC_0x161 on bus 0) ***
-  # The ccNC cluster draws the set speed, its colour and the LFA icon from the camera's 0x161, which also carries every OEM
+  # The ccNC cluster draws the set speed, its color and the LFA icon from the camera's 0x161, which also carries every OEM
   # warning and chime. openpilot sends one copy of each camera frame with only SETSPEED_SPEED, SETSPEED / SETSPEED_HUD and
   # LFA_ICON (bits 224-226) its own; the camera's own frame is kept from the cluster for one camera frame per accepted copy.
 
@@ -920,7 +920,7 @@ class TestHyundaiCanfdAngleSteeringLong(hyundai_common.HyundaiLongitudinalBase, 
     cam, fwd = self._cluster(11)
     self.assertFalse(fwd)
     self.assertTrue(self._tx(cluster_copy(cam, setspeed=3, hud=3, speed=25, lfa=2)))
-    self.assertEqual(0, self.safety.safety_fwd_hook(2, 0x160))  # ADRV_0x160 (FCA) and neighbours still forward
+    self.assertEqual(0, self.safety.safety_fwd_hook(2, 0x160))  # ADRV_0x160 (FCA) and neighbors still forward
     self.assertEqual(0, self.safety.safety_fwd_hook(2, 0x162))
     self.assertEqual(2, self.safety.safety_fwd_hook(0, CLUSTER))  # a 0x161 from the car side is not ours to block
 
@@ -950,7 +950,7 @@ class TestHyundaiCanfdAngleSteeringLong(hyundai_common.HyundaiLongitudinalBase, 
       self.assertFalse(self._tx(cluster_copy(edited, setspeed=3)), field)
       self.assertTrue(self._tx(cluster_copy(cam, setspeed=3)), field)
 
-  def test_cluster_copy_colours(self):
+  def test_cluster_copy_colors(self):
     # SETSPEED / SETSPEED_HUD: the camera's, 1 (gray) with the camera's MAIN on, 3 (white) with controls. LFA_ICON: the
     # camera's, 1 with MAIN on, 2 (green) with controls
     camera = {"SETSPEED": 6, "SETSPEED_HUD": 5, "LFA_ICON": 5}
@@ -1100,8 +1100,8 @@ class TestHyundaiCanfdAngleSteeringLong(hyundai_common.HyundaiLongitudinalBase, 
       cam, fwd = self._cluster(counter)
       self.assertTrue(fwd, counter)
 
-  def test_cluster_engaged_colour_ends_with_controls(self):
-    # brake: controls exit at once, and so does the engaged colour and the green LFA; standby stays (MAIN still on)
+  def test_cluster_engaged_color_ends_with_controls(self):
+    # brake: controls exit at once, and so does the engaged color and the green LFA; standby stays (MAIN still on)
     self._engage()
     cam, _ = self._cluster(1)
     self._rx(self._user_brake_msg(1))
@@ -1146,7 +1146,7 @@ class TestHyundaiCanfdAngleSteeringLongAltButtons(TestHyundaiCanfdAngleSteeringL
 
 # the generic suite with the SPAS2 blinker piggyback on (its behavior in test_hyundai_canfd_spas_piggyback.py): SPAS2 is allowed
 # on bus 0 without a relay check (the parking ECU always sends it) and forwarding is unchanged
-class TestHyundaiCanfdAngleSteeringSpas(ClusterCopyRefusedMixin, TestHyundaiCanfdAngleSteeringBase):
+class TestHyundaiCanfdAngleSteeringSpas(TestHyundaiCanfdAngleSteeringStockLongBase):
   SAFETY_PARAM = TestHyundaiCanfdAngleSteeringBase.SAFETY_PARAM | HyundaiSafetyFlags.CANFD_SPAS_PIGGYBACK
   TX_MSGS = TestHyundaiCanfdAngleSteeringBase.TX_MSGS + [[0x16A, 0]]
 

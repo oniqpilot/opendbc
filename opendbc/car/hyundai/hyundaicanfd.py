@@ -93,7 +93,7 @@ CLUSTER_LFA_ACTIVE_CAMERA = (2, 5)  # LFA_ICON GREEN, CYAN: the camera claims a 
 
 
 def create_ccnc_copy(CAN, cam_dat: bytes, engaged: bool, main_on: bool, set_speed: float, lat_active: bool) -> CanData:
-  """The camera's CCNC_0x161 (bus 2) to the cluster (bus 0) with openpilot's set speed, its colour and the LFA icon.
+  """The camera's CCNC_0x161 (bus 2) to the cluster (bus 0) with openpilot's set speed, its color and the LFA icon.
 
   The ccNC cluster draws them from this frame, which the camera fills from its own SCC and LFA: under openpilot
   longitudinal it showed the camera's set speed (never below 30) and LFA state. Only SETSPEED_SPEED (byte 25), SETSPEED
@@ -104,10 +104,10 @@ def create_ccnc_copy(CAN, cam_dat: bytes, engaged: bool, main_on: bool, set_spee
     - LFA: green while openpilot steers; gray while it does not and the camera claims an active LFA (MAIN on); else the camera's.
   """
   dat = bytearray(cam_dat)
-  colour = CLUSTER_ENGAGED if engaged else CLUSTER_STANDBY if main_on else None
-  if colour is not None:
-    dat[26] = (dat[26] & 0xF0) | colour
-    dat[22] = (dat[22] & 0x1F) | (colour << 5)
+  color = CLUSTER_ENGAGED if engaged else CLUSTER_STANDBY if main_on else None
+  if color is not None:
+    dat[26] = (dat[26] & 0xF0) | color
+    dat[22] = (dat[22] & 0x1F) | (color << 5)
     speed = round(set_speed)
     if 1 <= speed <= 254:
       dat[25] = speed

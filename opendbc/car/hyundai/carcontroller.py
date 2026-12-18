@@ -218,9 +218,9 @@ class CarController(CarControllerBase):
       can_sends.append(hyundaicanfd.create_suppress_lfa(self.packer, self.CAN, CS.lfa_block_msg,
                                                         self.CP.flags & HyundaiFlags.CANFD_LKA_STEER_MSG_ALT))
 
-    # the ccNC cluster's set speed, its colour and the LFA icon (angle steering with openpilot longitudinal: the panda allows the
+    # the ccNC cluster's set speed, its color and the LFA icon (angle steering with openpilot longitudinal: the panda allows the
     # copy only then). One copy of each new camera CCNC_0x161, as the MDPS copy: CarState sets cluster_pending, cleared here.
-    # Engaged and steering as the panda sees them this frame (brake, the camera's MAIN), so the panda never refuses the colour
+    # Engaged and steering as the panda sees them this frame (brake, the camera's MAIN), so the panda never refuses the color
     cluster_copy = self.CP.openpilotLongitudinalControl and self.CP.safetyConfigs[-1].safetyParam & HyundaiSafetyFlags.CANFD_ANGLE_STEERING
     if self.angle_control and cluster_copy and CS.cluster_pending:
       CS.cluster_pending = False
