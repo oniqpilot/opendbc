@@ -49,6 +49,25 @@ class CarControllerParams:
   LOW_SPEED_FLOOR_MARGIN = 0.3 * CV.KPH_TO_MS
   LOW_SPEED_RELEASE_MARGIN = 1. * CV.KPH_TO_MS
   LOW_SPEED_RESUME_MARGIN = 3. * CV.KPH_TO_MS
+  # Agree before steering (route 08, 2026-12-17: at 06:35:24 openpilot engaged at 14.8 km/h asking for -78 deg with the wheel
+  # at +3; at 06:37:51 it asked for 100 with the wheel at +28 and turned it to +70 in 0.45 s). Every start (an engagement, the
+  # low-speed gate opening, a stop for the brake or cruise) is held: level 1, gain 0, the command at the measured angle, as
+  # when not steering. It steers only once openpilot's request has been within START_AGREE_EXIT of the measured angle for
+  # START_AGREE_FRAMES frames in a row. For START_WINDOW_FRAMES after that, a request more than START_AGREE_ENTER from the
+  # measured angle holds it again, handing the wheel back as the low-speed gate does (gain down ANGLE_GAIN_STEP_DOWN a frame to
+  # ANGLE_GAIN_MIN, then level 1), until the request agrees again. From START_HOLD_MAX_FRAMES after the start (one clock for
+  # the whole start, not restarted by a hold in the window, checked first on every frame) it is never held again. A held
+  # start steers from there; for the rest of the window (a full one for a held start, what is left of a late agreement's)
+  # the command moves to the request by at most START_SLOW_RATE a frame instead of being held, and after it until within
+  # START_SLOW_CAUGHT of the request. The clock and the count only run while everything else allows steering (engaged,
+  # no brake, cruise on, above minSteerSpeed, the low-speed gate open); any frame that does not ends the start.
+  START_AGREE_EXIT = 15.  # deg
+  START_AGREE_FRAMES = 20  # 0.2 s
+  START_AGREE_ENTER = 30.  # deg
+  START_WINDOW_FRAMES = 100  # 1 s
+  START_HOLD_MAX_FRAMES = 300  # 3 s
+  START_SLOW_RATE = 0.1  # deg a frame (10 deg/s)
+  START_SLOW_CAUGHT = 1.  # deg
 
   def __init__(self, CP):
     self.STEER_DELTA_UP = 3
