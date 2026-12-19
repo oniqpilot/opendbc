@@ -85,7 +85,7 @@ class CarController(CarControllerBase):
     self.cancel_counter = 0
     self.spas_blink_last = 0
     self.lat_active_sent = False  # angle cars: LFA_ALT requested steering (level 2) this frame
-    self.cluster_copy_sent = False  # the last camera CCNC_0x161 was copied while engaged
+    self.cluster_copy_changed = False  # the last CCNC_0x161 copy sent changed the camera's frame: the panda blocks its next
     self.lfahda_ts = 0     # the camera's last LFAHDA_CLUSTER seen, and the frame it was new on
     self.lfahda_frame = -LFAHDA_FRESH_FRAMES
 
@@ -247,17 +247,20 @@ class CarController(CarControllerBase):
     hide_hands_off = engaged and hud_control.visualAlert != VisualAlert.steerRequired
     if self.angle_control and cluster_copy and CS.cluster_pending:
       CS.cluster_pending = False
-      # with stock longitudinal a copy only while engaged, and the one after (the panda kept that camera frame from the
-      # cluster for it; it is the camera's frame unchanged): disengaged, the camera's own frames reach the cluster
-      send = op_long or engaged or self.cluster_copy_sent
-      self.cluster_copy_sent = engaged
-      if send and len(CS.cluster_dat) == hyundaicanfd.CLUSTER_LEN:
+      blocked, self.cluster_copy_changed = self.cluster_copy_changed, False
+      if len(CS.cluster_dat) == hyundaicanfd.CLUSTER_LEN:
         # unset (vCruiseCluster 255 km/h) is decided in km/h: in mph the sentinel would read as a 158 set speed
         set_speed = None if round(hud_control.setSpeed * CV.MS_TO_KPH) >= V_CRUISE_UNSET_KPH else set_speed_in_units
         # green only beside engaged: the steering this frame's LFA_ALT asked for under the state this frame's CAN shows
-        can_sends.append(hyundaicanfd.create_ccnc_copy(self.CAN, CS.cluster_dat, engaged, main_on, set_speed, steering,
-                                                       scc_display=op_long, hide_hands_off=hide_hands_off,
-                                                       hide_scc_hold=op_long and engaged and CC.longActive))
+        copy = hyundaicanfd.create_ccnc_copy(self.CAN, CS.cluster_dat, engaged, main_on, set_speed, steering,
+                                             scc_display=op_long, hide_hands_off=hide_hands_off,
+                                             hide_scc_hold=op_long and engaged and CC.longActive)
+        # the panda keeps the camera's next frame from the cluster only after a copy that changed its frame, so a frame
+        # is blocked exactly when the last copy sent changed something: an unchanged copy goes only for such a frame (it
+        # then stands in for it and blocks nothing), else the camera's own frame already reached the cluster
+        self.cluster_copy_changed = copy.dat != bytes(CS.cluster_dat)
+        if self.cluster_copy_changed or blocked:
+          can_sends.append(copy)
 
     # LFA and HDA icons: with openpilot longitudinal the camera's 0x1E0 copy; with stock longitudinal the zero frame (the
     # camera's own carries its SCC pop-ups, HDA_InfoPUDis 3, which the cluster never showed here)

@@ -764,6 +764,21 @@ class TestHyundaiCanfdAngleSteeringBase(hyundai_common.HyundaiButtonBase, common
     cam, fwd = self._cluster(14)
     self.assertFalse(fwd)
 
+  def test_cluster_unchanged_copy_blocks_nothing(self):
+    # only a copy that changed its camera frame keeps the camera's next frame from the cluster; an identical copy (allowed
+    # with controls in both modes) stands in for its own frame only, so a camera frame is never kept for a copy that may
+    # not come (openpilot disengaged while the panda still allows controls)
+    self._engage()
+    cam, _ = self._cluster(1)
+    self.assertTrue(self._tx(cluster_copy(cam, **self.ENGAGED_EDIT)))
+    cam, fwd = self._cluster(2)
+    self.assertFalse(fwd)                              # blocked by the changed copy
+    self.assertTrue(self._tx(cluster_copy(cam)))       # its copy, unchanged
+    for counter in (3, 4):
+      cam, fwd = self._cluster(counter, {"ALERTS_1": 11} if counter == 3 else None)
+      self.assertTrue(fwd, counter)                    # the one-frame warning reaches the cluster in the camera's frame
+      self.assertTrue(self._tx(cluster_copy(cam)), counter)
+
   def test_cluster_late_copy(self):
     # openpilot a frame late: the camera's next frame is forwarded, the late copy refused, the next copy restarts
     self._engage()
@@ -1335,7 +1350,7 @@ class TestHyundaiCanfdAngleSteeringLong(hyundai_common.HyundaiLongitudinalBase, 
 
   def test_cluster_standby_grace_after_main_off(self):
     # standby (gray, openpilot's set speed) needs the camera's MAIN: a blocked frame's copy may still show it once after MAIN
-    # goes off; a copy accepted with MAIN off leaves no standby grace for the blocked frame after it
+    # goes off; a copy accepted with MAIN off is the camera's frame unchanged, so it blocks nothing and leaves no grace
     camera = {"SETSPEED": 0, "SETSPEED_HUD": 0}
     cam, _ = self._cluster(1, camera)
     self.assertTrue(self._tx(cluster_copy(cam, setspeed=1, hud=1, speed=40)))
@@ -1349,8 +1364,8 @@ class TestHyundaiCanfdAngleSteeringLong(hyundai_common.HyundaiLongitudinalBase, 
     self.assertFalse(self._tx(cluster_copy(cam, setspeed=1, hud=1, speed=40)))
     self.assertTrue(self._tx(cluster_copy(cam)))                                # MAIN off: the camera's own
     cam, fwd = self._cluster(4, camera)
-    self.assertFalse(fwd)
-    self.assertFalse(self._tx(cluster_copy(cam, setspeed=1, hud=1, speed=40)))  # no grace: accepted with MAIN off
+    self.assertTrue(fwd)                                                        # an unchanged copy blocks nothing
+    self.assertFalse(self._tx(cluster_copy(cam, setspeed=1, hud=1, speed=40)))  # no grace: not blocked
     self.assertFalse(self._tx(cluster_copy(cam, speed=40)))
     self.assertTrue(self._tx(cluster_copy(cam)))
 
@@ -1367,9 +1382,9 @@ class TestHyundaiCanfdAngleSteeringLong(hyundai_common.HyundaiLongitudinalBase, 
     self.assertFalse(self._tx(cluster_copy(cam, setspeed=3)))
     self.assertFalse(self._tx(cluster_copy(cam, lfa=2)))
     self.assertTrue(self._tx(cluster_copy(cam)))
-    # that copy was accepted with controls off: the blocked frame after it gets no engaged grace either
+    # that copy was the camera's frame unchanged: it blocks nothing, the next frame reaches the cluster, no grace either
     cam, fwd = self._cluster(4)
-    self.assertFalse(fwd)
+    self.assertTrue(fwd)
     self.assertFalse(self._tx(cluster_copy(cam, setspeed=3)))
     self.assertFalse(self._tx(cluster_copy(cam, lfa=2)))
     self.assertTrue(self._tx(cluster_copy(cam)))

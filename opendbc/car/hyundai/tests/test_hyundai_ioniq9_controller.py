@@ -364,7 +364,7 @@ class TestIoniq9ClusterCopy(unittest.TestCase):
     self.assertFalse(self.loop.CI.CS.is_metric)
     self.assertTrue(stream)
     self.assertEqual({30}, {cluster_fields(d)['speed'] for _, d in stream})
-    self.assertEqual({1}, {cluster_fields(d)['setspeed'] for kind, d in stream if kind == 'copy'})
+    self.assertEqual({1}, {cluster_fields(d)['setspeed'] for _, d in stream})  # gray as the camera's: no copy needed
     stream = self.run_frames(20, set_speed_kph=40 * CV.MPH_TO_KPH)  # a chosen 40 mph shows as 40
     self.assertEqual({40}, {cluster_fields(d)['speed'] for _, d in stream[1:]})
     self.assertEqual([], self.loop.refused)
@@ -463,6 +463,30 @@ class TestIoniq9ClusterCopyStockLong(unittest.TestCase):
     self.assertTrue(self.loop.cluster)
     self.assertEqual(self.loop.cam_cluster[-len(self.loop.cluster):], [d for _, d in self.loop.cluster])
     self.assertTrue(all(kind == 'camera' for kind, _ in self.loop.cluster))
+    self.assertEqual([], self.loop.refused)
+
+  def test_software_disengage_keeps_every_camera_frame(self):
+    # openpilot disengages (cancel) while the stock cruise is still on (ACCMode 1, no brake): the panda still allows controls
+    # for those ticks. A one-frame warning on the second camera frame after must reach the cluster: the copy after the last
+    # changed one is the camera's frame unchanged and blocks nothing, so no camera frame waits for a copy that never comes
+    self.loop.cluster_values = CAMERA_CLUSTER | {"LFA_ICON": 0, "ALERTS_2": 0, "ALERTS_5": 0, "SOUNDS_2": 0}
+    self.loop.engage()
+    self.loop.start_steering()
+    for _ in range(20):
+      self.loop.step(enabled=True, lat_active=True, angle=self.loop.measured(), set_speed_kph=40.)
+    self.assertEqual(('copy', 2), (self.loop.cluster[-1][0], cluster_fields(self.loop.cluster[-1][1])['lfa']))
+    cam_start, start = len(self.loop.cam_cluster), len(self.loop.cluster)
+    for _ in range(10):
+      new = len(self.loop.cam_cluster) - cam_start
+      self.loop.cluster_values["ALERTS_1"] = 11 if new == 1 else 0  # only on the second camera frame from here
+      self.loop.step(cancel=True, set_speed_kph=40.)
+      self.assertTrue(self.loop.lib.get_controls_allowed())  # the stock cruise is still on
+    self.assertEqual(2, len(self.loop.cam_cluster) - cam_start)
+    delivered = {d[2]: d for _, d in self.loop.cluster[start:]}
+    for cam in self.loop.cam_cluster[cam_start:]:
+      self.assertIn(cam[2], delivered)
+      self.assertEqual(cam, delivered[cam[2]])  # the camera's frame, its warning in it
+    self.assertEqual(11, cluster_prompts(self.loop.cam_cluster[-1])['alerts_1'])
     self.assertEqual([], self.loop.refused)
 
   def test_cruise_cancel_shows_the_hands_off_prompt(self):

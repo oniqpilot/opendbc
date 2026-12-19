@@ -421,14 +421,18 @@ static bool hyundai_canfd_spas_request_violation(const CANPacket_t *msg) {
 // are always the camera's.
 // Every other bit is the camera's latest frame, which must be valid (32 bytes, checksum), recent and not yet copied, so a
 // warning, chime or fault reaches the cluster in the copy as in the camera's own frame. The camera's own 0x161 is kept from
-// the car (hyundai_canfd_fwd_hook) only for HYUNDAI_CLUSTER_UNBLOCK_FRAMES camera frame after an accepted copy: when the
-// copies stop or fall a frame behind, the camera's next frame reaches the cluster unchanged. A blocked frame's copy is the
+// the car (hyundai_canfd_fwd_hook) only for HYUNDAI_CLUSTER_UNBLOCK_FRAMES camera frame after an accepted copy that changed
+// its camera frame: when the copies stop or fall a frame behind, the camera's next frame reaches the cluster unchanged. A
+// copy identical to its camera frame blocks nothing (openpilot sends one only for a frame a changed copy blocked), so
+// whether a frame is blocked depends only on what openpilot sent, not on the controls state it cannot see: when openpilot
+// stops changing the frame (disengaged, while the panda may still allow controls), the camera's frames reach the cluster
+// again after the one unchanged copy. A blocked frame's copy is the
 // only version of it the cluster gets (a new warning may be in it), so it may still show the state the last accepted copy was
 // checked under: openpilot built it before it saw a change the panda saw first (the camera's MAIN off, a brake, a cancel).
 // That grace covers one frame only: a copy accepted by it does not block the camera's next frame, and the state it showed
 // is not kept. A copy can follow a camera frame
-// that was forwarded (the first copy, or the first after a lapse): the cluster then gets that counter twice, the camera's
-// frame and the copy, once per restart. The frame is captured by the rx_tx hook, which sees every received frame, not by an
+// that was forwarded (the first changed copy, after unchanged ones or a lapse): the cluster then gets that counter twice, the
+// camera's frame and the copy, once per such start. The frame is captured by the rx_tx hook, which sees every received frame, not by an
 // RX check: a missing or invalid cluster frame must not exit controls. A panda that never calls the rx_tx hook captures
 // nothing, refuses every copy and forwards the camera's frame as before.
 #define HYUNDAI_CLUSTER_ADDR 0x161U
@@ -662,7 +666,12 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *msg) {
                                                                 safety.hyundai_cluster_prev_controls || safety.controls_allowed);
     if (now_ok || grace_ok) {
       safety.hyundai_cluster_cam_copied = true;
-      safety.hyundai_cluster_copy_fresh = now_ok ? HYUNDAI_CLUSTER_UNBLOCK_FRAMES : 0U;
+      // only a copy that changed its camera frame blocks the next one (see the cluster copy above)
+      bool changed = false;
+      for (uint32_t i = 0U; i < HYUNDAI_CLUSTER_LEN; i++) {
+        changed = changed || (msg->data[i] != safety.hyundai_cluster_cam[i]);
+      }
+      safety.hyundai_cluster_copy_fresh = (now_ok && changed) ? HYUNDAI_CLUSTER_UNBLOCK_FRAMES : 0U;
       safety.hyundai_cluster_prev_main = safety.acc_main_on;
       safety.hyundai_cluster_prev_controls = safety.controls_allowed;
     } else {
