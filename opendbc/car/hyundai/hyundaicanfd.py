@@ -90,22 +90,65 @@ CLUSTER_STANDBY = 1  # SETSPEED / SETSPEED_HUD / LFA_ICON GRAY
 CLUSTER_ENGAGED = 3  # SETSPEED / SETSPEED_HUD WHITE
 CLUSTER_LFA_ACTIVE = 2  # LFA_ICON GREEN
 CLUSTER_LFA_ACTIVE_CAMERA = (2, 5)  # LFA_ICON GREEN, CYAN: the camera claims a steering it does not do
+# CCNC_0x161 prompt fields (DBC start bit, length) and the values a copy may hide
+CLUSTER_ALERTS_1 = (128, 6)
+CLUSTER_ALERTS_2 = (134, 5)
+CLUSTER_ALERTS_3 = (139, 5)
+CLUSTER_ALERTS_4 = (144, 8)
+CLUSTER_ALERTS_5 = (152, 5)
+CLUSTER_SOUNDS_4 = (172, 3)
+CLUSTER_HANDS_OFF = (1, 2)  # ALERTS_2 KEEP_HANDS_ON_STEERING_WHEEL, red
+CLUSTER_HANDS_OFF_CHIME = 2  # SOUNDS_4 DOUBLE CHIME
+CLUSTER_SCC_HOLD_PROMPT = 5  # ALERTS_5 USE_SWITCH_OR_PEDAL_TO_ACCELERATE
 
 
-def create_ccnc_copy(CAN, cam_dat: bytes, engaged: bool, main_on: bool, set_speed: float | None, lat_active: bool) -> CanData:
+def _field(dat, field: tuple[int, int]) -> int:
+  start, length = field
+  return (int.from_bytes(dat, "little") >> start) & ((1 << length) - 1)
+
+
+def _set_field(dat: bytearray, field: tuple[int, int], value: int) -> None:
+  start, length = field
+  v = int.from_bytes(dat, "little") & ~(((1 << length) - 1) << start) | (value << start)
+  dat[:] = v.to_bytes(len(dat), "little")
+
+
+def hide_cluster_prompts(dat: bytearray, hands_off: bool, scc_hold: bool) -> None:
+  """In place, the camera's prompts about the LFA and SCC openpilot replaces, as the panda allows (hyundai_canfd.h):
+    - hands_off: ALERTS_2 1/2 (keep hands on the steering wheel) and the double chime SOUNDS_4 2, the chime only in a frame
+      with no other alert (ALERTS_1, 3, 4, 5 0, ALERTS_2 0/1/2) so a collision or any other warning keeps its sound;
+    - scc_hold: ALERTS_5 5 (use the switch or pedal to accelerate), the camera's stalled SCC under openpilot longitudinal.
+  Every other alert and sound stays the camera's."""
+  alerts_2 = _field(dat, CLUSTER_ALERTS_2)
+  only_hands_off = alerts_2 in (0, *CLUSTER_HANDS_OFF) and \
+    all(_field(dat, f) == 0 for f in (CLUSTER_ALERTS_1, CLUSTER_ALERTS_3, CLUSTER_ALERTS_4, CLUSTER_ALERTS_5))
+  if hands_off:
+    if only_hands_off and _field(dat, CLUSTER_SOUNDS_4) == CLUSTER_HANDS_OFF_CHIME:
+      _set_field(dat, CLUSTER_SOUNDS_4, 0)
+    if alerts_2 in CLUSTER_HANDS_OFF:
+      _set_field(dat, CLUSTER_ALERTS_2, 0)
+  if scc_hold and _field(dat, CLUSTER_ALERTS_5) == CLUSTER_SCC_HOLD_PROMPT:
+    _set_field(dat, CLUSTER_ALERTS_5, 0)
+
+
+def create_ccnc_copy(CAN, cam_dat: bytes, engaged: bool, main_on: bool, set_speed: float | None, lat_active: bool, *,
+                     scc_display: bool = True, hide_hands_off: bool = False, hide_scc_hold: bool = False) -> CanData:
   """The camera's CCNC_0x161 (bus 2) to the cluster (bus 0) with openpilot's set speed, its color and the LFA icon.
 
   The ccNC cluster draws them from this frame, which the camera fills from its own SCC and LFA: under openpilot
-  longitudinal it showed the camera's set speed (never below 30) and LFA state. Only SETSPEED_SPEED (byte 25), SETSPEED
-  (byte 26 bits 0-3), SETSPEED_HUD (byte 22 bits 5-7) and LFA_ICON (byte 28 bits 0-2) change; every warning, pop-up and
-  chime, the counter and bit 227 stay the camera's (the panda refuses anything else, hyundai_canfd.h).
-    - engaged: white, openpilot's set speed; MAIN on, not engaged: gray, openpilot's set speed; MAIN off: the camera's;
-    - no set speed (None, unset) or one outside 1..254 keeps the camera's byte. No 30 floor;
-    - LFA: green while openpilot steers; gray while it does not and the camera claims an active LFA (MAIN on); else the camera's.
+  longitudinal it showed the camera's set speed (never below 30) and LFA state, and with stock longitudinal no LFA icon
+  while openpilot steers (the camera's own LFA is idle). Only SETSPEED_SPEED (byte 25), SETSPEED (byte 26 bits 0-3),
+  SETSPEED_HUD (byte 22 bits 5-7), LFA_ICON (byte 28 bits 0-2) and the prompts hide_cluster_prompts may hide change; every
+  other warning, pop-up and chime, the counter and bit 227 stay the camera's (the panda refuses anything else, hyundai_canfd.h).
+    - scc_display (openpilot longitudinal): engaged: white, openpilot's set speed; MAIN on, not engaged: gray, openpilot's
+      set speed; MAIN off: the camera's. No set speed (None, unset) or one outside 1..254 keeps the camera's byte. No 30
+      floor. Without it (stock longitudinal, the camera's SCC is real) set speed and colors stay the camera's;
+    - LFA: green while openpilot steers; with scc_display gray while it does not and the camera claims an active LFA (MAIN
+      on); else the camera's.
   """
   dat = bytearray(cam_dat)
   color = CLUSTER_ENGAGED if engaged else CLUSTER_STANDBY if main_on else None
-  if color is not None:
+  if scc_display and color is not None:
     dat[26] = (dat[26] & 0xF0) | color
     dat[22] = (dat[22] & 0x1F) | (color << 5)
     speed = None if set_speed is None else round(set_speed)
@@ -114,9 +157,10 @@ def create_ccnc_copy(CAN, cam_dat: bytes, engaged: bool, main_on: bool, set_spee
   lfa = dat[28] & 0x7
   if lat_active:
     lfa = CLUSTER_LFA_ACTIVE
-  elif lfa in CLUSTER_LFA_ACTIVE_CAMERA and main_on:
+  elif scc_display and lfa in CLUSTER_LFA_ACTIVE_CAMERA and main_on:
     lfa = CLUSTER_STANDBY
   dat[28] = (dat[28] & 0xF8) | lfa
+  hide_cluster_prompts(dat, hide_hands_off, hide_scc_hold)
   dat[0:2] = hkg_can_fd_checksum(0x161, None, dat).to_bytes(2, "little")
   return CanData(0x161, bytes(dat), CAN.ECAN)
 
@@ -203,13 +247,28 @@ def create_lfahda_cluster(packer, CAN, enabled):
 LFAHDA_CLUSTER_LEN = 16
 
 
-def create_lfahda_cluster_copy(packer, CAN, cam_dat: bytes, long_active: bool, lat_active: bool) -> CanData:
+LFAHDA_HANDS_OFF_POPUPS = (5, 6)  # HDA_InfoPUDis: hands-off pop-up, with sound
+LFAHDA_INFO_PU = (32, 3)  # HDA_InfoPUDis
+LFAHDA_WARNING_SOUND = (49, 2)  # HDA_LFA_WrnSnd: 1 additional warning sound
+LFAHDA_INFO_PU1 = (51, 3)  # HDA_InfoPUDis1
+
+
+def create_lfahda_cluster_copy(packer, CAN, cam_dat: bytes, long_active: bool, lat_active: bool,
+                               hide_hands_off: bool = False) -> CanData:
   """LFAHDA_CLUSTER (0x1E0) from the camera's own frame, which the panda keeps from the car: only HDA_CntrlModSta
   (bits 30-31) 2 while openpilot drives longitudinally and HDA_LFA_SymSta (bits 47-48) 2 while it steers, else 0, as the
   zero frame (create_lfahda_cluster) has them. Every other field is the camera's: HDA_OptUsmSta / LFA_OptUsmSta (the zero
   frame says "not applied") and the camera's pop-ups and their sounds (HDA_InfoPUDis*, HDA_LFA_WrnSnd), which the zero frame
-  cleared. The counter continues the packer's 0x1E0 sequence, so the cluster sees one counter whichever frame is sent."""
+  cleared. The counter continues the packer's 0x1E0 sequence, so the cluster sees one counter whichever frame is sent.
+  hide_hands_off: the camera's hands-off pop-up (HDA_InfoPUDis 5/6) and its warning sound (HDA_LFA_WrnSnd 1, only beside no
+  other pop-up), the 0x1E0 side of the prompts hide_cluster_prompts hides (the panda does not check 0x1E0's content)."""
   dat = bytearray(cam_dat)
+  if hide_hands_off:
+    popup = _field(dat, LFAHDA_INFO_PU)
+    if popup in (0, *LFAHDA_HANDS_OFF_POPUPS) and _field(dat, LFAHDA_INFO_PU1) == 0 and _field(dat, LFAHDA_WARNING_SOUND) == 1:
+      _set_field(dat, LFAHDA_WARNING_SOUND, 0)
+    if popup in LFAHDA_HANDS_OFF_POPUPS:
+      _set_field(dat, LFAHDA_INFO_PU, 0)
   dat[3] = (dat[3] & 0x3F) | ((2 if long_active else 0) << 6)
   sym = 2 if lat_active else 0
   dat[5] = (dat[5] & 0x7F) | ((sym & 1) << 7)

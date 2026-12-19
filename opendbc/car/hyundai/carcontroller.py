@@ -229,29 +229,38 @@ class CarController(CarControllerBase):
       can_sends.append(hyundaicanfd.create_suppress_lfa(self.packer, self.CAN, CS.lfa_block_msg,
                                                         self.CP.flags & HyundaiFlags.CANFD_LKA_STEER_MSG_ALT))
 
-    # the ccNC cluster's set speed, its color and the LFA icon (angle steering with openpilot longitudinal: the panda allows the
-    # copy only then). One copy of each new camera CCNC_0x161, as the MDPS copy: CarState sets cluster_pending, cleared here.
-    # Engaged and steering as the panda sees them this frame (brake, the camera's MAIN), so the panda never refuses the color
-    cluster_copy = self.CP.openpilotLongitudinalControl and self.CP.safetyConfigs[-1].safetyParam & HyundaiSafetyFlags.CANFD_ANGLE_STEERING
+    # the ccNC cluster's set speed, its color and the LFA icon (angle steering: the panda allows the copy only then; with stock
+    # longitudinal only the LFA icon, the camera's SCC display is real). One copy of each new camera CCNC_0x161, as the MDPS
+    # copy: CarState sets cluster_pending, cleared here. Engaged and steering as the panda sees them this frame (brake, the
+    # camera's MAIN), so the panda never refuses the color.
+    # While openpilot steers and its own driver monitoring asks nothing (no steerRequired alert), the copy hides the camera's
+    # hands-off prompt about the LFA it believes it runs; while openpilot longitudinal holds, the camera's stalled SCC prompt
+    cluster_copy = self.CP.safetyConfigs[-1].safetyParam & HyundaiSafetyFlags.CANFD_ANGLE_STEERING
+    op_long = self.CP.openpilotLongitudinalControl
+    main_on = CS.out.cruiseState.available
+    engaged = CC.enabled and main_on and not CS.out.brakePressed
+    steering = self.lat_active_sent and engaged
+    hide_hands_off = steering and hud_control.visualAlert != VisualAlert.steerRequired
     if self.angle_control and cluster_copy and CS.cluster_pending:
       CS.cluster_pending = False
       if len(CS.cluster_dat) == hyundaicanfd.CLUSTER_LEN:
-        main_on = CS.out.cruiseState.available
-        engaged = CC.enabled and main_on and not CS.out.brakePressed
         # unset (vCruiseCluster 255 km/h) is decided in km/h: in mph the sentinel would read as a 158 set speed
         set_speed = None if round(hud_control.setSpeed * CV.MS_TO_KPH) >= V_CRUISE_UNSET_KPH else set_speed_in_units
         # green only beside engaged: the steering this frame's LFA_ALT asked for under the state this frame's CAN shows
-        can_sends.append(hyundaicanfd.create_ccnc_copy(self.CAN, CS.cluster_dat, engaged, main_on, set_speed,
-                                                       self.lat_active_sent and engaged))
+        can_sends.append(hyundaicanfd.create_ccnc_copy(self.CAN, CS.cluster_dat, engaged, main_on, set_speed, steering,
+                                                       scc_display=op_long, hide_hands_off=hide_hands_off,
+                                                       hide_scc_hold=op_long and engaged and CC.longActive))
 
-    # LFA and HDA icons
-    if self.angle_control and cluster_copy and CS.lfahda_ts != self.lfahda_ts:
+    # LFA and HDA icons: with openpilot longitudinal the camera's 0x1E0 copy; with stock longitudinal the zero frame (the
+    # camera's own carries its SCC pop-ups, HDA_InfoPUDis 3, which the cluster never showed here)
+    lfahda_copy = self.angle_control and cluster_copy and op_long
+    if lfahda_copy and CS.lfahda_ts != self.lfahda_ts:
       self.lfahda_ts, self.lfahda_frame = CS.lfahda_ts, self.frame
     if self.frame % 5 == 0 and (not lka_steering or lka_steering_long):
-      if self.angle_control and cluster_copy and self.frame - self.lfahda_frame <= LFAHDA_FRESH_FRAMES and \
+      if lfahda_copy and self.frame - self.lfahda_frame <= LFAHDA_FRESH_FRAMES and \
          len(CS.lfahda_dat) == hyundaicanfd.LFAHDA_CLUSTER_LEN:
         can_sends.append(hyundaicanfd.create_lfahda_cluster_copy(self.packer, self.CAN, CS.lfahda_dat, CC.enabled,
-                                                                 self.lat_active_sent))
+                                                                 self.lat_active_sent, hide_hands_off))
       else:
         can_sends.append(hyundaicanfd.create_lfahda_cluster(self.packer, self.CAN, CC.enabled))
 

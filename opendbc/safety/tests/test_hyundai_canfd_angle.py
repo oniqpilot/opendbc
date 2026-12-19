@@ -40,8 +40,16 @@ CLUSTER = 0x161
 CLUSTER_LEN = 32
 CLUSTER_COPY_MAX_AGE_US = 100000
 CLUSTER_PERIOD_US = 50000  # the camera's 0x161, 20 Hz
-# the display fields a copy may change: SETSPEED_HUD (181-183), SETSPEED_SPEED (200-207), SETSPEED (208-211), LFA_ICON (224-226)
-CLUSTER_COPY_BITS = {*range(181, 184), *range(200, 208), *range(208, 212), *range(224, 227)}
+# the display fields a copy may change: SETSPEED_HUD (181-183), SETSPEED_SPEED (200-207), SETSPEED (208-211), LFA_ICON (224-226);
+# the set speed and its colors with openpilot longitudinal only
+CLUSTER_LFA_BITS = set(range(224, 227))
+CLUSTER_COPY_BITS = {*range(181, 184), *range(200, 208), *range(208, 212), *CLUSTER_LFA_BITS}
+# the prompts a copy may hide (0 for the camera's value, with controls): ALERTS_2 (134-138), ALERTS_5 (152-156), SOUNDS_4 (172-174)
+CLUSTER_PROMPT_BITS = {*range(134, 139), *range(152, 157), *range(172, 175)}
+CLUSTER_PROMPT_WIDTH = {"ALERTS_2": 5, "ALERTS_5": 5, "SOUNDS_4": 3}
+# a camera frame with no warning, pop-up or chime
+CLUSTER_QUIET = {"ALERTS_1": 0, "ALERTS_2": 0, "ALERTS_3": 0, "ALERTS_4": 0, "ALERTS_5": 0, "SOUNDS_1": 0, "SOUNDS_2": 0,
+                 "SOUNDS_3": 0, "SOUNDS_4": 0}
 
 
 def cluster_frame(counter: int, values: dict[str, int] | None = None) -> bytes:
@@ -101,7 +109,8 @@ class TestHyundaiCanfdAngleSteeringBase(hyundai_common.HyundaiButtonBase, common
   SAFETY_MODEL = CarParams.SafetyModel.hyundaiCanfd
   SAFETY_PARAM = HyundaiSafetyFlags.EV_GAS | HyundaiSafetyFlags.CAMERA_SCC | ANGLE_STEERING
 
-  TX_MSGS = [[0x12A, 0], [0x1A0, 0], [0x1CF, 2], [0x1E0, 0], [0xCB, 0], [0xEA, 2]]  # no ADRV_0x160: the camera's FCA passes
+  # no ADRV_0x160: the camera's FCA passes. CCNC_0x161: the cluster display copy
+  TX_MSGS = [[0x12A, 0], [0x1A0, 0], [0x1CF, 2], [0x1E0, 0], [0xCB, 0], [0xEA, 2], [CLUSTER, 0]]
   RELAY_MALFUNCTION_ADDRS = {0: (0x12A, 0x1E0, 0xCB)}  # LFA, LFAHDA_CLUSTER, LFA_ALT
   FWD_BLACKLISTED_ADDRS = {0: [0xEA], 2: [0x12A, 0x1E0, 0xCB]}  # 0xEA: real MDPS never reaches the camera in angle mode
 
@@ -585,6 +594,205 @@ class TestHyundaiCanfdAngleSteeringBase(hyundai_common.HyundaiButtonBase, common
     self.assertFalse(self._tx(self._copy(real, 1)))  # the expired request 1 must not be revived by this frame
     self.assertTrue(self._tx(self._copy(real, 2)))   # only the new request is eligible
 
+  # *** cluster display copy (CCNC_0x161 on bus 0), both longitudinal modes ***
+  # The ccNC cluster draws the set speed, its color and the LFA icon from the camera's 0x161, which also carries every OEM
+  # warning and chime. openpilot sends one copy of each camera frame; the camera's own frame is kept from the cluster for one
+  # camera frame per accepted copy. ENGAGED_EDIT: a display edit the mode allows with controls
+
+  def _cluster(self, counter, values=None, step=True):
+    # the camera's next 0x161, one camera period later; returns (bytes, forwarded)
+    if step:
+      self.safety.set_timer(self.safety.microsecond_timer_get() + CLUSTER_PERIOD_US)
+    cam = cluster_frame(counter, values)
+    return cam, deliver_cluster(self.safety, cam)
+
+  def _longitudinal(self) -> bool:
+    return bool(self.SAFETY_PARAM & HyundaiSafetyFlags.LONG)
+
+  def _prompt_hidden_ok(self, field: str, camera: dict[str, int], controls: bool) -> bool:
+    """may the copy show 0 where the camera's frame (all fields given in camera) shows camera[field]"""
+    value = camera[field]
+    if not controls or value == 0:
+      return value == 0
+    if field == "ALERTS_2":
+      return value in (1, 2)
+    if field == "ALERTS_5":
+      return value == 5 and self._longitudinal()
+    # SOUNDS_4: the hands-off chime only in a frame with no other alert
+    return value == 2 and camera["ALERTS_2"] in (0, 1, 2) and all(camera[f] == 0 for f in ("ALERTS_1", "ALERTS_3", "ALERTS_4",
+                                                                                           "ALERTS_5"))
+
+  def test_cluster_prompts_every_value(self):
+    # each prompt field, every camera value against every copy value: the copy shows the camera's value, or 0 where it may hide
+    # it (ALERTS_2 1/2 and SOUNDS_4 2 with controls; ALERTS_5 5 with controls and openpilot longitudinal); never another value
+    counter = 0
+    for controls in (False, True):
+      self._reset_safety_hooks()
+      if controls:
+        self._engage()
+      for field, width in CLUSTER_PROMPT_WIDTH.items():
+        for cam_value in range(2 ** width):
+          camera = {**CLUSTER_QUIET, field: cam_value}
+          for value in range(2 ** width):
+            counter = (counter + 1) % 256
+            cam, _ = self._cluster(counter, camera)
+            allowed = value == cam_value or (value == 0 and self._prompt_hidden_ok(field, camera, controls))
+            edited = cluster_frame(counter, {**camera, field: value})
+            self.assertEqual(allowed, self._tx(cluster_copy(edited)), (controls, field, cam_value, value))
+
+  def test_cluster_take_control_never_hidden(self):
+    # every ALERTS_2 outside the hands-off pair stays, with controls too: take control (8-10, 21), collision (7, 14), ...
+    self._engage()
+    for value in range(3, 32):
+      cam, _ = self._cluster(value, {**CLUSTER_QUIET, "ALERTS_2": value, "SOUNDS_2": 3})
+      self.assertFalse(self._tx(cluster_copy(cluster_frame(value, {**CLUSTER_QUIET, "SOUNDS_2": 3}))), value)
+      self.assertTrue(self._tx(cluster_copy(cam)), value)
+
+  def test_cluster_chime_kept_beside_another_alert(self):
+    # the double chime is the camera's hands-off chime only in a frame with no other alert: beside a collision warning, any
+    # ALERTS_3 / 4 / 5 or another ALERTS_2 it belongs to that warning and stays
+    self._engage()
+    hands_off = {**CLUSTER_QUIET, "ALERTS_2": 1, "SOUNDS_4": 2}
+    for other, value, hidden in (("ALERTS_1", 11, False), ("ALERTS_1", 1, False), ("ALERTS_3", 26, False),
+                                 ("ALERTS_4", 145, False), ("ALERTS_5", 5, False), ("ALERTS_5", 1, False),
+                                 ("ALERTS_2", 3, False), ("ALERTS_2", 9, False), ("ALERTS_2", 2, True), ("ALERTS_2", 0, True)):
+      camera = {**hands_off, other: value}
+      cam, _ = self._cluster(40, camera)
+      self.assertEqual(hidden, self._tx(cluster_copy(cluster_frame(40, {**camera, "SOUNDS_4": 0}))), (other, value))
+      if not hidden:
+        self.assertTrue(self._tx(cluster_copy(cam)), (other, value))
+
+  def test_cluster_hide_prompts_together(self):
+    # one copy may hide the hands-off text and its chime together, with the display edit; the other sounds stay
+    self._engage()
+    camera = {**CLUSTER_QUIET, "ALERTS_2": 1, "SOUNDS_4": 2}
+    cam, _ = self._cluster(50, camera)
+    hidden = cluster_frame(50, {**camera, "ALERTS_2": 0, "SOUNDS_4": 0})
+    self.assertTrue(self._tx(cluster_copy(hidden, **self.ENGAGED_EDIT)))
+    for sound in ("SOUNDS_1", "SOUNDS_2", "SOUNDS_3"):
+      camera = {**CLUSTER_QUIET, "ALERTS_2": 1, sound: 3}
+      cam, _ = self._cluster(51, camera)
+      self.assertFalse(self._tx(cluster_copy(cluster_frame(51, {**camera, "ALERTS_2": 0, sound: 0}))), sound)
+      self.assertTrue(self._tx(cluster_copy(cluster_frame(51, {**camera, "ALERTS_2": 0}))), sound)
+    # the busy frame: the hands-off text may go, the departure prompt with openpilot longitudinal only, the chime never (ALERTS_1)
+    cam, _ = self._cluster(52)
+    self.assertTrue(self._tx(cluster_copy(cluster_frame(52, {"ALERTS_2": 0}))))
+    cam, _ = self._cluster(53)
+    self.assertEqual(self._longitudinal(), self._tx(cluster_copy(cluster_frame(53, {"ALERTS_2": 0, "ALERTS_5": 0}))))
+    cam, _ = self._cluster(54)
+    self.assertFalse(self._tx(cluster_copy(cluster_frame(54, {"SOUNDS_4": 0}))))
+
+  def test_cluster_prompts_need_controls(self):
+    # without controls every prompt is the camera's
+    self.safety.set_controls_allowed(False)
+    camera = {**CLUSTER_QUIET, "ALERTS_2": 1, "SOUNDS_4": 2}
+    for field in ("ALERTS_2", "SOUNDS_4"):
+      cam, _ = self._cluster(60, camera)
+      self.assertFalse(self._tx(cluster_copy(cluster_frame(60, {**camera, field: 0}))), field)
+      self.assertTrue(self._tx(cluster_copy(cam)), field)
+
+  def test_cluster_copy_counter_and_checksum(self):
+    self._engage()
+    cam, _ = self._cluster(77)
+    for counter in range(256):
+      if counter != 77:
+        self.assertFalse(self._tx(cluster_copy(cam, counter=counter, **self.ENGAGED_EDIT)), counter)
+    self.assertFalse(self._tx(cluster_copy(cam, checksum=False, **self.ENGAGED_EDIT)))
+    self.assertTrue(self._tx(cluster_copy(cam, **self.ENGAGED_EDIT)))
+
+  def test_cluster_counter_rollover(self):
+    self._engage()
+    for counter in (253, 254, 255, 0, 1, 2):
+      cam, _ = self._cluster(counter)
+      self.assertTrue(self._tx(cluster_copy(cam, **self.ENGAGED_EDIT)), counter)
+
+  def test_cluster_one_copy_per_frame(self):
+    # a duplicate copy is refused; so is a late copy of a frame the camera has since replaced
+    self._engage()
+    old, _ = self._cluster(1)
+    self.assertTrue(self._tx(cluster_copy(old, **self.ENGAGED_EDIT)))
+    self.assertFalse(self._tx(cluster_copy(old, **self.ENGAGED_EDIT)))  # duplicate
+    self.assertFalse(self._tx(cluster_copy(old)))                       # nor an unmodified one
+    new, fwd = self._cluster(2)
+    self.assertFalse(fwd)
+    self.assertFalse(self._tx(cluster_copy(old, **self.ENGAGED_EDIT)))  # the replaced frame
+    self.assertTrue(self._tx(cluster_copy(new, **self.ENGAGED_EDIT)))
+
+  def test_cluster_copy_needs_a_valid_camera_frame(self):
+    self._engage()
+    edit = self.ENGAGED_EDIT
+    self.assertFalse(self._tx(cluster_copy(cluster_frame(5), **edit)))  # none seen yet
+    good, _ = self._cluster(5)
+    bad = bytearray(cluster_frame(6))
+    bad[0] ^= 0xFF
+    deliver_cluster(self.safety, bytes(bad))
+    self.assertFalse(self._tx(cluster_copy(good, **edit)))  # the bad-checksum frame replaced it: nothing to copy
+    self.assertFalse(self._tx(cluster_copy(bytes(bad), **edit)))
+    # wrong length: a 24-byte frame with its own valid checksum, and a copy of it padded with zeros to 32
+    short = bytearray(cluster_frame(7)[:24])
+    short[0:2] = hkg_can_fd_checksum(CLUSTER, None, short).to_bytes(2, "little")
+    deliver_cluster(self.safety, bytes(short))
+    self.assertFalse(self._tx(cluster_copy(bytes(short) + bytes(8), **edit)))
+    self.assertFalse(self._tx(cluster_copy(cluster_frame(7), **edit)))
+    cam, _ = self._cluster(8)
+    self.assertTrue(self._tx(cluster_copy(cam, **edit)))
+    # only the camera's bus: a 0x161 on bus 0 or 1 is never copied, and our copy goes on bus 0 only
+    for bus in (0, 1):
+      deliver_cluster(self.safety, cluster_frame(9), bus=bus)
+      self.assertFalse(self._tx(cluster_copy(cluster_frame(9), **edit)), bus)
+    cam, _ = self._cluster(10)
+    for bus in (1, 2, 3):
+      self.assertFalse(self._tx(cluster_copy(cam, bus=bus, **edit)), bus)
+
+  def test_cluster_forwarding(self):
+    # the camera's own frame is blocked only for the one frame after an accepted copy: a stalled or crashed openpilot loses
+    # the cluster one frame, then the camera's frames pass unchanged
+    self._engage()
+    cam, fwd = self._cluster(1)
+    self.assertTrue(fwd)                                        # nothing copied yet
+    for counter in range(2, 8):
+      self.assertTrue(self._tx(cluster_copy(cam, **self.ENGAGED_EDIT)))
+      cam, fwd = self._cluster(counter)
+      self.assertFalse(fwd, counter)                            # the copy stands in for it
+    for counter in range(8, 14):                                # openpilot stops copying
+      cam, fwd = self._cluster(counter)
+      self.assertTrue(fwd, counter)
+    # copies resume: the first follows a forwarded frame (that counter reaches the cluster twice, once), then blocking
+    self.assertTrue(self._tx(cluster_copy(cam, **self.ENGAGED_EDIT)))
+    cam, fwd = self._cluster(14)
+    self.assertFalse(fwd)
+
+  def test_cluster_late_copy(self):
+    # openpilot a frame late: the camera's next frame is forwarded, the late copy refused, the next copy restarts
+    self._engage()
+    first, _ = self._cluster(1)
+    self.assertTrue(self._tx(cluster_copy(first, **self.ENGAGED_EDIT)))
+    late, fwd = self._cluster(2)
+    self.assertFalse(fwd)                                       # blocked: its copy is expected
+    nxt, fwd = self._cluster(3)
+    self.assertTrue(fwd)                                        # no copy came: forwarded
+    self.assertFalse(self._tx(cluster_copy(late, **self.ENGAGED_EDIT)))  # the late copy: refused
+    self.assertTrue(self._tx(cluster_copy(nxt, **self.ENGAGED_EDIT)))
+    _, fwd = self._cluster(4)
+    self.assertFalse(fwd)
+
+  def test_cluster_refused_copy_does_not_block(self):
+    # only an accepted copy keeps the camera's frame from the cluster: a refused one (collision warning edited) never does
+    self._engage()
+    cam, _ = self._cluster(1)
+    for counter in range(2, 6):
+      self.assertFalse(self._tx(cluster_copy(cluster_frame(counter - 1, {"ALERTS_1": 0}), **self.ENGAGED_EDIT)))
+      cam, fwd = self._cluster(counter)
+      self.assertTrue(fwd, counter)
+
+  def test_cluster_copy_reset_by_init(self):
+    self._engage()
+    cam, _ = self._cluster(1)
+    self.assertTrue(self._tx(cluster_copy(cam, **self.ENGAGED_EDIT)))
+    self._reset_safety_hooks()
+    self.assertEqual(0, self.safety.safety_fwd_hook(2, CLUSTER))  # forwarded again
+    self.assertFalse(self._tx(cluster_copy(cam)))                 # nothing captured since init
+
 
 def deliver_cluster(safety, dat: bytes, bus: int = 2) -> bool:
   """a CCNC_0x161 arrives as the panda's RX interrupt sees it (fwd hook, RX hook, rx_tx hook): True if it is forwarded"""
@@ -596,17 +804,56 @@ def deliver_cluster(safety, dat: bytes, bus: int = 2) -> bool:
 
 
 class TestHyundaiCanfdAngleSteeringStockLongBase(TestHyundaiCanfdAngleSteeringBase):
-  # without openpilot longitudinal the cluster is the camera's: no copy on any bus, the camera's 0x161 always forwarded
-  def test_cluster_copy_refused(self):
-    for controls_allowed in (False, True):
-      self._reset_safety_hooks()
-      self.safety.set_controls_allowed(controls_allowed)
-      for counter in range(3):
-        cam = cluster_frame(counter)
-        self.assertTrue(deliver_cluster(self.safety, cam))
-        for bus in range(4):
-          self.assertFalse(self._tx(cluster_copy(cam, bus=bus)), (controls_allowed, bus))
-          self.assertFalse(self._tx(cluster_copy(cam, setspeed=3, lfa=2, bus=bus)), (controls_allowed, bus))
+  # stock longitudinal: the camera's SCC is real, so the copy keeps its set speed and colors; only LFA_ICON (green while
+  # openpilot steers) and the hidden prompts may differ
+  ENGAGED_EDIT = {"lfa": 2}
+
+  def _engage(self):
+    self.safety.set_controls_allowed(True)
+
+  def test_cluster_copy_stock_long(self):
+    # LFA green with controls; the camera's frame after an accepted copy is blocked, the copy stands in for it
+    self._engage()
+    cam, fwd = self._cluster(10, {"LFA_ICON": 0})
+    self.assertTrue(fwd)
+    self.assertTrue(self._tx(cluster_copy(cam, lfa=2)))
+    cam, fwd = self._cluster(11, {"LFA_ICON": 0})
+    self.assertFalse(fwd)
+    self.assertTrue(self._tx(cluster_copy(cam, lfa=2)))
+    self.assertEqual(0, self.safety.safety_fwd_hook(2, 0x160))
+    self.assertEqual(2, self.safety.safety_fwd_hook(0, CLUSTER))
+
+  def test_cluster_stock_long_keeps_the_scc_display(self):
+    # set speed, SETSPEED and SETSPEED_HUD are the camera's whatever the state; LFA_ICON the camera's or 2 with controls (no
+    # standby gray: the camera's MAIN is not the panda's gate here)
+    camera = {"SETSPEED": 3, "SETSPEED_HUD": 3, "SETSPEED_SPEED": 30, "LFA_ICON": 0}
+    for controls in (False, True):
+      self.safety.set_controls_allowed(controls)
+      for field, values in (("setspeed", range(16)), ("hud", range(8)), ("speed", (0, 8, 25, 29, 31, 145, 254, 255)),
+                            ("lfa", range(8))):
+        for value in values:
+          cam, _ = self._cluster(30, camera)
+          own = {"setspeed": 3, "hud": 3, "speed": 30, "lfa": 0}[field]
+          allowed = value == own or (field == "lfa" and value == 2 and controls)
+          self.assertEqual(allowed, self._tx(cluster_copy(cam, **{field: value})), (controls, field, value))
+
+  def test_cluster_copy_every_bit_stock_long(self):
+    # every bit outside LFA_ICON and the hideable prompts is the camera's, the set speed group included
+    self._engage()
+    for bit in range(16, CLUSTER_LEN * 8):
+      if bit in CLUSTER_LFA_BITS or bit in CLUSTER_PROMPT_BITS:
+        continue
+      cam, _ = self._cluster(10)
+      self.assertFalse(self._tx(cluster_copy(cam, lfa=2, flip_bit=bit)), f"{bit=}")
+      self.assertTrue(self._tx(cluster_copy(cam, lfa=2)), f"{bit=}")
+
+  def test_cluster_engaged_lfa_ends_with_controls(self):
+    self._engage()
+    cam, _ = self._cluster(1, {"LFA_ICON": 0})
+    self.safety.set_controls_allowed(False)
+    self.assertFalse(self._tx(cluster_copy(cam, lfa=2)))
+    self.assertFalse(self._tx(cluster_copy(cam, lfa=1)))
+    self.assertTrue(self._tx(cluster_copy(cam)))
 
 
 class TestHyundaiCanfdAngleSteering(TestHyundaiCanfdAngleSteeringStockLongBase):
@@ -619,7 +866,7 @@ CAMERA_SCC_PERIOD_US = 20000  # the camera's SCC_CONTROL, 50 Hz
 class TestHyundaiCanfdAngleSteeringLong(hyundai_common.HyundaiLongitudinalBase, TestHyundaiCanfdAngleSteeringBase):
 
   SAFETY_PARAM = HyundaiSafetyFlags.EV_GAS | HyundaiSafetyFlags.CAMERA_SCC | HyundaiSafetyFlags.LONG | ANGLE_STEERING
-  TX_MSGS = TestHyundaiCanfdAngleSteeringBase.TX_MSGS + [[CLUSTER, 0]]  # the cluster display copy (CCNC_0x161)
+  TX_MSGS = TestHyundaiCanfdAngleSteeringBase.TX_MSGS
 
   RELAY_MALFUNCTION_ADDRS = {0: (0x12A, 0x1E0, 0x1A0, 0xCB)}
   FWD_BLACKLISTED_ADDRS = {0: [0xEA], 2: [0x12A, 0x1E0, 0x1A0, 0xCB]}  # 0xEA: real MDPS never reaches the camera
@@ -899,12 +1146,7 @@ class TestHyundaiCanfdAngleSteeringLong(hyundai_common.HyundaiLongitudinalBase, 
   # warning and chime. openpilot sends one copy of each camera frame with only SETSPEED_SPEED, SETSPEED / SETSPEED_HUD and
   # LFA_ICON (bits 224-226) its own; the camera's own frame is kept from the cluster for one camera frame per accepted copy.
 
-  def _cluster(self, counter, values=None, step=True):
-    # the camera's next 0x161, one camera period later; returns (bytes, forwarded)
-    if step:
-      self.safety.set_timer(self.safety.microsecond_timer_get() + CLUSTER_PERIOD_US)
-    cam = cluster_frame(counter, values)
-    return cam, deliver_cluster(self.safety, cam)
+  ENGAGED_EDIT = {"setspeed": 3}
 
   def _engage(self):
     self._press_set()
@@ -925,12 +1167,13 @@ class TestHyundaiCanfdAngleSteeringLong(hyundai_common.HyundaiLongitudinalBase, 
     self.assertEqual(2, self.safety.safety_fwd_hook(0, CLUSTER))  # a 0x161 from the car side is not ours to block
 
   def test_cluster_copy_every_bit(self):
-    # every bit outside the display fields is the camera's: the counter, every warning, pop-up and chime, LFA_ICON bit 227
+    # every bit outside the display fields and the hideable prompts is the camera's: the counter, every other warning, pop-up
+    # and chime, LFA_ICON bit 227
     self._engage()
     cam, _ = self._cluster(10)
     self.assertFalse(self._tx(cluster_copy(cam, checksum=False)))
     for bit in range(16, CLUSTER_LEN * 8):
-      if bit in CLUSTER_COPY_BITS:
+      if bit in CLUSTER_COPY_BITS or bit in CLUSTER_PROMPT_BITS:
         continue
       self._reset_safety_hooks()
       self._engage()
@@ -939,9 +1182,10 @@ class TestHyundaiCanfdAngleSteeringLong(hyundai_common.HyundaiLongitudinalBase, 
       self.assertTrue(self._tx(cluster_copy(cam, setspeed=3)), f"{bit=}")  # the same copy unflipped
 
   def test_cluster_copy_keeps_warnings(self):
-    # a copy that clears or invents a warning, pop-up or chime is refused, engaged or not
+    # a copy that clears or invents a warning, pop-up or chime is refused, engaged or not (the hideable prompts:
+    # test_cluster_prompts_every_value; in this busy frame SOUNDS_4 stays, beside ALERTS_1)
     self._engage()
-    for field, value in (("ALERTS_1", 0), ("ALERTS_2", 0), ("ALERTS_3", 0), ("ALERTS_4", 0), ("ALERTS_5", 0), ("SOUNDS_1", 0),
+    for field, value in (("ALERTS_1", 0), ("ALERTS_2", 3), ("ALERTS_3", 0), ("ALERTS_4", 0), ("ALERTS_5", 4), ("SOUNDS_1", 0),
                          ("SOUNDS_2", 0), ("SOUNDS_3", 0), ("SOUNDS_4", 0), ("FCA_ICON", 2), ("BCA_LEFT", 0), ("DAW_ICON", 0),
                          ("LCA_RIGHT_ICON", 0), ("HDA_ICON", 2), ("LKA_ICON", 4), ("MUTE", 1)):
       cam, _ = self._cluster(20)
@@ -989,58 +1233,6 @@ class TestHyundaiCanfdAngleSteeringLong(hyundai_common.HyundaiLongitudinalBase, 
       cam, _ = self._cluster(45, {"SETSPEED": 3})
       self.assertTrue(self._tx(cluster_copy(cam, speed=speed)), speed)  # the camera's own white, now with controls
 
-  def test_cluster_copy_counter_and_checksum(self):
-    self._engage()
-    cam, _ = self._cluster(77)
-    for counter in range(256):
-      if counter != 77:
-        self.assertFalse(self._tx(cluster_copy(cam, setspeed=3, counter=counter)), counter)
-    self.assertFalse(self._tx(cluster_copy(cam, setspeed=3, checksum=False)))
-    self.assertTrue(self._tx(cluster_copy(cam, setspeed=3)))
-
-  def test_cluster_counter_rollover(self):
-    self._engage()
-    for counter in (253, 254, 255, 0, 1, 2):
-      cam, _ = self._cluster(counter)
-      self.assertTrue(self._tx(cluster_copy(cam, setspeed=3)), counter)
-
-  def test_cluster_one_copy_per_frame(self):
-    # a duplicate copy is refused; so is a late copy of a frame the camera has since replaced
-    self._engage()
-    old, _ = self._cluster(1)
-    self.assertTrue(self._tx(cluster_copy(old, setspeed=3)))
-    self.assertFalse(self._tx(cluster_copy(old, setspeed=3)))  # duplicate
-    self.assertFalse(self._tx(cluster_copy(old)))              # nor an unmodified one
-    new, fwd = self._cluster(2)
-    self.assertFalse(fwd)
-    self.assertFalse(self._tx(cluster_copy(old, setspeed=3)))  # the replaced frame
-    self.assertTrue(self._tx(cluster_copy(new, setspeed=3)))
-
-  def test_cluster_copy_needs_a_valid_camera_frame(self):
-    self._engage()
-    self.assertFalse(self._tx(cluster_copy(cluster_frame(5), setspeed=3)))  # none seen yet
-    good, _ = self._cluster(5)
-    bad = bytearray(cluster_frame(6))
-    bad[0] ^= 0xFF
-    deliver_cluster(self.safety, bytes(bad))
-    self.assertFalse(self._tx(cluster_copy(good, setspeed=3)))  # the bad-checksum frame replaced it: nothing to copy
-    self.assertFalse(self._tx(cluster_copy(bytes(bad), setspeed=3)))
-    # wrong length: a 24-byte frame with its own valid checksum, and a copy of it padded with zeros to 32
-    short = bytearray(cluster_frame(7)[:24])
-    short[0:2] = hkg_can_fd_checksum(CLUSTER, None, short).to_bytes(2, "little")
-    deliver_cluster(self.safety, bytes(short))
-    self.assertFalse(self._tx(cluster_copy(bytes(short) + bytes(8), setspeed=3)))
-    self.assertFalse(self._tx(cluster_copy(cluster_frame(7), setspeed=3)))
-    cam, _ = self._cluster(8)
-    self.assertTrue(self._tx(cluster_copy(cam, setspeed=3)))
-    # only the camera's bus: a 0x161 on bus 0 or 1 is never copied, and our copy goes on bus 0 only
-    for bus in (0, 1):
-      deliver_cluster(self.safety, cluster_frame(9), bus=bus)
-      self.assertFalse(self._tx(cluster_copy(cluster_frame(9), setspeed=3)), bus)
-    cam, _ = self._cluster(10)
-    for bus in (1, 2, 3):
-      self.assertFalse(self._tx(cluster_copy(cam, setspeed=3, bus=bus)), bus)
-
   def test_cluster_copy_max_age(self):
     # a copy within CLUSTER_COPY_MAX_AGE_US of its camera frame (the camera silent meanwhile), not later
     for age_us, allowed in ((CLUSTER_COPY_MAX_AGE_US - 1, True), (CLUSTER_COPY_MAX_AGE_US, False)):
@@ -1058,47 +1250,6 @@ class TestHyundaiCanfdAngleSteeringLong(hyundai_common.HyundaiLongitudinalBase, 
     self.safety.safety_tick()
     self.safety.safety_tick()
     self.assertFalse(self._tx(cluster_copy(cam)))
-
-  def test_cluster_forwarding(self):
-    # the camera's own frame is blocked only for the one frame after an accepted copy: a stalled or crashed openpilot loses
-    # the cluster one frame, then the camera's frames pass unchanged
-    self._engage()
-    cam, fwd = self._cluster(1)
-    self.assertTrue(fwd)                                        # nothing copied yet
-    for counter in range(2, 8):
-      self.assertTrue(self._tx(cluster_copy(cam, setspeed=3)))
-      cam, fwd = self._cluster(counter)
-      self.assertFalse(fwd, counter)                            # the copy stands in for it
-    for counter in range(8, 14):                                # openpilot stops copying
-      cam, fwd = self._cluster(counter)
-      self.assertTrue(fwd, counter)
-    # copies resume: the first follows a forwarded frame (that counter reaches the cluster twice, once), then blocking
-    self.assertTrue(self._tx(cluster_copy(cam, setspeed=3)))
-    cam, fwd = self._cluster(14)
-    self.assertFalse(fwd)
-
-  def test_cluster_late_copy(self):
-    # openpilot a frame late: the camera's next frame is forwarded, the late copy refused, the next copy restarts
-    self._engage()
-    first, _ = self._cluster(1)
-    self.assertTrue(self._tx(cluster_copy(first, setspeed=3)))
-    late, fwd = self._cluster(2)
-    self.assertFalse(fwd)                                       # blocked: its copy is expected
-    nxt, fwd = self._cluster(3)
-    self.assertTrue(fwd)                                        # no copy came: forwarded
-    self.assertFalse(self._tx(cluster_copy(late, setspeed=3)))  # the late copy: refused (the camera's frame replaced it)
-    self.assertTrue(self._tx(cluster_copy(nxt, setspeed=3)))
-    _, fwd = self._cluster(4)
-    self.assertFalse(fwd)
-
-  def test_cluster_refused_copy_does_not_block(self):
-    # only an accepted copy keeps the camera's frame from the cluster: a refused one (warning edited) never does
-    self._engage()
-    cam, _ = self._cluster(1)
-    for counter in range(2, 6):
-      self.assertFalse(self._tx(cluster_copy(cluster_frame(counter - 1, {"ALERTS_2": 0}), setspeed=3)))
-      cam, fwd = self._cluster(counter)
-      self.assertTrue(fwd, counter)
 
   def test_cluster_engaged_color_ends_with_controls(self):
     # brake: controls exit at once, and so does the engaged color and the green LFA; standby stays (MAIN still on)
@@ -1138,6 +1289,22 @@ class TestHyundaiCanfdAngleSteeringLong(hyundai_common.HyundaiLongitudinalBase, 
       self.assertFalse(self._tx(cluster_copy(nxt, setspeed=3, hud=3, speed=40, lfa=2)), exit_by)  # no grace again
       self.assertFalse(self._tx(cluster_copy(nxt, lfa=2)), exit_by)
       self.assertTrue(self._tx(cluster_copy(nxt)), exit_by)                                  # the panda's state now
+
+  def test_cluster_hide_grace_after_brake(self):
+    # a blocked frame's copy built before the brake may still hide the hands-off text, for that one frame only
+    self._engage()
+    camera = {**CLUSTER_QUIET, "ALERTS_2": 1}
+    cam, _ = self._cluster(1, camera)
+    self.assertTrue(self._tx(cluster_copy(cluster_frame(1, CLUSTER_QUIET), setspeed=3, lfa=2)))
+    self._rx(self._user_brake_msg(1))
+    self.assertFalse(self.safety.get_controls_allowed())
+    cam, fwd = self._cluster(2, camera)
+    self.assertFalse(fwd)
+    self.assertTrue(self._tx(cluster_copy(cluster_frame(2, CLUSTER_QUIET), setspeed=3, lfa=2)))  # the grace
+    cam, fwd = self._cluster(3, camera)
+    self.assertTrue(fwd)
+    self.assertFalse(self._tx(cluster_copy(cluster_frame(3, CLUSTER_QUIET))))  # no grace again: the warning stays
+    self.assertTrue(self._tx(cluster_copy(cam)))
 
   def test_cluster_standby_grace_after_main_off(self):
     # standby (gray, openpilot's set speed) needs the camera's MAIN: a blocked frame's copy may still show it once after MAIN
@@ -1180,22 +1347,19 @@ class TestHyundaiCanfdAngleSteeringLong(hyundai_common.HyundaiLongitudinalBase, 
     self.assertFalse(self._tx(cluster_copy(cam, lfa=2)))
     self.assertTrue(self._tx(cluster_copy(cam)))
 
-  def test_cluster_copy_reset_by_init(self):
-    self._engage()
-    cam, _ = self._cluster(1)
-    self.assertTrue(self._tx(cluster_copy(cam, setspeed=3)))
-    self._reset_safety_hooks()
-    self.assertEqual(0, self.safety.safety_fwd_hook(2, CLUSTER))  # forwarded again
-    self.assertFalse(self._tx(cluster_copy(cam)))                 # nothing captured since init
-
-  def test_cluster_copy_not_in_stock_long(self):
-    # the same angle mode with stock longitudinal: no copy, the camera's 0x161 always forwarded
+  def test_cluster_copy_in_stock_long(self):
+    # the same angle mode with stock longitudinal: the camera's SCC display stays (no white, no set speed, no departure prompt
+    # hidden), LFA green with controls is the copy's only display edit
+    self.camera_main = None  # stock longitudinal: the camera's SCC_CONTROL is its cruise state, not sent here
     self.safety.set_safety_hooks(CarParams.SafetyModel.hyundaiCanfd, self.SAFETY_PARAM & ~HyundaiSafetyFlags.LONG)
     self.safety.set_controls_allowed(True)
     for counter in range(3):
-      cam, fwd = self._cluster(counter)
-      self.assertTrue(fwd)
+      cam, fwd = self._cluster(counter, {"LFA_ICON": 0})
+      self.assertEqual(counter == 0, fwd)
       self.assertFalse(self._tx(cluster_copy(cam, setspeed=3)))
+      self.assertFalse(self._tx(cluster_copy(cam, speed=40)))
+      self.assertFalse(self._tx(cluster_copy(cluster_frame(counter, {"LFA_ICON": 0, "ALERTS_5": 0}), lfa=2)))
+      self.assertTrue(self._tx(cluster_copy(cluster_frame(counter, {"LFA_ICON": 0, "ALERTS_2": 0}), lfa=2)))
 
   def test_camera_fca_seen_on_the_car_bus_is_not_a_relay_fault(self):
     # the forwarded frame is not relay-checked any more; SCC_CONTROL still is

@@ -1143,7 +1143,7 @@ class SafetyTest(SafetyTestBase):
               tx = list(filter(lambda m: m[0] not in [0x160, ], tx))
 
             # Hyundai CAN-FD's cluster display copy (CCNC_0x161, 32 bytes) shares its address with Subaru pre-global's ES_Distance
-            if attr.startswith('TestHyundaiCanfdAngleSteeringLong') and current_test.startswith('TestSubaruPreglobal'):
+            if attr.startswith('TestHyundaiCanfdAngleSteering') and current_test.startswith('TestSubaruPreglobal'):
               tx = list(filter(lambda m: m[0] not in [0x161, ], tx))
 
             # Volkswagen MQB longitudinal actuating message overlaps with the Subaru lateral actuating message
