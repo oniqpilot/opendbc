@@ -291,6 +291,15 @@ class TestIoniq9ClusterCopy(unittest.TestCase):
             self.assertEqual(0 if a5 == 5 else a5, p['alerts_5'], case)
             self.assertEqual(0 if s4 == 2 and a1 == 0 and a5 == 0 and a2 in (0, 1, 2) else s4, p['sounds_4'], case)
             self.assertEqual(a1, p['alerts_1'], case)
+    # ALERTS_3 or ALERTS_4 as the only other alert: the chime is theirs and stays, the hands-off text still goes
+    for other, value in (("ALERTS_3", 26), ("ALERTS_3", 1), ("ALERTS_4", 145), ("ALERTS_4", 1)):
+      for a2 in (0, 1):
+        self.loop.cluster_values = CAMERA_CLUSTER | {"ALERTS_2": a2, "ALERTS_5": 0, "SOUNDS_2": 0, "SOUNDS_4": 2, other: value}
+        stream = self.run_frames(10, **kw)
+        self.assertEqual('copy', stream[-1][0], (other, value, a2))
+        p, v = cluster_prompts(stream[-1][1]), int.from_bytes(stream[-1][1], 'little')
+        self.assertEqual((0, 2), (p['alerts_2'], p['sounds_4']), (other, value, a2))
+        self.assertEqual(value, v >> 139 & 0x1F if other == "ALERTS_3" else v >> 144 & 0xFF, (other, value, a2))
     self.assertEqual([], self.loop.refused)
 
   def test_set_speeds_below_30(self):
@@ -447,14 +456,38 @@ class TestIoniq9ClusterCopyStockLong(unittest.TestCase):
     for _ in range(10):
       self.loop.step()
 
-  def test_not_engaged_copy_is_the_camera_frame(self):
-    stream = [d for kind, d in self.loop.cluster]
+  def test_not_engaged_no_copy(self):
+    # not engaged: no copy is sent (one would keep the camera's next frame from the cluster), every camera frame reaches it
     for _ in range(50):
       self.loop.step()
-    copies = [d for kind, d in self.loop.cluster if kind == 'copy']
+    self.assertTrue(self.loop.cluster)
+    self.assertEqual(self.loop.cam_cluster[-len(self.loop.cluster):], [d for _, d in self.loop.cluster])
+    self.assertTrue(all(kind == 'camera' for kind, _ in self.loop.cluster))
+    self.assertEqual([], self.loop.refused)
+
+  def test_cruise_cancel_shows_the_hands_off_prompt(self):
+    # the stock cruise is cancelled without a brake: on the frame whose CAN first shows it off, CarControl (a loop old) is still
+    # enabled; the copy of that frame keeps the camera's hands-off text (the panda's grace would accept it hidden), the one copy
+    # after controls end is the camera's frame unchanged, then no copy
+    self.loop.cluster_values = CAMERA_CLUSTER | {"LFA_ICON": 0, "ALERTS_5": 0}
+    self.loop.engage()
+    self.loop.start_steering()
+    kw = dict(enabled=True, lat_active=True, angle=self.loop.measured(), set_speed_kph=40.)
+    for _ in range(20):
+      self.loop.step(**kw)
+    self.assertEqual(0, cluster_prompts(self.loop.cluster[-1][1])['alerts_2'])
+    self.loop.bench.cam_values['SCC_CONTROL']['ACCMode'] = 0
+    start = len(self.loop.cluster)
+    for _ in range(5):  # one camera period: the frame that reaches openpilot with the cruise off
+      self.loop.step(**kw)
+    for _ in range(40):
+      self.loop.step(set_speed_kph=40.)
+    stream = self.loop.cluster[start:]
     by_counter = {d[2]: d for d in self.loop.cam_cluster}
-    self.assertTrue(copies)
-    self.assertTrue(all(d == by_counter[d[2]] for d in copies + stream))
+    self.assertTrue(all(d == by_counter[d[2]] for _, d in stream))
+    self.assertTrue(all(cluster_prompts(d)['alerts_2'] == 1 for _, d in stream))
+    self.assertEqual(['copy'], [kind for kind, _ in stream[:1]])
+    self.assertTrue(all(kind == 'camera' for kind, _ in stream[1:]))
     self.assertEqual([], self.loop.refused)
 
   def test_steering(self):
@@ -590,6 +623,15 @@ class TestIoniq9LfahdaCopy(unittest.TestCase):
       out = self.sent(10, visual_alert=VisualAlert.steerRequired if dm else None, **kw)
       dat = out[-1][2]
       self.assertEqual(expect, (dat[4] & 0x7, (dat[6] >> 1) & 0x3), (popup, sound, dm))
+    # a secondary pop-up (HDA_InfoPUDis1, bits 51-53) beside the hands-off one: only the hands-off pop-up goes, the secondary
+    # pop-up and the warning sound stay
+    for popup1 in (1, 3, 7):
+      self.cam[4] = 5
+      self.cam[6] = (self.cam[6] & 0xC1) | (1 << 1) | (popup1 << 3)
+      self.camera_frame()
+      dat = self.sent(10, **kw)[-1][2]
+      self.assertEqual((0, popup1, 1), (dat[4] & 0x7, (dat[6] >> 3) & 0x7, (dat[6] >> 1) & 0x3), popup1)
+    self.cam[6] &= 0xC7
     # engaged but not steering: hidden as well; disengaged: the camera's pop-up and sound
     self.cam[4] = 5
     self.cam[6] = (self.cam[6] & 0xF9) | (1 << 1)

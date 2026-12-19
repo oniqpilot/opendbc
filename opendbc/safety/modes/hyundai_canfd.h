@@ -409,6 +409,8 @@ static bool hyundai_canfd_spas_request_violation(const CANPacket_t *msg) {
 //   - its checksum. The counter is the camera frame's own.
 // Without openpilot longitudinal the camera's SCC is real: its set speed and colors stay the camera's, and LFA_ICON may only
 // be the camera's or 2 GREEN while controls are allowed (the camera's own LFA is idle while openpilot steers, LFA_ICON 0).
+// There is then nothing to show while controls are not allowed, so a copy is refused then (except a blocked frame's, below):
+// disengaged, no copy blocks the camera's frame and the cluster gets the camera's own frames, as without the copy.
 // In both modes the copy may also hide, while controls are allowed, the camera's prompts about its own LFA and SCC, which
 // openpilot replaces (its driver monitoring, its longitudinal): only 0 in place of the camera's value, never another value:
 //   - ALERTS_2 1 / 2 (keep hands on the steering wheel, red): the camera judges the LFA it believes it runs;
@@ -527,6 +529,8 @@ static bool hyundai_canfd_cluster_copy_violation(const CANPacket_t *msg, bool ma
     violation = violation || ((msg->data[i] & keep[i]) != (cam[i] & keep[i]));
   }
   violation = violation || hyundai_canfd_cluster_prompts_violation(msg->data, cam, controls);
+  // stock longitudinal: only while controls are allowed (see the cluster copy above)
+  violation = violation || (!safety_setup.hyundai_longitudinal && !controls);
 
   // with the stock SCC set speed and colors are masked above (equal to the camera's, so the checks below pass for them),
   // and LFA_ICON has no standby gray: the camera's or green

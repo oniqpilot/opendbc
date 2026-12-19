@@ -636,7 +636,9 @@ class TestHyundaiCanfdAngleSteeringBase(hyundai_common.HyundaiButtonBase, common
           for value in range(2 ** width):
             counter = (counter + 1) % 256
             cam, _ = self._cluster(counter, camera)
-            allowed = value == cam_value or (value == 0 and self._prompt_hidden_ok(field, camera, controls))
+            # with stock longitudinal no copy without controls
+            allowed = (controls or self._longitudinal()) and \
+                      (value == cam_value or (value == 0 and self._prompt_hidden_ok(field, camera, controls)))
             edited = cluster_frame(counter, {**camera, field: value})
             self.assertEqual(allowed, self._tx(cluster_copy(edited)), (controls, field, cam_value, value))
 
@@ -683,13 +685,13 @@ class TestHyundaiCanfdAngleSteeringBase(hyundai_common.HyundaiButtonBase, common
     self.assertFalse(self._tx(cluster_copy(cluster_frame(54, {"SOUNDS_4": 0}))))
 
   def test_cluster_prompts_need_controls(self):
-    # without controls every prompt is the camera's
+    # without controls every prompt is the camera's (with stock longitudinal no copy at all)
     self.safety.set_controls_allowed(False)
     camera = {**CLUSTER_QUIET, "ALERTS_2": 1, "SOUNDS_4": 2}
     for field in ("ALERTS_2", "SOUNDS_4"):
       cam, _ = self._cluster(60, camera)
       self.assertFalse(self._tx(cluster_copy(cluster_frame(60, {**camera, field: 0}))), field)
-      self.assertTrue(self._tx(cluster_copy(cam)), field)
+      self.assertEqual(self._longitudinal(), self._tx(cluster_copy(cam)), field)
 
   def test_cluster_copy_counter_and_checksum(self):
     self._engage()
@@ -834,7 +836,7 @@ class TestHyundaiCanfdAngleSteeringStockLongBase(TestHyundaiCanfdAngleSteeringBa
         for value in values:
           cam, _ = self._cluster(30, camera)
           own = {"setspeed": 3, "hud": 3, "speed": 30, "lfa": 0}[field]
-          allowed = value == own or (field == "lfa" and value == 2 and controls)
+          allowed = controls and (value == own or (field == "lfa" and value == 2))
           self.assertEqual(allowed, self._tx(cluster_copy(cam, **{field: value})), (controls, field, value))
 
   def test_cluster_copy_every_bit_stock_long(self):
@@ -853,7 +855,32 @@ class TestHyundaiCanfdAngleSteeringStockLongBase(TestHyundaiCanfdAngleSteeringBa
     self.safety.set_controls_allowed(False)
     self.assertFalse(self._tx(cluster_copy(cam, lfa=2)))
     self.assertFalse(self._tx(cluster_copy(cam, lfa=1)))
-    self.assertTrue(self._tx(cluster_copy(cam)))
+    self.assertFalse(self._tx(cluster_copy(cam)))  # no copy without controls: the frame was forwarded
+
+  def test_cluster_stock_long_disengaged_never_blocks(self):
+    # without controls no copy, unchanged or not, is accepted, so none blocks the camera's next frame: a late controller can
+    # not drop a one-frame warning (the camera's frames reach the cluster as without the copy)
+    self.safety.set_controls_allowed(False)
+    for counter in range(1, 6):
+      values = {"ALERTS_1": 11} if counter == 3 else {}
+      cam, fwd = self._cluster(counter, values)
+      self.assertTrue(fwd, counter)
+      self.assertFalse(self._tx(cluster_copy(cam)), counter)
+
+  def test_cluster_stock_long_trailing_copy(self):
+    # controls end: the frame the last accepted copy blocked gets one more copy (the grace, unchanged or as checked under
+    # controls); it blocks nothing, the frames after it are the camera's own and no copy is accepted for them
+    self._engage()
+    cam, _ = self._cluster(1, {"LFA_ICON": 0})
+    self.assertTrue(self._tx(cluster_copy(cam, lfa=2)))
+    self.safety.set_controls_allowed(False)
+    cam, fwd = self._cluster(2, {"LFA_ICON": 0, "ALERTS_1": 11})
+    self.assertFalse(fwd)
+    self.assertTrue(self._tx(cluster_copy(cam)))  # the grace: the blocked frame, its warning in the copy
+    for counter in (3, 4):
+      cam, fwd = self._cluster(counter, {"LFA_ICON": 0})
+      self.assertTrue(fwd, counter)
+      self.assertFalse(self._tx(cluster_copy(cam)), counter)
 
 
 class TestHyundaiCanfdAngleSteering(TestHyundaiCanfdAngleSteeringStockLongBase):

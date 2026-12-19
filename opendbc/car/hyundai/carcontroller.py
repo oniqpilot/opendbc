@@ -85,6 +85,7 @@ class CarController(CarControllerBase):
     self.cancel_counter = 0
     self.spas_blink_last = 0
     self.lat_active_sent = False  # angle cars: LFA_ALT requested steering (level 2) this frame
+    self.cluster_copy_sent = False  # the last camera CCNC_0x161 was copied while engaged
     self.lfahda_ts = 0     # the camera's last LFAHDA_CLUSTER seen, and the frame it was new on
     self.lfahda_frame = -LFAHDA_FRESH_FRAMES
 
@@ -239,12 +240,18 @@ class CarController(CarControllerBase):
     cluster_copy = self.CP.safetyConfigs[-1].safetyParam & HyundaiSafetyFlags.CANFD_ANGLE_STEERING
     op_long = self.CP.openpilotLongitudinalControl
     main_on = CS.out.cruiseState.available
-    engaged = CC.enabled and main_on and not CS.out.brakePressed
+    # the stock cruise too, as the steering path checks it (CC is a loop old: a cancel seen first on this frame's CAN)
+    cruise_on = CS.out.cruiseState.enabled or not self.CP.pcmCruise
+    engaged = CC.enabled and main_on and cruise_on and not CS.out.brakePressed
     steering = self.lat_active_sent and engaged
     hide_hands_off = engaged and hud_control.visualAlert != VisualAlert.steerRequired
     if self.angle_control and cluster_copy and CS.cluster_pending:
       CS.cluster_pending = False
-      if len(CS.cluster_dat) == hyundaicanfd.CLUSTER_LEN:
+      # with stock longitudinal a copy only while engaged, and the one after (the panda kept that camera frame from the
+      # cluster for it; it is the camera's frame unchanged): disengaged, the camera's own frames reach the cluster
+      send = op_long or engaged or self.cluster_copy_sent
+      self.cluster_copy_sent = engaged
+      if send and len(CS.cluster_dat) == hyundaicanfd.CLUSTER_LEN:
         # unset (vCruiseCluster 255 km/h) is decided in km/h: in mph the sentinel would read as a 158 set speed
         set_speed = None if round(hud_control.setSpeed * CV.MS_TO_KPH) >= V_CRUISE_UNSET_KPH else set_speed_in_units
         # green only beside engaged: the steering this frame's LFA_ALT asked for under the state this frame's CAN shows
