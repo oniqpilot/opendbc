@@ -7,6 +7,7 @@ from opendbc.car.lateral import apply_driver_steer_torque_limits, apply_steer_an
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.hyundai import hyundaicanfd, hyundaican
 from opendbc.car.hyundai.hyundaicanfd import CanBus
+from opendbc.car.hyundai.smooth_stop import SmoothStop
 from opendbc.car.hyundai.values import HyundaiFlags, HyundaiSafetyFlags, Buttons, CarControllerParams, CAR
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.vehicle_model import VehicleModel
@@ -79,6 +80,7 @@ class CarController(CarControllerBase):
 
     self.accel_last = 0
     self.accel_recovering = True  # angle cars: aReqValue climbs back from 0 (start, re-engage, after gas)
+    self.smooth_stop = SmoothStop()  # oniq: CAN FD openpilot long only; card sets .enabled from OniqSmoothStop (default on)
     self.apply_torque_last = 0
     self.car_fingerprint = CP.carFingerprint
     self.last_button_frame = 0
@@ -305,6 +307,10 @@ class CarController(CarControllerBase):
           # this frame's CAN, as for steering: exactly 0 on the frame the panda stops allowing accel (brake, gas)
           long_enabled = long_enabled and not CS.out.brakePressed
           gas_override = gas_override or CS.out.gasPressed
+        # oniq smooth stop: StopReq waits until the car rests, the request tapers (smooth_stop.py); off: unchanged
+        stopping, accel = self.smooth_stop.update(long_enabled and not gas_override, stopping, accel, self.accel_last,
+                                                  CS.out.vEgo, CS.out.vEgoRaw, CS.out.aEgo, CS.out.standstill,
+                                                  hud_control.visualAlert == VisualAlert.fcw)
         can_sends.append(hyundaicanfd.create_acc_control(self.packer, self.CAN, long_enabled, self.accel_last, accel, stopping, gas_override,
                                                          set_speed_in_units, hud_control))
         if self.angle_control:

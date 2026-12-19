@@ -1,0 +1,335 @@
+"""Smooth stop (smooth_stop.py): the shaper alone against a simple car, then the Ioniq 9 controller with the panda's safety."""
+import math
+import random
+import unittest
+from unittest import mock
+
+from opendbc.car import structs
+from opendbc.car.hyundai import smooth_stop as ss
+from opendbc.car.hyundai.smooth_stop import Phase, SmoothStop
+from opendbc.car.hyundai.tests.test_hyundai_ioniq9_controller import SCC_CONTROL, Loop, scc_accel
+from opendbc.safety.tests.libsafety import libsafety_py
+
+LongCtrlState = structs.CarControl.Actuators.LongControlState
+VisualAlert = structs.CarControl.HUDControl.VisualAlert
+STOP_ACCEL = -2.0  # stock CarParams.stopAccel
+STOCK_RATE = 1.0  # m/s^3, stock longcontrol's stopping ramp
+
+
+class Car:
+  """First-order longitudinal response: aEgo follows the sent request with time constant tau, plus a constant offset
+  (creep or grade) that brakes cannot overcome below zero speed. 50 Hz, as SCC_CONTROL."""
+
+  def __init__(self, v=0.30, a=-0.20, tau=0.3, offset=0.0):
+    self.v, self.a, self.tau, self.offset = v, a, tau, offset
+
+  def step(self, request):
+    self.a += (request + self.offset - self.a) * ss.DT / self.tau
+    self.v = max(0.0, self.v + self.a * ss.DT)
+    if self.v == 0.0:
+      self.a = 0.0
+    return self.v
+
+
+class Stop:
+  """Stock's view of one stop from the first stopping frame: the request ramps toward stopAccel at 1 m/s^3."""
+
+  def __init__(self, shaper, car, accel_entry=-0.25, fcw_at=None, stop_frames=400, learn=True):
+    self.s, self.car = shaper, car
+    if learn:  # the approach before the stop: the shaper sees what the car adds to the request (Car.offset)
+      for _ in range(100):
+        shaper.update(True, False, accel_entry, accel_entry, 0.5, 0.5, accel_entry + car.offset, False, False)
+    self.stock = accel_entry
+    self.last = accel_entry
+    self.fcw_at = fcw_at
+    self.rows = []  # (frame, stop_req, request, speed, phase)
+    for i in range(stop_frames):
+      self.stock = max(STOP_ACCEL, min(self.stock, 0.0) - STOCK_RATE * ss.DT)
+      standstill = self.car.v <= 0.104
+      fcw = fcw_at is not None and i >= fcw_at
+      stop_req, request = self.s.update(True, True, self.stock, self.last, self.car.v, self.car.v, self.car.a, standstill, fcw)
+      self.rows.append((i, stop_req, request, self.car.v, self.s.phase))
+      self.last = request
+      self.car.step(request)
+
+  def first(self, cond):
+    return next((r for r in self.rows if cond(r)), None)
+
+
+class TestShaper(unittest.TestCase):
+  def test_off_is_a_pass_through(self):
+    rng = random.Random(7)
+    s = SmoothStop(enabled=False)
+    for _ in range(5000):
+      args = (rng.random() < 0.95, rng.random() < 0.7, rng.uniform(-3.5, 2.0), rng.uniform(-3.5, 2.0), rng.uniform(0, 3),
+              rng.uniform(0, 3), rng.uniform(-3, 2), rng.random() < 0.3, rng.random() < 0.05)
+      self.assertEqual(s.update(*args), (args[1], args[2]))
+
+  def test_not_stopping_or_inactive_passes_and_resets(self):
+    s = SmoothStop()
+    stop_req, request = s.update(True, True, -0.3, -0.25, 0.3, 0.3, -0.2, False, False)
+    self.assertFalse(stop_req)
+    self.assertAlmostEqual(request, -0.25, delta=max(ss.APPLY_JERK, ss.RELEASE_JERK) * ss.DT + 1e-9)  # from what was sent
+    self.assertEqual(s.phase, Phase.glide)
+    self.assertEqual(s.update(True, False, 0.4, -0.25, 0.3, 0.3, -0.2, False, False), (False, 0.4))
+    self.assertEqual(s.phase, Phase.idle)
+    s.update(True, True, -0.3, -0.25, 0.3, 0.3, -0.2, False, False)
+    self.assertEqual(s.update(False, True, -0.3, -0.25, 0.3, 0.3, -0.2, False, False), (True, -0.3))  # brake / gas / off
+    self.assertEqual(s.phase, Phase.idle)
+
+  def test_glide_then_hold(self):
+    for tau in (0.15, 0.3, 0.5):
+      for v0, a0 in ((0.30, -0.20), (0.29, -0.40), (0.25, -0.12), (0.45, -0.55)):
+        with self.subTest(tau=tau, v0=v0, a0=a0):
+          stop = Stop(SmoothStop(), Car(v=v0, a=a0, tau=tau), accel_entry=a0)
+          handoff = stop.first(lambda r: r[1])
+          self.assertIsNotNone(handoff)
+          self.assertEqual(stop.s.reason, "handoff")
+          glide = [r for r in stop.rows if r[0] < handoff[0]]
+          # StopReq stays off while the car rolls, the request never pushes and moves inside the jerk limits
+          self.assertTrue(all(not r[1] and r[2] <= 0.0 for r in glide))
+          for (_, _, a, *_), (_, _, b, *_) in zip(glide, glide[1:], strict=False):
+            self.assertLessEqual(a - b, ss.APPLY_JERK * ss.DT + 1e-9)
+            self.assertLessEqual(b - a, ss.RELEASE_JERK * ss.DT + 1e-9)
+          # handed over at rest (or one-way settle) with only a light request left
+          self.assertTrue(handoff[3] <= ss.STOP_SPEED or handoff[3] <= ss.SETTLE_SPEED, handoff)
+          self.assertGreater(glide[-1][2], -0.25)
+          # after the hand-over StopReq stays on, the request firms up at the stock rate and reaches stock's
+          after = [r for r in stop.rows if r[0] >= handoff[0]]
+          self.assertTrue(all(r[1] for r in after))
+          delay = int(round(ss.HOLD_DELAY / ss.DT))
+          self.assertTrue(all(r[2] == glide[-1][2] for r in after[:delay - 1]))  # light for HOLD_DELAY, then firm
+          for (_, _, a, *_), (_, _, b, *_) in zip(after, after[1:], strict=False):
+            self.assertLessEqual(a - b, ss.HOLD_JERK * ss.DT + 1e-9)
+          self.assertAlmostEqual(after[-1][2], STOP_ACCEL, places=6)
+
+  def test_rests_on_light_braking(self):
+    # the car's deceleration when it comes to rest: about END_DECEL, where stock's request is past -0.5 and rising.
+    # The car slows 0.12 m/s^2 less than asked (the Ioniq 9 at low speed), which the shaper measured before the stop.
+    for offset in (0.0, 0.07, 0.12, 0.22):
+      with self.subTest(offset=offset):
+        car = Car(v=0.30, a=-0.10, tau=0.3, offset=offset)
+        stop = Stop(SmoothStop(), car, accel_entry=-0.22)
+        self.assertAlmostEqual(stop.s.glide_offset, offset, delta=0.03)  # followed during the glide; the lag biases it a little
+        handoff = stop.first(lambda r: r[1])
+        self.assertLessEqual(handoff[3], ss.STOP_SPEED)  # StopReq only at rest
+        self.assertAlmostEqual(-handoff[2] - offset, ss.END_DECEL, delta=0.04)  # the car rests on about END_DECEL
+    stock = Stop(SmoothStop(enabled=False), Car(v=0.30, a=-0.22, tau=0.3), accel_entry=-0.22)
+    self.assertLess(stock.first(lambda r: r[3] <= 0.02)[2], -0.5)
+
+  def test_offset_default_and_clip(self):
+    s = SmoothStop()
+    self.assertEqual(s.offset(), ss.OFFSET_DEFAULT)
+    for _ in range(200):
+      s.update(True, False, -0.3, -0.3, 0.5, 0.5, 0.2, False, False)  # the car accelerates against a brake request
+    self.assertEqual(s.offset(), ss.OFFSET_MAX)
+    for _ in range(400):
+      s.update(True, False, -0.3, -0.3, 0.5, 0.5, -0.6, False, False)  # brakes more than asked
+    self.assertEqual(s.offset(), 0.0)
+    s.update(False, False, 0.0, 0.0, 0.5, 0.5, -0.6, False, False)  # inactive: forgotten
+    self.assertEqual(s.offset(), ss.OFFSET_DEFAULT)
+    for _ in range(200):
+      s.update(True, False, -0.3, -0.3, 3.0, 3.0, 0.2, False, False)  # outside the low-speed band: not measured
+    self.assertEqual(s.offset(), ss.OFFSET_DEFAULT)
+
+  def test_distance_bound(self):
+    # every entry the shaper accepts stops inside MAX_DISTANCE, or falls back to stock at it
+    for tau in (0.15, 0.3, 0.5, 0.8):
+      for v0 in (0.11, 0.2, 0.3, 0.4, 0.5):
+        for a0 in (-0.0, -0.1, -0.3, -0.6):
+          with self.subTest(tau=tau, v0=v0, a0=a0):
+            s = SmoothStop()
+            stop = Stop(s, Car(v=v0, a=a0, tau=tau), accel_entry=a0)
+            rolled = sum(r[3] * ss.DT for r in stop.rows if not r[1])
+            self.assertLessEqual(rolled, ss.MAX_DISTANCE + 0.5 * ss.DT)
+
+  def test_entry_conditions_keep_the_whole_stop_stock(self):
+    cases = {"entry_speed": (ss.ENTRY_SPEED + 0.01, -0.3, False, False), "strong_request": (0.3, -ss.ENTRY_MAX_DECEL - 0.01, False, False),
+             "positive_request": (0.3, 0.05, False, False), "fcw": (0.3, -0.3, False, True),
+             "already_stopped": (0.09, -0.3, False, False)}
+    for reason, (v, a_last, standstill, fcw) in cases.items():
+      with self.subTest(reason):
+        s = SmoothStop()
+        self.assertEqual(s.update(True, True, -0.7, a_last, v, v, -0.3, standstill, fcw), (True, -0.7))
+        self.assertEqual(s.reason, f"blocked_{reason}")
+        # later frames that would pass stay stock until the stop ends
+        self.assertEqual(s.update(True, True, -0.8, -0.7, 0.2, 0.2, -0.3, False, False), (True, -0.8))
+    s = SmoothStop()
+    s.update(True, True, -0.7, -0.3, 0.3, 0.3, -0.3, True, False)
+    self.assertEqual(s.reason, "blocked_already_stopped")
+
+  def test_entry_speed_uses_the_faster_signal(self):
+    s = SmoothStop()
+    s.update(True, True, -0.3, -0.3, 0.3, ss.ENTRY_SPEED + 0.05, -0.3, False, False)
+    self.assertEqual(s.reason, "blocked_entry_speed")
+
+  def test_fcw_falls_back_at_once_for_the_rest_of_the_stop(self):
+    stop = Stop(SmoothStop(), Car(v=0.3, a=-0.2), accel_entry=-0.2, fcw_at=20)
+    self.assertFalse(stop.rows[19][1])
+    self.assertTrue(stop.rows[20][1])
+    self.assertEqual(stop.s.reason, "fallback_fcw")
+    self.assertTrue(all(r[1] for r in stop.rows[20:]))
+    self.assertAlmostEqual(stop.rows[20][2], max(STOP_ACCEL, -0.2 - 21 * STOCK_RATE * ss.DT))  # stock's request, unshaped
+
+  def test_not_slowing_falls_back(self):
+    # the car keeps rolling (creep the light request does not overcome)
+    stop = Stop(SmoothStop(), Car(v=0.3, a=0.0, offset=0.4), accel_entry=-0.2)
+    self.assertEqual(stop.s.reason, "fallback_not_slowing")
+    fb = stop.first(lambda r: r[1])
+    self.assertLessEqual(fb[0] * ss.DT, ss.STALL_TIME + 0.2)
+
+  def test_speed_rising_falls_back(self):
+    s = SmoothStop()
+    s.update(True, True, -0.3, -0.25, 0.30, 0.30, -0.2, False, False)
+    s.update(True, True, -0.3, -0.25, 0.25, 0.25, -0.2, False, False)
+    self.assertEqual(s.update(True, True, -0.32, -0.25, 0.36, 0.36, -0.2, False, False), (True, -0.32))
+    self.assertEqual(s.reason, "fallback_speed_rising")
+
+  def test_distance_cap_falls_back(self):
+    s = SmoothStop()
+    s.update(True, True, -0.3, -0.25, 0.45, 0.45, -0.3, False, False)
+    out = None
+    for _ in range(int(ss.MAX_DISTANCE / (0.45 * ss.DT)) + 2):
+      out = s.update(True, True, -0.3, -0.25, 0.45, 0.45, -0.3, False, False)  # a car that does not slow at all
+      if s.phase != Phase.glide:
+        break
+    self.assertIn(s.reason, ("fallback_distance", "fallback_not_slowing"))
+    self.assertEqual(out, (True, -0.3))
+
+  def test_timeout_falls_back(self):
+    s = SmoothStop()
+    s.update(True, True, -0.3, -0.25, 0.30, 0.30, -0.2, False, False)
+    for _ in range(int(ss.MAX_TIME / ss.DT) + 2):
+      s.update(True, True, -0.3, -0.25, 0.12, 0.12, -0.2, False, False)  # crawling above the settle band, slowing a little
+    self.assertEqual(s.reason, "fallback_timeout")
+
+  def test_bad_input_falls_back(self):
+    s = SmoothStop()
+    s.update(True, True, -0.3, -0.25, 0.30, 0.30, -0.2, False, False)
+    self.assertEqual(s.update(True, True, -0.3, -0.25, math.nan, 0.30, -0.2, False, False), (True, -0.3))
+    self.assertEqual(s.reason, "fallback_bad_input")
+
+  def test_settle_timer_is_one_way(self):
+    s = SmoothStop()
+    s.update(True, True, -0.3, -0.25, 0.30, 0.30, -0.2, False, False)
+    n = 1
+    s.update(True, True, -0.3, -0.25, 0.09, 0.09, -0.1, False, False)  # first time at the band: timer starts
+    while s.phase == Phase.glide:
+      v = 0.12 if n % 2 else 0.08  # creeping back above the band does not extend the window
+      s.update(True, True, -0.3, -0.25, v, v, -0.05, False, False)
+      n += 1
+    self.assertEqual(s.reason, "handoff")
+    self.assertLessEqual(n * ss.DT, ss.SETTLE_TIME + 2 * ss.DT)
+
+  def test_standstill_flag_starts_the_settle_timer(self):
+    s = SmoothStop()
+    s.update(True, True, -0.3, -0.25, 0.30, 0.30, -0.2, False, False)
+    n = 0
+    while s.phase == Phase.glide:
+      s.update(True, True, -0.3, -0.2, 0.11, 0.11, -0.1, True, False)
+      n += 1
+    self.assertEqual(s.reason, "handoff")
+    self.assertAlmostEqual(n * ss.DT, ss.SETTLE_TIME, delta=ss.DT * 1.5)
+
+  def test_each_stop_is_its_own_episode(self):
+    s = SmoothStop()
+    s.update(True, True, -0.3, -0.25, 0.30, 0.30, -0.2, False, True)  # fcw: this stop stock
+    self.assertEqual(s.phase, Phase.stock)
+    s.update(True, False, 0.5, -0.25, 0.5, 0.5, 0.2, False, False)  # moving off
+    s.update(True, True, -0.3, -0.25, 0.30, 0.30, -0.2, False, False)
+    self.assertEqual(s.phase, Phase.glide)
+
+
+def decode_scc(dat: bytes) -> tuple[int, float]:
+  """SCC_CONTROL (StopReq, aReqValue m/s^2): StopReq 184|1@0 is byte 23 bit 0."""
+  return dat[23] & 1, scc_accel(dat)[0] / 100
+
+
+class TestController(unittest.TestCase):
+  """The Ioniq 9 controller (openpilot long, angle steering) through the panda's safety: what reaches the car."""
+
+  def run_stop(self, enabled, patch_identity=False, brake_at=None, fcw_at=None):
+    loop = Loop(alpha_long=True)
+    loop.set_speed(10.)
+    for _ in range(10):
+      loop.step()
+    loop.engage()
+    loop.CI.CC.smooth_stop.enabled = enabled
+    if patch_identity:
+      loop.CI.CC.smooth_stop.update = lambda active, stopping, accel, *a: (stopping, accel)
+    car = Car(v=0.30, a=-0.22)
+    stock = -0.22
+    out = []
+    for i in range(400 if brake_at is None else brake_at + 5):  # the brake disengages (the panda then refuses engaged frames)
+      stopping = i >= 50
+      if stopping:
+        stock = max(STOP_ACCEL, min(stock, 0.0) - STOCK_RATE * 0.01)
+      loop.set_speed(car.v if stopping else 0.31)
+      brake = brake_at is not None and brake_at <= i < brake_at + 10
+      loop.bench.values['TCS']['DriverBraking'] = int(brake)
+      loop.rx()
+      CC = structs.CarControl()
+      CC.enabled = CC.longActive = True
+      CC.hudControl.setSpeed = 30 / 3.6
+      CC.actuators.accel = stock
+      CC.actuators.longControlState = LongCtrlState.stopping if stopping else LongCtrlState.pid
+      if fcw_at is not None and i >= fcw_at:
+        CC.hudControl.visualAlert = VisualAlert.fcw
+      _, sends = loop.CI.apply(CC.as_reader(), loop.bench.t)
+      for addr, dat, bus in sends:
+        if addr == SCC_CONTROL:
+          allowed = bool(loop.lib.safety_tx_hook(libsafety_py.make_CANPacket(addr, bus, dat)))
+          self.assertTrue(allowed, (i, dat.hex()))
+          out.append((i, bytes(dat)))
+          if stopping and i % 2 == 0:
+            car.step(decode_scc(dat)[1])
+    return out, loop
+
+  def test_off_sends_exactly_what_stock_sends(self):
+    off, _ = self.run_stop(enabled=False)
+    stock, _ = self.run_stop(enabled=True, patch_identity=True)
+    self.assertEqual(off, stock)
+    self.assertTrue(any(decode_scc(d)[0] for _, d in off))  # the stock stop raised StopReq
+
+  def test_on_holds_stopreq_until_rest_and_the_panda_takes_every_frame(self):
+    frames, loop = self.run_stop(enabled=True)
+    on = [(i, *decode_scc(d)) for i, d in frames]
+    first = next(r for r in on if r[1])
+    self.assertGreater(first[0], 50 + 20)  # well after stock's first StopReq frame (50)
+    self.assertEqual(loop.CI.CC.smooth_stop.reason, "handoff")
+    glide = [r for r in on if 50 <= r[0] < first[0]]
+    self.assertTrue(all(-0.3 < a <= 0.0 for _, _, a in glide))
+    self.assertGreater(first[2], -0.2)  # handed over on light braking
+    self.assertLess(on[-1][2], -1.5)  # then firm hold
+
+  def test_driver_brake_sends_zero_on_that_frame(self):
+    frames, loop = self.run_stop(enabled=True, brake_at=90)
+    by = dict(frames)
+    self.assertEqual(decode_scc(by[88])[0], 0)
+    self.assertLess(decode_scc(by[88])[1], 0.0)  # gliding just before
+    self.assertEqual(scc_accel(by[90]), (0, 0))  # exactly zero on the first brake frame
+    self.assertEqual(loop.CI.CC.smooth_stop.phase, Phase.idle)
+
+  def test_fcw_on_the_hud_ends_the_glide_on_the_wire(self):
+    frames, loop = self.run_stop(enabled=True, fcw_at=80)
+    by = dict(frames)
+    self.assertEqual(decode_scc(by[78])[0], 0)
+    self.assertEqual(decode_scc(by[80])[0], 1)
+    self.assertEqual(loop.CI.CC.smooth_stop.reason, "fallback_fcw")
+
+
+class TestSwitch(unittest.TestCase):
+  def test_default_on(self):
+    self.assertTrue(SmoothStop().enabled)
+
+  def test_carcontroller_builds_one(self):
+    loop = Loop(alpha_long=True)
+    self.assertIsInstance(loop.CI.CC.smooth_stop, SmoothStop)
+    with mock.patch.object(loop.CI.CC.smooth_stop, "update", wraps=loop.CI.CC.smooth_stop.update) as up:
+      loop.step()
+      loop.step()
+      self.assertGreaterEqual(up.call_count, 1)
+
+
+if __name__ == "__main__":
+  unittest.main()

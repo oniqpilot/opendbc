@@ -1,0 +1,214 @@
+"""Smooth stop for Hyundai CAN FD openpilot longitudinal (oniq): no StopReq and a light, tapering brake until the car rests.
+
+Stock v1.0 enters LongCtrlState.stopping when the plan says stop below 0.3 m/s. The car controller then raises StopReq
+and longcontrol ramps the request from about -0.2 toward stopAccel (-2.0 m/s^2) at 1 m/s^3, so the car comes to rest
+0.7-1.1 s later with braking still rising. On the Ioniq 9 (12-18 / 12-19 drives, 15 openpilot stops) every one of those
+stops ends with an IMU jerk of 5.8-9.0 m/s^3 at standstill and a residual (end minus post-stop decel) of 0.43-0.62 m/s^2.
+The older Carrot path, StopReq with aReq 0 handed to the ESC, measured the same (12-12: 5.3-9.9, 0.42-0.68), so StopReq
+raised while the car still rolls is the common factor, not the request value alone.
+
+SmoothStop instead, for a stop episode that starts slowly (at most ENTRY_SPEED, with a light request):
+- glide: StopReq stays 0 and the car is asked to decelerate by a(v) = -(END_DECEL + gain * v'), v' the speed
+  RESPONSE_DELAY ahead, gain fixed at entry so the first target is the deceleration already being asked for. Braking
+  moves at most APPLY_JERK up and RELEASE_JERK down per second and is never positive. The car rests on about END_DECEL,
+  as the driver does.
+- the request is that deceleration minus what the car adds on its own: below 1.5 m/s with StopReq 0 the Ioniq 9 slows
+  about 0.12 m/s^2 less than asked (12-18 / 12-19, 15 stops: 0.07-0.22, creep). The shaper measures it (aEgo against
+  the request sent OFFSET_DELAY earlier) on the frames before the stop at 0.2-1.5 m/s and keeps measuring during the
+  glide down to SETTLE_SPEED, so a creep that grows as the car slows is followed (an integral on the deceleration
+  error, time constant OFFSET_TAU, bounded to [0, OFFSET_MAX]).
+- hand-over: when the speed (max of vEgo and vEgoRaw) is at STOP_SPEED, or SETTLE_TIME after it first fell to
+  SETTLE_SPEED or the standstill flag (one-way timer), StopReq goes to 1. The request stays at the glide value for
+  HOLD_DELAY (the wheels report the last centimetres late) and then firms up toward the stock request at HOLD_JERK
+  (stock's own stopping rate): the firm hold comes after the stop, as the driver's (0.9-1.7 s after rest, 12-13).
+- fallback: any rail (planner FCW, speed rising, not slowing, the distance or time cap) raises StopReq at once and
+  passes the stock request through for the rest of the episode. A stop that does not meet the entry conditions is
+  stock from start to end.
+
+Distance bound: the glide may roll at most MAX_DISTANCE from its entry (integrated speed), else it falls back. Stock
+rolls 0.12-0.25 m from the same point (15 stops), so the car stops at most about 0.5 m closer to a lead or a line than
+today (predicted on the recorded stops: median 0.1 m, at most 0.23 m).
+The car layer has no radar distance (controlsd and card do not pass radarState), hence a structural cap.
+
+Off (`enabled` False) returns the inputs unchanged on every frame. The response of the ESC to a small request down to
+rest, and to a StopReq raised at rest, is predicted from the logs and must be confirmed on the car.
+"""
+import math
+from enum import StrEnum
+
+DT = 0.02  # SCC_CONTROL is sent at 50 Hz; update() runs once per sent frame
+
+ENTRY_SPEED = 0.5  # m/s; a stop that starts faster (model shouldStop at speed) keeps stock behaviour throughout
+ENTRY_MAX_DECEL = 0.6  # m/s^2; a stop that starts with more braking than this keeps stock (stock entries: 0.2-0.4)
+END_DECEL = 0.10  # m/s^2 requested at rest; the driver's gentle stops end at 0.07-0.22, stock at 0.3-0.5 rising
+GAIN_MIN = 0.3  # 1/s
+GAIN_MAX = 1.5  # 1/s; entry at 0.3 m/s with 0.55 m/s^2 => (0.55 - 0.10) / 0.3
+APPLY_JERK = 0.3  # m/s^3; most braking added per second during the glide
+RELEASE_JERK = 1.0  # m/s^3; most braking released per second during the glide (felt lurches are 5-10 m/s^3)
+RESPONSE_DELAY = 0.3  # s; aEgo follows aReq about this late at low speed (12-12: median 0.30; 12-18/19 fit: 0.28 + tau 0.15)
+OFFSET_DELAY = 0.28  # s; the request aEgo answers to (12-18/19 fit)
+OFFSET_V_MIN, OFFSET_V_MAX = 0.2, 1.5  # m/s; where the offset is measured before the stop (StopReq 0)
+OFFSET_TAU = 1.0  # s; low-pass of the measured offset
+OFFSET_DEFAULT = 0.10  # m/s^2 until measured (fit median 0.12)
+OFFSET_MAX = 0.25  # m/s^2; the measured offset is clipped to [0, OFFSET_MAX]
+SETTLE_SPEED = 0.10  # m/s; below this (or on the standstill flag) the settle timer runs
+SETTLE_TIME = 1.0  # s, one-way; the car rests 0.2-0.8 s after 0.10 m/s in gentle stops
+STOP_SPEED = 0.05  # m/s; hand over at once
+HOLD_DELAY = 0.5  # s after the hand-over with the glide request kept, then it firms up
+HOLD_JERK = 1.0  # m/s^3; then the request firms up toward stock at stock's stopping rate
+MAX_TIME = 3.0  # s of glide before the settle window, else fallback (predicted glides: 1.2-2.2 s)
+MAX_DISTANCE = 0.60  # m rolled during the glide, else fallback (predicted glides on 39 stops: 0.09-0.45 m)
+STALL_SPEED = 0.10  # m/s (= SETTLE_SPEED: a crawl just above the settle band is caught)
+STALL_DECEL = 0.03  # m/s^2; above STALL_SPEED with aEgo weaker than -STALL_DECEL for STALL_TIME => fallback
+STALL_TIME = 0.5  # s
+SPEED_RISE = 0.10  # m/s above the lowest glide speed => fallback
+
+
+class Phase(StrEnum):
+  idle = "idle"  # not stopping
+  glide = "glide"  # StopReq 0, light tapering request
+  hold = "hold"  # handed over at rest: StopReq 1, request firming up toward stock
+  stock = "stock"  # this episode is stock (entry not met, or a rail fell back)
+
+
+def preview_speed(speed: float, decel: float) -> float:
+  return max(0.0, speed - decel * RESPONSE_DELAY)
+
+
+def glide_gain(speed: float, decel: float) -> float:
+  """Slope of the glide target so that the first target is about the deceleration already being sent."""
+  excess = decel - END_DECEL
+  if excess <= 0.0:
+    return GAIN_MIN
+  return min(GAIN_MAX, max(GAIN_MIN, excess / max(preview_speed(speed, decel), 0.05)))
+
+
+def glide_target(speed: float, gain: float) -> float:
+  """The deceleration the car should have (negative), not yet the request."""
+  v = max(speed, 0.0)
+  return -(END_DECEL + gain * preview_speed(v, END_DECEL + gain * v))
+
+
+class SmoothStop:
+  def __init__(self, enabled: bool = True):
+    self.enabled = enabled
+    self.sent: list[float] = []  # requests sent, oldest first, OFFSET_DELAY long
+    self.offset_est: float | None = None  # aEgo minus the request it answers to, low-passed
+    self.reset()
+
+  def observe(self, active: bool, stopping: bool, accel_last: float, speed: float, a_ego: float):
+    """Every frame: what the car adds to the request at low speed with StopReq 0 (before the stop, and during the glide
+    above SETTLE_SPEED). Cleared when inactive."""
+    if not active or not all(math.isfinite(x) for x in (accel_last, speed, a_ego)):
+      self.sent, self.offset_est = [], None
+      return
+    self.sent.append(accel_last)
+    n = int(round(OFFSET_DELAY / DT))
+    if len(self.sent) <= n:
+      return
+    answered = self.sent.pop(0)
+    gliding = stopping and self.phase == Phase.glide and speed > SETTLE_SPEED and self.settle_time == 0.0
+    if (not stopping and OFFSET_V_MIN <= speed <= OFFSET_V_MAX) or (gliding and speed <= OFFSET_V_MAX):
+      sample = a_ego - answered
+      alpha = DT / (OFFSET_TAU + DT)
+      self.offset_est = sample if self.offset_est is None else self.offset_est + alpha * (sample - self.offset_est)
+
+  def offset(self) -> float:
+    return OFFSET_DEFAULT if self.offset_est is None else min(OFFSET_MAX, max(0.0, self.offset_est))
+
+  def reset(self):
+    self.phase = Phase.idle
+    self.reason = "inactive"
+    self.gain = 0.0
+    self.value = 0.0  # request sent last frame by this shaper (glide or hold)
+    self.glide_time = 0.0
+    self.settle_time = 0.0
+    self.stall_time = 0.0
+    self.distance = 0.0
+    self.min_speed = 0.0
+    self.hold_time = 0.0
+    self.glide_offset = 0.0  # the offset in use (followed during the glide, then kept)
+
+  def _fallback(self, reason: str):
+    self.phase = Phase.stock
+    self.reason = f"fallback_{reason}"
+
+  def _enter(self, speed: float, standstill: bool, accel_last: float, fcw: bool):
+    decel = -accel_last
+    if not self.enabled:
+      reason = "off"
+    elif speed > ENTRY_SPEED:
+      reason = "entry_speed"
+    elif speed <= SETTLE_SPEED or standstill:
+      reason = "already_stopped"
+    elif accel_last > 0.0:
+      reason = "positive_request"
+    elif decel > ENTRY_MAX_DECEL:
+      reason = "strong_request"
+    elif fcw:
+      reason = "fcw"
+    else:
+      reason = None
+    if reason is not None:
+      self.phase, self.reason = Phase.stock, f"blocked_{reason}"
+      return
+    self.phase, self.reason = Phase.glide, "glide"
+    self.glide_offset = self.offset()
+    self.gain = glide_gain(speed, decel - self.glide_offset)  # from the deceleration the car is having
+    self.value = accel_last  # the ramp starts from what the car last received
+    self.min_speed = speed
+
+  def update(self, active: bool, stopping: bool, accel: float, accel_last: float, v_ego: float, v_ego_raw: float,
+             a_ego: float, standstill: bool, fcw: bool) -> tuple[bool, float]:
+    """One SCC_CONTROL frame. Returns (StopReq, request).
+    active: openpilot long is sending a live request this frame (engaged, no brake, no gas override).
+    stopping, accel: what stock would send. accel_last: the request sent on the previous frame."""
+    speed = max(v_ego, v_ego_raw)
+    self.observe(active and self.enabled, stopping, accel_last, speed, a_ego)
+    if not active or not stopping:
+      self.reset()
+      return stopping, accel
+    if not all(math.isfinite(x) for x in (speed, a_ego, accel, accel_last)):
+      if self.phase == Phase.glide:
+        self._fallback("bad_input")
+      elif self.phase == Phase.idle:
+        self.phase, self.reason = Phase.stock, "blocked_bad_input"
+    if self.phase == Phase.idle:
+      self._enter(speed, standstill, accel_last, fcw)
+
+    if self.phase == Phase.glide:
+      self._glide(speed, a_ego, standstill, fcw)
+    if self.phase == Phase.glide:
+      self.glide_offset = self.offset()  # followed during the glide (observe); latched once the settle window opens
+      raw = glide_target(speed, self.gain) - self.glide_offset
+      self.value = min(0.0, max(self.value - APPLY_JERK * DT, min(raw, self.value + RELEASE_JERK * DT)))
+      return False, self.value
+    if self.phase == Phase.hold:
+      self.hold_time += DT
+      if self.hold_time > HOLD_DELAY:
+        self.value = max(accel, self.value - HOLD_JERK * DT)
+      return True, self.value
+    return True, accel
+
+  def _glide(self, speed: float, a_ego: float, standstill: bool, fcw: bool):
+    self.glide_time += DT
+    self.distance += speed * DT
+    self.min_speed = min(self.min_speed, speed)
+    stalled = speed > STALL_SPEED and a_ego > -STALL_DECEL
+    self.stall_time = self.stall_time + DT if stalled else 0.0
+    if fcw:
+      self._fallback("fcw")
+    elif speed > self.min_speed + SPEED_RISE:
+      self._fallback("speed_rising")
+    elif self.stall_time >= STALL_TIME:
+      self._fallback("not_slowing")
+    elif self.distance > MAX_DISTANCE:
+      self._fallback("distance")
+    elif self.settle_time == 0.0 and self.glide_time > MAX_TIME:
+      self._fallback("timeout")
+    if self.phase != Phase.glide:
+      return
+    if self.settle_time > 0.0 or standstill or speed <= SETTLE_SPEED:
+      self.settle_time += DT  # one-way: a creep back above the band does not extend it
+    if speed <= STOP_SPEED or self.settle_time >= SETTLE_TIME:
+      self.phase, self.reason = Phase.hold, "handoff"
