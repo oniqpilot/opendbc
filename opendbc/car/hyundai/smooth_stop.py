@@ -21,9 +21,11 @@ SmoothStop instead, for a stop episode that starts slowly (at most ENTRY_SPEED, 
   SETTLE_SPEED or the standstill flag (one-way timer), StopReq goes to 1. The request stays at the glide value for
   HOLD_DELAY (the wheels report the last centimetres late) and then firms up toward the stock request at HOLD_JERK
   (stock's own stopping rate): the firm hold comes after the stop, as the driver's (0.9-1.7 s after rest, 12-13).
-- fallback: any rail (planner FCW, speed rising, not slowing, the distance or time cap) raises StopReq at once and
-  passes the stock request through for the rest of the episode. A stop that does not meet the entry conditions is
-  stock from start to end.
+- fallback: any rail (planner FCW, the switch turned off, a non-finite input, stock asking for more braking than its
+  own stopping ramp, speed rising, not slowing, the distance or time cap) raises StopReq at once and passes the stock
+  request through for the rest of the episode. FCW, the switch, bad input and the stock jump are checked on every
+  frame of the glide and of the hand-over hold. A stop that does not meet the entry conditions (the current and the
+  last request both light) is stock from start to end.
 
 Distance bound: the glide may roll at most MAX_DISTANCE from its entry (integrated speed), else it falls back. Stock
 rolls 0.12-0.25 m from the same point (15 stops), so the car stops at most about 0.5 m closer to a lead or a line than
@@ -31,7 +33,7 @@ today (predicted on the recorded stops: median 0.1 m, at most 0.23 m).
 The car layer has no radar distance (controlsd and card do not pass radarState), hence a structural cap.
 
 Off (`enabled` False) returns the inputs unchanged on every frame. The response of the ESC to a small request down to
-rest, and to a StopReq raised at rest, is predicted from the logs and must be confirmed on the car.
+rest, and to a StopReq raised at STOP_SPEED (about 0.4 s before rest, unmodelled), is predicted from the logs and must be confirmed on the car.
 """
 import math
 from enum import StrEnum
@@ -62,6 +64,7 @@ STALL_SPEED = 0.10  # m/s (= SETTLE_SPEED: a crawl just above the settle band is
 STALL_DECEL = 0.03  # m/s^2; above STALL_SPEED with aEgo weaker than -STALL_DECEL for STALL_TIME => fallback
 STALL_TIME = 0.5  # s
 SPEED_RISE = 0.10  # m/s above the lowest glide speed => fallback
+STOCK_STEP = 0.10  # m/s^2 per frame; stock's stopping ramp moves 0.02 (1 m/s^3), a bigger drop is a new strong request
 
 
 class Phase(StrEnum):
@@ -113,6 +116,11 @@ class SmoothStop:
       alpha = DT / (OFFSET_TAU + DT)
       self.offset_est = sample if self.offset_est is None else self.offset_est + alpha * (sample - self.offset_est)
 
+  def output(self, accel: float) -> float:
+    """The request actually sent on the last SCC_CONTROL frame, for carOutput: the shaped one while gliding or holding,
+    else the given (stock) request."""
+    return self.value if self.phase in (Phase.glide, Phase.hold) else accel
+
   def offset(self) -> float:
     return OFFSET_DEFAULT if self.offset_est is None else min(OFFSET_MAX, max(0.0, self.offset_est))
 
@@ -128,12 +136,13 @@ class SmoothStop:
     self.min_speed = 0.0
     self.hold_time = 0.0
     self.glide_offset = 0.0  # the offset in use (followed during the glide, then kept)
+    self.stock_last = 0.0  # stock's request last frame
 
   def _fallback(self, reason: str):
     self.phase = Phase.stock
     self.reason = f"fallback_{reason}"
 
-  def _enter(self, speed: float, standstill: bool, accel_last: float, fcw: bool):
+  def _enter(self, speed: float, standstill: bool, accel: float, accel_last: float, fcw: bool):
     decel = -accel_last
     if not self.enabled:
       reason = "off"
@@ -143,7 +152,7 @@ class SmoothStop:
       reason = "already_stopped"
     elif accel_last > 0.0:
       reason = "positive_request"
-    elif decel > ENTRY_MAX_DECEL:
+    elif max(decel, -accel) > ENTRY_MAX_DECEL:  # this frame's stock request too: a strong one goes out as it is
       reason = "strong_request"
     elif fcw:
       reason = "fcw"
@@ -163,21 +172,31 @@ class SmoothStop:
     """One SCC_CONTROL frame. Returns (StopReq, request).
     active: openpilot long is sending a live request this frame (engaged, no brake, no gas override).
     stopping, accel: what stock would send. accel_last: the request sent on the previous frame."""
-    speed = max(v_ego, v_ego_raw)
+    finite = all(math.isfinite(x) for x in (v_ego, v_ego_raw, a_ego, accel, accel_last))  # each one, before max()
+    speed = max(v_ego, v_ego_raw) if finite else math.nan
     self.observe(active and self.enabled, stopping, accel_last, speed, a_ego)
     if not active or not stopping:
       self.reset()
       return stopping, accel
-    if not all(math.isfinite(x) for x in (speed, a_ego, accel, accel_last)):
-      if self.phase == Phase.glide:
+    stock_jump = self.phase in (Phase.glide, Phase.hold) and accel < self.stock_last - STOCK_STEP
+    self.stock_last = accel
+    if self.phase in (Phase.glide, Phase.hold):  # every frame of the glide and of the hold
+      if not finite:
         self._fallback("bad_input")
-      elif self.phase == Phase.idle:
+      elif not self.enabled:
+        self._fallback("off")
+      elif fcw:
+        self._fallback("fcw")
+      elif stock_jump:
+        self._fallback("stock_jump")
+    elif self.phase == Phase.idle:
+      if not finite:
         self.phase, self.reason = Phase.stock, "blocked_bad_input"
-    if self.phase == Phase.idle:
-      self._enter(speed, standstill, accel_last, fcw)
+      else:
+        self._enter(speed, standstill, accel, accel_last, fcw)
 
     if self.phase == Phase.glide:
-      self._glide(speed, a_ego, standstill, fcw)
+      self._glide(speed, a_ego, standstill)
     if self.phase == Phase.glide:
       self.glide_offset = self.offset()  # followed during the glide (observe); latched once the settle window opens
       raw = glide_target(speed, self.gain) - self.glide_offset
@@ -190,15 +209,13 @@ class SmoothStop:
       return True, self.value
     return True, accel
 
-  def _glide(self, speed: float, a_ego: float, standstill: bool, fcw: bool):
+  def _glide(self, speed: float, a_ego: float, standstill: bool):
     self.glide_time += DT
     self.distance += speed * DT
     self.min_speed = min(self.min_speed, speed)
     stalled = speed > STALL_SPEED and a_ego > -STALL_DECEL
     self.stall_time = self.stall_time + DT if stalled else 0.0
-    if fcw:
-      self._fallback("fcw")
-    elif speed > self.min_speed + SPEED_RISE:
+    if speed > self.min_speed + SPEED_RISE:
       self._fallback("speed_rising")
     elif self.stall_time >= STALL_TIME:
       self._fallback("not_slowing")

@@ -164,7 +164,7 @@ class CarController(CarControllerBase):
     new_actuators.torqueOutputCan = apply_torque
     if self.angle_control:
       new_actuators.steeringAngleDeg = self.apply_angle_last
-    new_actuators.accel = accel
+    new_actuators.accel = self.smooth_stop.output(accel)  # oniq: what SCC_CONTROL carries while smooth stop shapes it
 
     self.frame += 1
     return new_actuators, can_sends

@@ -150,10 +150,10 @@ class TestShaper(unittest.TestCase):
     for reason, (v, a_last, standstill, fcw) in cases.items():
       with self.subTest(reason):
         s = SmoothStop()
-        self.assertEqual(s.update(True, True, -0.7, a_last, v, v, -0.3, standstill, fcw), (True, -0.7))
+        self.assertEqual(s.update(True, True, -0.32, a_last, v, v, -0.3, standstill, fcw), (True, -0.32))
         self.assertEqual(s.reason, f"blocked_{reason}")
         # later frames that would pass stay stock until the stop ends
-        self.assertEqual(s.update(True, True, -0.8, -0.7, 0.2, 0.2, -0.3, False, False), (True, -0.8))
+        self.assertEqual(s.update(True, True, -0.34, -0.32, 0.2, 0.2, -0.3, False, False), (True, -0.34))
     s = SmoothStop()
     s.update(True, True, -0.7, -0.3, 0.3, 0.3, -0.3, True, False)
     self.assertEqual(s.reason, "blocked_already_stopped")
@@ -230,6 +230,70 @@ class TestShaper(unittest.TestCase):
       n += 1
     self.assertEqual(s.reason, "handoff")
     self.assertAlmostEqual(n * ss.DT, ss.SETTLE_TIME, delta=ss.DT * 1.5)
+
+  def _glide(self):
+    s = SmoothStop()
+    s.update(True, True, -0.30, -0.25, 0.30, 0.30, -0.2, False, False)
+    s.update(True, True, -0.32, -0.25, 0.29, 0.29, -0.2, False, False)
+    self.assertEqual(s.phase, Phase.glide)
+    return s
+
+  def _hold(self):
+    s = self._glide()
+    s.update(True, True, -0.34, s.value, 0.04, 0.04, -0.1, False, False)
+    self.assertEqual((s.phase, s.reason), (Phase.hold, "handoff"))
+    return s
+
+  def test_a_strong_current_request_passes_unshaped(self):
+    # first stopping frame: the last request was light but stock now asks for -2.0 (immediate hold)
+    s = SmoothStop()
+    self.assertEqual(s.update(True, True, -2.0, -0.25, 0.30, 0.30, -0.2, False, False), (True, -2.0))
+    self.assertEqual(s.reason, "blocked_strong_request")
+    self.assertEqual(s.update(True, True, -2.0, -2.0, 0.28, 0.28, -0.5, False, False), (True, -2.0))
+
+  def test_stock_jump_falls_back_in_glide_and_hold(self):
+    for s in (self._glide(), self._hold()):
+      self.assertEqual(s.update(True, True, -2.0, s.value, 0.03, 0.03, -0.1, False, False), (True, -2.0))
+      self.assertEqual((s.phase, s.reason), (Phase.stock, "fallback_stock_jump"))
+    s = self._glide()  # stock's own ramp is not a jump
+    for k in range(30):
+      s.update(True, True, -0.34 - 0.02 * k, s.value, 0.28, 0.28, -0.2, False, False)
+    self.assertNotEqual(s.reason, "fallback_stock_jump")
+
+  def test_switch_off_falls_back_in_glide_and_hold(self):
+    for s in (self._glide(), self._hold()):
+      s.enabled = False
+      self.assertEqual(s.update(True, True, -0.36, s.value, 0.03, 0.03, -0.1, False, False), (True, -0.36))
+      self.assertEqual(s.reason, "fallback_off")
+      self.assertEqual(s.output(-0.36), -0.36)
+
+  def test_fcw_falls_back_in_the_hold(self):
+    s = self._hold()
+    self.assertEqual(s.update(True, True, -0.36, s.value, 0.0, 0.0, -0.1, True, True), (True, -0.36))
+    self.assertEqual(s.reason, "fallback_fcw")
+
+  def test_nan_raw_speed_falls_back_in_glide_and_hold(self):
+    for s in (self._glide(), self._hold()):
+      self.assertEqual(s.update(True, True, -0.36, s.value, 0.03, math.nan, -0.1, False, False), (True, -0.36))
+      self.assertEqual(s.reason, "fallback_bad_input")
+    s = SmoothStop()
+    self.assertEqual(s.update(True, True, -0.30, -0.25, 0.30, math.nan, -0.2, False, False), (True, -0.30))
+    self.assertEqual(s.reason, "blocked_bad_input")
+    for make in (self._glide, self._hold):  # each input on its own: accel, accel_last, vEgo, vEgoRaw, aEgo
+      for pos in range(2, 7):
+        for bad in (math.nan, math.inf, -math.inf):
+          s = make()
+          args = [True, True, -0.36, s.value, 0.03, 0.03, -0.1, False, False]
+          args[pos] = bad
+          self.assertTrue(s.update(*args)[0], (make.__name__, pos, bad))
+          self.assertEqual(s.reason, "fallback_bad_input", (make.__name__, pos, bad))
+
+  def test_output_reports_the_shaped_request(self):
+    s = self._glide()
+    self.assertEqual(s.output(-0.32), s.value)
+    self.assertNotEqual(s.value, -0.32)
+    s.update(True, False, 0.2, s.value, 0.5, 0.5, 0.1, False, False)
+    self.assertEqual(s.output(0.2), 0.2)
 
   def test_each_stop_is_its_own_episode(self):
     s = SmoothStop()
@@ -316,6 +380,39 @@ class TestController(unittest.TestCase):
     self.assertEqual(decode_scc(by[78])[0], 0)
     self.assertEqual(decode_scc(by[80])[0], 1)
     self.assertEqual(loop.CI.CC.smooth_stop.reason, "fallback_fcw")
+
+  def test_car_output_reports_what_scc_control_carries(self):
+    loop = Loop(alpha_long=True)
+    loop.set_speed(10.)
+    for _ in range(10):
+      loop.step()
+    loop.engage()
+    car = Car(v=0.30, a=-0.22)
+    stock = -0.22
+    seen, lighter = 0, 0.0
+    for i in range(160):
+      stopping = i >= 50
+      if stopping:
+        stock = max(STOP_ACCEL, min(stock, 0.0) - STOCK_RATE * 0.01)
+      loop.set_speed(car.v if stopping else 0.31)
+      loop.rx()
+      CC = structs.CarControl()
+      CC.enabled = CC.longActive = True
+      CC.hudControl.setSpeed = 30 / 3.6
+      CC.actuators.accel = stock
+      CC.actuators.longControlState = LongCtrlState.stopping if stopping else LongCtrlState.pid
+      actuators, sends = loop.CI.apply(CC.as_reader(), loop.bench.t)
+      scc = [dat for addr, dat, _ in sends if addr == SCC_CONTROL]
+      if scc:
+        if stopping:
+          car.step(decode_scc(scc[0])[1])
+        if loop.CI.CC.smooth_stop.phase == Phase.glide:
+          seen += 1
+          self.assertAlmostEqual(actuators.accel, loop.CI.CC.smooth_stop.value)
+          self.assertAlmostEqual(actuators.accel, decode_scc(scc[0])[1], delta=0.011)  # 0.01 m/s^2 on the wire
+          lighter = max(lighter, actuators.accel - stock)
+    self.assertGreater(seen, 20)
+    self.assertGreater(lighter, 0.3)  # carOutput is not the stronger stock ramp
 
 
 class TestSwitch(unittest.TestCase):
