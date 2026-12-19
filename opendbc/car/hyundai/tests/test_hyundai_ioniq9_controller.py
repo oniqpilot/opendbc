@@ -456,6 +456,83 @@ class TestIoniq9ClusterCopyStockLong(unittest.TestCase):
     for _ in range(10):
       self.loop.step()
 
+  QUIET = CAMERA_CLUSTER | {"LFA_ICON": 0, "ALERTS_2": 0, "ALERTS_5": 0, "SOUNDS_2": 0}
+
+  def steer_engaged(self, ticks=20):
+    self.loop.cluster_values = dict(self.QUIET)
+    self.loop.engage()
+    self.loop.start_steering()
+    for _ in range(ticks):
+      self.loop.step(enabled=True, lat_active=True, angle=self.loop.measured(), set_speed_kph=40.)
+    self.assertEqual(('copy', 2), (self.loop.cluster[-1][0], cluster_fields(self.loop.cluster[-1][1])['lfa']))
+
+  def run_with_warning(self, ticks, on_frame, warning, **kw):
+    """ticks with **kw; the camera frames from here carry warning only on the on_frame-th (0-based). Returns the camera frames
+    sent and the cluster deliveries over those ticks."""
+    cam_start, start = len(self.loop.cam_cluster), len(self.loop.cluster)
+    for _ in range(ticks):
+      quiet = self.loop.cluster_values | {k: 0 for k in warning}
+      self.loop.cluster_values = quiet | (warning if len(self.loop.cam_cluster) - cam_start == on_frame else {})
+      self.loop.step(set_speed_kph=40., **kw)
+    return self.loop.cam_cluster[cam_start:], self.loop.cluster[start:]
+
+  def assert_every_frame_delivered(self, cams, delivered):
+    # invariant B: every camera frame reaches the cluster with all its bits, as the camera's own frame or an identical copy
+    # (the last version the cluster gets for a counter is the one it keeps)
+    last = {d[2]: d for _, d in delivered}
+    for cam in cams:
+      self.assertEqual(cam, last.get(cam[2]), cam[2])
+
+  def test_first_hands_off_frame_hidden_while_engaged(self):
+    # invariant A (review r3): engaged, not steering (stopped, or a crawl), quiet camera frames, then the hands-off text and
+    # its chime: no frame with them reaches the cluster, the first one included (the copies of the quiet frames, unchanged,
+    # keep the camera's next frame from the cluster)
+    for speed in (0., 10.):
+      with self.subTest(speed=speed):
+        self.setUp()
+        self.loop.cluster_values = dict(self.QUIET)
+        self.loop.engage()
+        self.loop.set_speed(speed)
+        for _ in range(10):
+          self.loop.step(enabled=True, set_speed_kph=40.)
+        cams, delivered = self.run_with_warning(30, 2, {"ALERTS_2": 1, "SOUNDS_4": 2}, enabled=True)
+        self.assertTrue(self.loop.lib.get_controls_allowed())
+        self.assertFalse(self.loop.CI.CC.lat_active_sent)
+        self.assertEqual((1, 2), (cluster_prompts(cams[2])['alerts_2'], cluster_prompts(cams[2])['sounds_4']))
+        self.assertEqual(len(cams), len(delivered))
+        self.assertTrue(all(kind == 'copy' for kind, _ in delivered))
+        self.assertTrue(all(cluster_prompts(d)['alerts_2'] == 0 and cluster_prompts(d)['sounds_4'] == 0 for _, d in delivered))
+        self.assertEqual([], self.loop.refused)
+
+  def test_cruise_cancel_keeps_every_camera_frame(self):
+    # invariant B: the stock cruise goes off (no brake): the copy of the frame the last copy blocked, then the camera's own
+    # frames; a one-frame warning on the first or second frame after reaches the cluster
+    for on_frame in (0, 1, 2):
+      with self.subTest(on_frame=on_frame):
+        self.setUp()
+        self.steer_engaged()
+        self.loop.bench.cam_values['SCC_CONTROL']['ACCMode'] = 0
+        cams, delivered = self.run_with_warning(20, on_frame, {"ALERTS_1": 11}, enabled=True, lat_active=True,
+                                                angle=self.loop.measured())
+        self.assertFalse(self.loop.lib.get_controls_allowed())
+        self.assert_every_frame_delivered(cams, delivered)
+        self.assertEqual(['copy'], [kind for kind, _ in delivered[:1]])
+        self.assertTrue(all(kind == 'camera' for kind, _ in delivered[1:]))
+        self.assertEqual([], self.loop.refused)
+
+  def test_brake_keeps_every_camera_frame(self):
+    # invariant B with the stock cruise still reporting on a moment after the brake (ACCMode 1, then 4): the panda exits on
+    # the brake, openpilot still sends copies while the cruise reads on; the panda accepts the blocked frame's (its grace)
+    # and refuses the rest, whose frames it forwarded: nothing lost
+    self.steer_engaged()
+    self.loop.bench.values['TCS']['DriverBraking'] = 1
+    cams, delivered = self.run_with_warning(15, 1, {"ALERTS_1": 11})
+    self.assertFalse(self.loop.lib.get_controls_allowed())
+    self.loop.bench.cam_values['SCC_CONTROL']['ACCMode'] = 4
+    more_cams, more = self.run_with_warning(15, 0, {"ALERTS_1": 11})
+    self.assert_every_frame_delivered(cams + more_cams, delivered + more)
+    self.assertTrue(all(kind == 'camera' for kind, _ in more[1:]))
+
   def test_not_engaged_no_copy(self):
     # not engaged: no copy is sent (one would keep the camera's next frame from the cluster), every camera frame reaches it
     for _ in range(50):
