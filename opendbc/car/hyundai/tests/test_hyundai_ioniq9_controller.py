@@ -237,9 +237,10 @@ class TestIoniq9ClusterCopy(unittest.TestCase):
     # the camera's hands-off text and stalled SCC prompt hidden; its other sound (SOUNDS_2) stays
     self.assertEqual({(0, 0, 2)}, {(p['alerts_2'], p['alerts_5'], p['sounds_2']) for p in map(cluster_prompts, (d for _, d in stream))})
 
-  def test_hands_off_hidden_only_while_steering_without_dm_alert(self):
+  def test_hands_off_hidden_while_engaged_without_dm_alert(self):
     # openpilot's own driver monitoring asks for the wheel (steerRequired): the camera's hands-off text stays. Engaged but not
-    # steering: it stays too; the stalled SCC prompt is hidden whenever openpilot longitudinal holds
+    # steering (standstill, low speed): hidden too; the stalled SCC prompt is hidden whenever openpilot longitudinal holds.
+    # Disengaged: both are the camera's
     self.loop.start_steering(set_speed_kph=40.)
     kw = dict(enabled=True, lat_active=True, angle=self.loop.measured(), long_active=True, set_speed_kph=40.)
     stream = self.run_frames(20, visual_alert=VisualAlert.steerRequired, **kw)
@@ -247,9 +248,28 @@ class TestIoniq9ClusterCopy(unittest.TestCase):
     stream = self.run_frames(20, visual_alert=VisualAlert.ldw, **kw)
     self.assertEqual({(0, 0)}, {(p['alerts_2'], p['alerts_5']) for p in map(cluster_prompts, (d for _, d in stream[1:]))})
     stream = self.run_frames(20, enabled=True, long_active=True, set_speed_kph=40.)
+    self.assertFalse(self.loop.CI.CC.lat_active_sent)
+    self.assertEqual({(0, 0)}, {(p['alerts_2'], p['alerts_5']) for p in map(cluster_prompts, (d for _, d in stream[1:]))})
+    stream = self.run_frames(20, enabled=True, visual_alert=VisualAlert.steerRequired, long_active=True, set_speed_kph=40.)
     self.assertEqual({(1, 0)}, {(p['alerts_2'], p['alerts_5']) for p in map(cluster_prompts, (d for _, d in stream[1:]))})
-    stream = self.run_frames(20, enabled=True, set_speed_kph=40.)  # long not active: the prompt is the camera's
+    stream = self.run_frames(20, enabled=True, set_speed_kph=40.)  # long not active: the SCC prompt is the camera's
+    self.assertEqual({(0, 5)}, {(p['alerts_2'], p['alerts_5']) for p in map(cluster_prompts, (d for _, d in stream[1:]))})
+    self.assertEqual([], self.loop.refused)
+    self.assert_truthful(stream)
+    stream = self.run_frames(20, set_speed_kph=40.)  # disengaged: the camera's prompts
     self.assertEqual({(1, 5)}, {(p['alerts_2'], p['alerts_5']) for p in map(cluster_prompts, (d for _, d in stream[1:]))})
+    self.assertEqual([], self.loop.refused)
+    self.assert_truthful(stream)
+
+  def test_hands_off_hidden_at_standstill(self):
+    # engaged and stopped (openpilot does not steer at a standstill): the hands-off text and chime hidden, the LFA icon the
+    # camera's (not green)
+    self.loop.cluster_values = CAMERA_CLUSTER | {"ALERTS_2": 1, "ALERTS_5": 0, "SOUNDS_2": 0, "SOUNDS_4": 2}
+    self.loop.set_speed(0.)
+    stream = self.run_frames(30, enabled=True, long_active=True, set_speed_kph=40.)
+    self.assertFalse(self.loop.CI.CC.lat_active_sent)
+    self.assertEqual({(0, 0)}, {(p['alerts_2'], p['sounds_4']) for p in map(cluster_prompts, (d for _, d in stream[1:]))})
+    self.assertEqual({3}, {cluster_fields(d)['lfa'] for _, d in stream[1:]})
     self.assertEqual([], self.loop.refused)
     self.assert_truthful(stream)
 
@@ -452,6 +472,18 @@ class TestIoniq9ClusterCopyStockLong(unittest.TestCase):
       self.assertEqual(cluster_fields(cam) | {'lfa': 2}, cluster_fields(d))  # set speed and colors the camera's
       self.assertEqual(cluster_rest(cam), cluster_rest(d))
       self.assertEqual(cluster_prompts(cam) | {'alerts_2': 0}, cluster_prompts(d))  # ALERTS_5 5 stays: the SCC is real
+    # engaged, not steering: no green, the hands-off text still hidden
+    start = len(self.loop.cluster)
+    for _ in range(30):
+      self.loop.step(enabled=True, set_speed_kph=40.)
+    stream = self.loop.cluster[start + 1:]
+    self.assertFalse(self.loop.CI.CC.lat_active_sent)
+    by_counter = {d[2]: d for d in self.loop.cam_cluster}
+    for _, d in stream:
+      cam = by_counter[d[2]]
+      self.assertEqual(cluster_fields(cam), cluster_fields(d))
+      self.assertEqual(cluster_rest(cam), cluster_rest(d))
+      self.assertEqual(cluster_prompts(cam) | {'alerts_2': 0}, cluster_prompts(d))
     # brake: the stock cruise and controls end, the camera's own frame again
     self.loop.bench.values['TCS']['DriverBraking'] = 1
     self.loop.bench.cam_values['SCC_CONTROL']['ACCMode'] = 0
@@ -532,6 +564,7 @@ class TestIoniq9LfahdaCopy(unittest.TestCase):
 
   def test_zero_frame_without_the_camera(self):
     # no camera 0x1E0, or none for LFAHDA_FRESH_FRAMES: the zero frame as before, one counter sequence across the switch
+    self.cam[4] = 3  # a pop-up the copy keeps while engaged (auto disengaged), not the hands-off one
     out = self.sent(20, enabled=True, long_active=True)
     self.assertTrue(all(lfahda_rest(d) == bytes(16) for _, _, d, _ in out))
     self.camera_frame()
@@ -557,6 +590,15 @@ class TestIoniq9LfahdaCopy(unittest.TestCase):
       out = self.sent(10, visual_alert=VisualAlert.steerRequired if dm else None, **kw)
       dat = out[-1][2]
       self.assertEqual(expect, (dat[4] & 0x7, (dat[6] >> 1) & 0x3), (popup, sound, dm))
+    # engaged but not steering: hidden as well; disengaged: the camera's pop-up and sound
+    self.cam[4] = 5
+    self.cam[6] = (self.cam[6] & 0xF9) | (1 << 1)
+    self.camera_frame()
+    dat = self.sent(10, enabled=True, long_active=True)[-1][2]
+    self.assertFalse(self.loop.CI.CC.lat_active_sent)
+    self.assertEqual((0, 0), (dat[4] & 0x7, (dat[6] >> 1) & 0x3))
+    dat = self.sent(10)[-1][2]
+    self.assertEqual((5, 1), (dat[4] & 0x7, (dat[6] >> 1) & 0x3))
 
 
 class TestIoniq9LfahdaStockLong(unittest.TestCase):

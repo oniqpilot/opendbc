@@ -233,14 +233,15 @@ class CarController(CarControllerBase):
     # longitudinal only the LFA icon, the camera's SCC display is real). One copy of each new camera CCNC_0x161, as the MDPS
     # copy: CarState sets cluster_pending, cleared here. Engaged and steering as the panda sees them this frame (brake, the
     # camera's MAIN), so the panda never refuses the color.
-    # While openpilot steers and its own driver monitoring asks nothing (no steerRequired alert), the copy hides the camera's
-    # hands-off prompt about the LFA it believes it runs; while openpilot longitudinal holds, the camera's stalled SCC prompt
+    # While openpilot is engaged (steering or not: standstill, low speed) and its own driver monitoring asks nothing (no
+    # steerRequired alert), the copy hides the camera's hands-off prompt and chime about the LFA it believes it runs; while
+    # openpilot longitudinal holds, also the camera's stalled SCC prompt. Disengaged, the camera's prompts pass unchanged
     cluster_copy = self.CP.safetyConfigs[-1].safetyParam & HyundaiSafetyFlags.CANFD_ANGLE_STEERING
     op_long = self.CP.openpilotLongitudinalControl
     main_on = CS.out.cruiseState.available
     engaged = CC.enabled and main_on and not CS.out.brakePressed
     steering = self.lat_active_sent and engaged
-    hide_hands_off = steering and hud_control.visualAlert != VisualAlert.steerRequired
+    hide_hands_off = engaged and hud_control.visualAlert != VisualAlert.steerRequired
     if self.angle_control and cluster_copy and CS.cluster_pending:
       CS.cluster_pending = False
       if len(CS.cluster_dat) == hyundaicanfd.CLUSTER_LEN:
