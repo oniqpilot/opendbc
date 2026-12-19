@@ -533,6 +533,29 @@ class TestIoniq9ClusterCopyStockLong(unittest.TestCase):
     self.assert_every_frame_delivered(cams + more_cams, delivered + more)
     self.assertTrue(all(kind == 'camera' for kind, _ in more[1:]))
 
+  def test_controller_stall_loses_one_frame(self):
+    # residual, pinned: the stock cruise on and the panda allowing controls but openpilot not engaged (the cancel window),
+    # copies flow unchanged; if openpilot misses one camera period, the frame its last copy blocked is lost (a one-frame
+    # warning on it never reaches the cluster) and the next camera frame is forwarded unchanged, then copies resume
+    self.steer_engaged()
+    for _ in range(10):
+      self.loop.step(cancel=True, set_speed_kph=40.)
+    self.assertTrue(self.loop.lib.get_controls_allowed())
+    self.assertEqual('copy', self.loop.cluster[-1][0])
+    cam_start, start = len(self.loop.cam_cluster), len(self.loop.cluster)
+    while len(self.loop.cam_cluster) == cam_start:  # openpilot stalls: the car's frames only
+      self.loop.cluster_values["ALERTS_1"] = 11
+      self.loop.rx()
+    self.loop.cluster_values["ALERTS_1"] = 0
+    lost = self.loop.cam_cluster[-1]
+    for _ in range(4):
+      self.loop.rx()
+    cams, delivered = self.run_with_warning(20, -1, {})
+    self.assertEqual(11, cluster_prompts(lost)['alerts_1'])
+    self.assertNotIn(lost[2], {d[2] for _, d in self.loop.cluster[start:]})  # lost
+    self.assertEqual('camera', delivered[0][0])                                # the next one forwarded
+    self.assert_every_frame_delivered(cams, delivered)
+
   def test_not_engaged_no_copy(self):
     # not engaged: no copy is sent (one would keep the camera's next frame from the cluster), every camera frame reaches it
     for _ in range(50):
