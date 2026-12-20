@@ -126,8 +126,13 @@ def hide_cluster_prompts(dat: bytearray, hands_off: bool, scc_hold: bool) -> Non
   only_hands_off = alerts_2 in (0, *CLUSTER_HANDS_OFF) and \
     all(_field(dat, f) == 0 for f in (CLUSTER_ALERTS_1, CLUSTER_ALERTS_3, CLUSTER_ALERTS_4, CLUSTER_ALERTS_5))
   if hands_off:
+    # A gated SCC hold prompt is hidden independently and does not compete for this chime.
+    red_chime_only = alerts_2 == 2 and all(_field(dat, f) == 0 for f in
+                                          (CLUSTER_ALERTS_1, CLUSTER_ALERTS_3, CLUSTER_ALERTS_4)) and \
+                     (_field(dat, CLUSTER_ALERTS_5) == 0 or
+                      (scc_hold and _field(dat, CLUSTER_ALERTS_5) == CLUSTER_SCC_HOLD_PROMPT))
     # The recorded red hands-on prompt carries a constant chime on SOUNDS_2.
-    if only_hands_off and alerts_2 == 2 and _field(dat, CLUSTER_SOUNDS_2) == 3 and \
+    if red_chime_only and _field(dat, CLUSTER_SOUNDS_2) == 3 and \
         all(_field(dat, field) == 0 for field in CLUSTER_COLLISION_FIELDS):
       _set_field(dat, CLUSTER_SOUNDS_2, 0)
     if only_hands_off and _field(dat, CLUSTER_SOUNDS_4) == CLUSTER_HANDS_OFF_CHIME:

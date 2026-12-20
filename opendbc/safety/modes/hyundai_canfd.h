@@ -511,10 +511,12 @@ static bool hyundai_canfd_cluster_prompts_violation(const uint8_t *dat, const ui
                                (hyundai_canfd_cluster_field(cam, 54U, 0x7U) == 0U) &&
                                (hyundai_canfd_cluster_field(cam, 57U, 0x7U) == 0U) &&
                                (hyundai_canfd_cluster_field(cam, 60U, 0x7U) == 0U);
-  const bool sounds_2_hidden = alerts_2_hidden && (cam_alerts_2 == HYUNDAI_CLUSTER_HANDS_OFF_RED) &&
-                               only_hands_off && collision_clear && (cam_sounds_2 == 3U) && (sounds_2 == 0U);
   const bool alerts_5_hidden = controls && safety_setup.hyundai_longitudinal &&
                                (cam_alerts_5 == HYUNDAI_CLUSTER_SCC_HOLD_PROMPT) && (alerts_5 == 0U);
+  const bool red_chime_only = (alerts_1 == 0U) && (alerts_3 == 0U) && (alerts_4 == 0U) &&
+                             ((cam_alerts_5 == 0U) || alerts_5_hidden);
+  const bool sounds_2_hidden = alerts_2_hidden && (cam_alerts_2 == HYUNDAI_CLUSTER_HANDS_OFF_RED) &&
+                               red_chime_only && collision_clear && (cam_sounds_2 == 3U) && (sounds_2 == 0U);
 
   return ((sounds_2 != cam_sounds_2) && !sounds_2_hidden) || ((alerts_2 != cam_alerts_2) && !alerts_2_hidden) || ((sounds_4 != cam_sounds_4) && !sounds_4_hidden) ||
          ((alerts_5 != cam_alerts_5) && !alerts_5_hidden);
