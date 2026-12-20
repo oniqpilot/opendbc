@@ -493,6 +493,8 @@ static bool hyundai_canfd_cluster_prompts_violation(const uint8_t *dat, const ui
   const uint8_t alerts_4 = hyundai_canfd_cluster_field(cam, 144U, 0xFFU);
   const uint8_t alerts_5 = hyundai_canfd_cluster_field(dat, 152U, 0x1FU);
   const uint8_t cam_alerts_5 = hyundai_canfd_cluster_field(cam, 152U, 0x1FU);
+  const uint8_t sounds_2 = hyundai_canfd_cluster_field(dat, 164U, 0xFU);
+  const uint8_t cam_sounds_2 = hyundai_canfd_cluster_field(cam, 164U, 0xFU);
   const uint8_t sounds_4 = hyundai_canfd_cluster_field(dat, 172U, 0x7U);
   const uint8_t cam_sounds_4 = hyundai_canfd_cluster_field(cam, 172U, 0x7U);
 
@@ -502,10 +504,19 @@ static bool hyundai_canfd_cluster_prompts_violation(const uint8_t *dat, const ui
                               ((cam_alerts_2 == 0U) || hands_off);
   const bool sounds_4_hidden = controls && only_hands_off && (cam_sounds_4 == HYUNDAI_CLUSTER_HANDS_OFF_CHIME) &&
                                (sounds_4 == 0U);
+  const bool collision_clear = (hyundai_canfd_cluster_field(cam, 24U, 0x7U) == 0U) &&
+                               (hyundai_canfd_cluster_field(cam, 27U, 0x7U) == 0U) &&
+                               (hyundai_canfd_cluster_field(cam, 42U, 0x7U) == 0U) &&
+                               (hyundai_canfd_cluster_field(cam, 51U, 0x7U) == 0U) &&
+                               (hyundai_canfd_cluster_field(cam, 54U, 0x7U) == 0U) &&
+                               (hyundai_canfd_cluster_field(cam, 57U, 0x7U) == 0U) &&
+                               (hyundai_canfd_cluster_field(cam, 60U, 0x7U) == 0U);
+  const bool sounds_2_hidden = alerts_2_hidden && (cam_alerts_2 == HYUNDAI_CLUSTER_HANDS_OFF_RED) &&
+                               only_hands_off && collision_clear && (cam_sounds_2 == 3U) && (sounds_2 == 0U);
   const bool alerts_5_hidden = controls && safety_setup.hyundai_longitudinal &&
                                (cam_alerts_5 == HYUNDAI_CLUSTER_SCC_HOLD_PROMPT) && (alerts_5 == 0U);
 
-  return ((alerts_2 != cam_alerts_2) && !alerts_2_hidden) || ((sounds_4 != cam_sounds_4) && !sounds_4_hidden) ||
+  return ((sounds_2 != cam_sounds_2) && !sounds_2_hidden) || ((alerts_2 != cam_alerts_2) && !alerts_2_hidden) || ((sounds_4 != cam_sounds_4) && !sounds_4_hidden) ||
          ((alerts_5 != cam_alerts_5) && !alerts_5_hidden);
 }
 
@@ -517,16 +528,16 @@ static bool hyundai_canfd_cluster_copy_violation(const CANPacket_t *msg, bool ma
                    (hyundai_common_canfd_compute_checksum(msg) != hyundai_canfd_get_checksum(msg));
 
   // bits that stay the camera's, by byte: all but the checksum (bytes 0-1), the prompts checked below (ALERTS_2: byte 16 bits
-  // 6-7 and byte 17 bits 0-2; ALERTS_5: byte 19 bits 0-4; SOUNDS_4: byte 21 bits 4-6), LFA_ICON (byte 28 bits 0-2; bit 3,
+  // 6-7 and byte 17 bits 0-2; ALERTS_5: byte 19 bits 0-4; SOUNDS_2: byte 20 bits 4-7; SOUNDS_4: byte 21 bits 4-6), LFA_ICON (byte 28 bits 0-2; bit 3,
   // 227, stays the camera's) and, with openpilot longitudinal only, SETSPEED_HUD (byte 22 bits 5-7), SETSPEED_SPEED (byte
   // 25) and SETSPEED (byte 26 bits 0-3)
   static const uint8_t keep_long[HYUNDAI_CLUSTER_LEN] = {
     0x00U, 0x00U, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU,
-    0x3FU, 0xF8U, 0xFFU, 0xE0U, 0xFFU, 0x8FU, 0x1FU, 0xFFU, 0xFFU, 0x00U, 0xF0U, 0xFFU, 0xF8U, 0xFFU, 0xFFU, 0xFFU,
+    0x3FU, 0xF8U, 0xFFU, 0xE0U, 0x0FU, 0x8FU, 0x1FU, 0xFFU, 0xFFU, 0x00U, 0xF0U, 0xFFU, 0xF8U, 0xFFU, 0xFFU, 0xFFU,
   };
   static const uint8_t keep_stock_long[HYUNDAI_CLUSTER_LEN] = {
     0x00U, 0x00U, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU,
-    0x3FU, 0xF8U, 0xFFU, 0xE0U, 0xFFU, 0x8FU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xF8U, 0xFFU, 0xFFU, 0xFFU,
+    0x3FU, 0xF8U, 0xFFU, 0xE0U, 0x0FU, 0x8FU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xF8U, 0xFFU, 0xFFU, 0xFFU,
   };
   const uint8_t *keep = safety_setup.hyundai_longitudinal ? keep_long : keep_stock_long;
   for (uint32_t i = 0U; i < HYUNDAI_CLUSTER_LEN; i++) {

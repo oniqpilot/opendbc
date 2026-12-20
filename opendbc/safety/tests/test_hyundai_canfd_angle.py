@@ -622,6 +622,30 @@ class TestHyundaiCanfdAngleSteeringBase(hyundai_common.HyundaiButtonBase, common
     return value == 2 and camera["ALERTS_2"] in (0, 1, 2) and all(camera[f] == 0 for f in ("ALERTS_1", "ALERTS_3", "ALERTS_4",
                                                                                            "ALERTS_5"))
 
+  def test_red_hands_constant_chime(self):
+    from opendbc.car.hyundai.hyundaicanfd import hide_cluster_prompts
+    competing = {"ALERTS_1": 11, "ALERTS_3": 26, "ALERTS_4": 145, "ALERTS_5": 5,
+                 "FCA_ICON": 2, "FCA_ALT_ICON": 3, "FCA_IMAGE": 2, "BCA_LEFT": 2, "BCA_RIGHT": 2,
+                 "LCA_LEFT_ARROW": 1, "LCA_RIGHT_ARROW": 1}
+    for controls in (False, True):
+      for a2 in (0, 1, 2, 3, 9):
+        for sound in range(16):
+          for other in ({}, *({field: value} for field, value in competing.items())):
+            camera = {**CLUSTER_QUIET, **dict.fromkeys(competing, 0), "ALERTS_2": a2, "SOUNDS_2": sound, **other}
+            cam, _ = self._cluster(40, camera)
+            dat = bytearray(cam)
+            hide_cluster_prompts(dat, controls, False)
+            hidden = controls and a2 == 2 and sound == 3 and not other
+            self.assertEqual(0 if hidden else sound, int.from_bytes(dat, "little") >> 164 & 15)
+            self.safety.set_controls_allowed(controls)
+            if controls or self._longitudinal():
+              self.assertTrue(self._tx(cluster_copy(bytes(dat))), (controls, camera))
+            # A forged sound removal must be rejected beside every competing warning.
+            if sound and other and controls:
+              self._cluster(41, camera)
+              forged = cluster_frame(41, {**camera, "ALERTS_2": 0 if a2 in (1, 2) else a2, "SOUNDS_2": 0})
+              self.assertFalse(self._tx(cluster_copy(forged)), camera)
+
   def test_cluster_prompts_every_value(self):
     # each prompt field, every camera value against every copy value: the copy shows the camera's value, or 0 where it may hide
     # it (ALERTS_2 1/2 and SOUNDS_4 2 with controls; ALERTS_5 5 with controls and openpilot longitudinal); never another value

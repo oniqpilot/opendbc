@@ -96,6 +96,8 @@ CLUSTER_ALERTS_2 = (134, 5)
 CLUSTER_ALERTS_3 = (139, 5)
 CLUSTER_ALERTS_4 = (144, 8)
 CLUSTER_ALERTS_5 = (152, 5)
+CLUSTER_SOUNDS_2 = (164, 4)
+CLUSTER_COLLISION_FIELDS = ((24, 3), (27, 3), (42, 3), (51, 3), (54, 3), (57, 3), (60, 3))
 CLUSTER_SOUNDS_4 = (172, 3)
 CLUSTER_HANDS_OFF = (1, 2)  # ALERTS_2 KEEP_HANDS_ON_STEERING_WHEEL, red
 CLUSTER_HANDS_OFF_CHIME = 2  # SOUNDS_4 DOUBLE CHIME
@@ -117,12 +119,17 @@ def hide_cluster_prompts(dat: bytearray, hands_off: bool, scc_hold: bool) -> Non
   """In place, the camera's prompts about the LFA and SCC openpilot replaces, as the panda allows (hyundai_canfd.h):
     - hands_off: ALERTS_2 1/2 (keep hands on the steering wheel) and the double chime SOUNDS_4 2, the chime only in a frame
       with no other alert (ALERTS_1, 3, 4, 5 0, ALERTS_2 0/1/2) so a collision or any other warning keeps its sound;
+      The red prompt ALERTS_2=2 also hides SOUNDS_2=3 when FCA/BCA/LCA warning fields are clear.
     - scc_hold: ALERTS_5 5 (use the switch or pedal to accelerate), the camera's stalled SCC under openpilot longitudinal.
   Every other alert and sound stays the camera's."""
   alerts_2 = _field(dat, CLUSTER_ALERTS_2)
   only_hands_off = alerts_2 in (0, *CLUSTER_HANDS_OFF) and \
     all(_field(dat, f) == 0 for f in (CLUSTER_ALERTS_1, CLUSTER_ALERTS_3, CLUSTER_ALERTS_4, CLUSTER_ALERTS_5))
   if hands_off:
+    # The recorded red hands-on prompt carries a constant chime on SOUNDS_2.
+    if only_hands_off and alerts_2 == 2 and _field(dat, CLUSTER_SOUNDS_2) == 3 and \
+        all(_field(dat, field) == 0 for field in CLUSTER_COLLISION_FIELDS):
+      _set_field(dat, CLUSTER_SOUNDS_2, 0)
     if only_hands_off and _field(dat, CLUSTER_SOUNDS_4) == CLUSTER_HANDS_OFF_CHIME:
       _set_field(dat, CLUSTER_SOUNDS_4, 0)
     if alerts_2 in CLUSTER_HANDS_OFF:
