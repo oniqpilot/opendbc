@@ -566,7 +566,68 @@ static bool hyundai_canfd_cluster_copy_violation(const CANPacket_t *msg, bool ma
   return violation;
 }
 
+#define HYUNDAI_CLUSTER_CARS_ADDR 0x162U
+#define HYUNDAI_CLUSTER_CARS_HOST_MAX_AGE_US 150000U
+
+static void hyundai_canfd_cluster_cars_corner(uint8_t *byte, uint32_t shift, bool has_distance) {
+  const uint8_t code = (*byte >> shift) & 0x1FU;
+  if (has_distance || (code == 1U) || (code == 2U)) {
+    *byte = (uint8_t)((*byte & ~(0x1FU << shift)) | (3U << shift));
+  }
+}
+
+// Carrot's RX-paced replacement, with the glyphs derived from this camera frame so a stale host body cannot hide faults.
+static bool hyundai_canfd_cluster_cars_rx(const CANPacket_t *msg, CANPacket_t *to_send) {
+  const bool valid = (GET_LEN(msg) == HYUNDAI_CLUSTER_LEN) && (msg->extended == 0U) &&
+                     (hyundai_common_canfd_compute_checksum(msg) == hyundai_canfd_get_checksum(msg));
+  safety.hyundai_cluster_cars_pending = valid;
+  if (!valid) {
+    safety.hyundai_cluster_cars_armed = false;
+    return false;
+  }
+  *to_send = *msg;
+  to_send->bus = 0U;
+  uint8_t *dat = to_send->data;
+  const uint8_t front = dat[8] & 0x1FU;
+  if ((front == 1U) || (front == 2U)) {
+    dat[8] = (dat[8] & 0xE0U) | (uint8_t)(front + 2U);
+  }
+  hyundai_canfd_cluster_cars_corner(&dat[14], 0U, ((dat[14] & 0xE0U) != 0U) || (dat[15] != 0U));
+  hyundai_canfd_cluster_cars_corner(&dat[17], 0U, ((dat[17] & 0xE0U) != 0U) || (dat[18] != 0U));
+  hyundai_canfd_cluster_cars_corner(&dat[20], 3U, dat[21] != 0U);
+  hyundai_canfd_cluster_cars_corner(&dat[24], 0U, ((dat[24] & 0xE0U) != 0U) || ((dat[25] & 0x1FU) != 0U));
+  const uint32_t checksum = hyundai_common_canfd_compute_checksum(to_send);
+  dat[0] = (uint8_t)(checksum & 0xFFU);
+  dat[1] = (uint8_t)(checksum >> 8);
+  for (uint32_t i = 0U; i < HYUNDAI_CLUSTER_LEN; i++) {
+    safety.hyundai_cluster_cars_expected[i] = dat[i];
+  }
+  safety.hyundai_cluster_cars_rx_ts = safety_ts;
+  safety.hyundai_cluster_cars_rx_tick = safety.safety_mode_cnt;
+  safety.hyundai_cluster_cars_armed = safety.hyundai_cluster_cars_armed &&
+    !hyundai_canfd_spas_expired(safety.hyundai_cluster_cars_tx_ts, safety.hyundai_cluster_cars_tx_tick, HYUNDAI_CLUSTER_CARS_HOST_MAX_AGE_US);
+  return safety.hyundai_cluster_cars_armed;
+}
+
+static bool hyundai_canfd_cluster_cars_tx(const CANPacket_t *msg) {
+  bool valid = safety_setup.hyundai_canfd_cluster_cars && safety.hyundai_cluster_cars_pending && (msg->extended == 0U) &&
+    !hyundai_canfd_spas_expired(safety.hyundai_cluster_cars_rx_ts, safety.hyundai_cluster_cars_rx_tick, HYUNDAI_CLUSTER_COPY_MAX_AGE_US);
+  for (uint32_t i = 0U; i < HYUNDAI_CLUSTER_LEN; i++) {
+    valid = valid && (msg->data[i] == safety.hyundai_cluster_cars_expected[i]);
+  }
+  if (valid) {
+    safety.hyundai_cluster_cars_pending = false;
+    safety.hyundai_cluster_cars_armed = true;
+    safety.hyundai_cluster_cars_tx_ts = safety_ts;
+    safety.hyundai_cluster_cars_tx_tick = safety.safety_mode_cnt;
+  }
+  return valid;
+}
+
 static bool hyundai_canfd_rx_tx_hook(const CANPacket_t *msg, CANPacket_t *to_send) {
+  if (safety_setup.hyundai_canfd_cluster_cars && msg_matches(msg, HYUNDAI_CLUSTER_CARS_ADDR, 2U)) {
+    return hyundai_canfd_cluster_cars_rx(msg, to_send);
+  }
   bool send = false;
   if (safety_setup.hyundai_canfd_cluster_copy && msg_matches(msg, HYUNDAI_CLUSTER_ADDR, 2U)) {
     hyundai_canfd_cluster_rx(msg);
@@ -670,6 +731,10 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *msg) {
     }
   }
 
+  if (msg->addr == HYUNDAI_CLUSTER_CARS_ADDR) {
+    tx = hyundai_canfd_cluster_cars_tx(msg) && tx;
+  }
+
   // the cluster display copy (allowed on bus 0 with angle steering only)
   if (msg->addr == HYUNDAI_CLUSTER_ADDR) {
     const bool now_ok = !hyundai_canfd_cluster_copy_violation(msg, safety.acc_main_on, safety.controls_allowed);
@@ -764,6 +829,7 @@ static safety_config hyundai_canfd_init(uint16_t param) {
   const uint16_t HYUNDAI_PARAM_CANFD_ALT_BUTTONS = 32;
   const uint16_t HYUNDAI_PARAM_CANFD_ANGLE_STEERING = 1024;
   const uint16_t HYUNDAI_PARAM_CANFD_SPAS_PIGGYBACK = 8192;
+  const uint16_t HYUNDAI_PARAM_CANFD_CLUSTER_CARS = 16384;
 
   static const CanMsg HYUNDAI_CANFD_LKA_STEER_MSG_TX_MSGS[] = {
     HYUNDAI_CANFD_LKA_STEER_MSG_COMMON_TX_MSGS(0, 1)
@@ -830,6 +896,7 @@ static safety_config hyundai_canfd_init(uint16_t param) {
   // reaches the car whenever no fresh copy stands in for it (hyundai_canfd_fwd_hook)
 #define HYUNDAI_CANFD_CLUSTER_COPY_TX_MSGS \
     {HYUNDAI_CLUSTER_ADDR, 0, 32, .check_relay = false}, /* CCNC_0x161 */ \
+    {HYUNDAI_CLUSTER_CARS_ADDR, 0, 32, .check_relay = false, .held = true}, /* CCNC_0x162 */
 
   hyundai_common_init(param);
 
@@ -842,6 +909,8 @@ static safety_config hyundai_canfd_init(uint16_t param) {
   safety_setup.hyundai_canfd_spas_piggyback = GET_FLAG(param, HYUNDAI_PARAM_CANFD_SPAS_PIGGYBACK) &&
                                              safety_setup.hyundai_canfd_angle_steering;
   safety_setup.hyundai_canfd_cluster_copy = safety_setup.hyundai_canfd_angle_steering;
+  safety_setup.hyundai_canfd_cluster_cars = safety_setup.hyundai_canfd_angle_steering &&
+                                           GET_FLAG(param, HYUNDAI_PARAM_CANFD_CLUSTER_CARS);
 
   safety_config ret;
   if (safety_setup.hyundai_longitudinal) {

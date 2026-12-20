@@ -229,7 +229,7 @@ typedef safety_config (*safety_hook_init)(uint16_t param);
 typedef void (*rx_hook)(const CANPacket_t *msg);
 typedef bool (*tx_hook)(const CANPacket_t *msg);  // returns true if the message is allowed
 typedef bool (*fwd_hook)(int bus_num, int addr);      // returns true if the message should be blocked from forwarding
-typedef bool (*rx_tx_hook)(const CANPacket_t *msg, CANPacket_t *to_send);  // returns true if to_send goes out right behind msg
+typedef bool (*rx_tx_hook)(const CANPacket_t *msg, CANPacket_t *to_send);  // same bus: send behind RX; other bus: replace an allowed forward
 
 typedef struct {
   safety_hook_init init;
@@ -373,6 +373,14 @@ typedef struct {
   uint32_t hyundai_cluster_cam_ts;         // safety_ts of the camera's latest 0x161
   uint32_t hyundai_cluster_cam_tick;       // safety_mode_cnt then (the microsecond timer wraps)
 
+  uint8_t hyundai_cluster_cars_expected[HYUNDAI_CLUSTER_LEN];
+  bool hyundai_cluster_cars_pending;
+  bool hyundai_cluster_cars_armed;
+  uint32_t hyundai_cluster_cars_rx_ts;
+  uint32_t hyundai_cluster_cars_rx_tick;
+  uint32_t hyundai_cluster_cars_tx_ts;
+  uint32_t hyundai_cluster_cars_tx_tick;
+
   bool tesla_stock_aeb;
   // Only rising edges while controls are not allowed are considered for these systems:
   // TODO: Only LKAS (non-emergency) is currently supported since we've only seen it
@@ -421,6 +429,7 @@ typedef struct {
   bool hyundai_canfd_angle_steering;  // steering by angle on LFA_ALT (0xCB), camera-SCC harness only
   bool hyundai_camera_main_gate;      // openpilot longitudinal needs the camera's MAIN on (CAN-FD angle steering only)
   bool hyundai_canfd_spas_piggyback;  // SPAS2 blinker piggyback, angle steering (camera-SCC harness) only
+  bool hyundai_canfd_cluster_cars;    // RX-paced CCNC_0x162 glyph conversion
   bool hyundai_canfd_cluster_copy;    // openpilot's CCNC_0x161 display copy, angle steering
 
   bool nissan_alt_eps;

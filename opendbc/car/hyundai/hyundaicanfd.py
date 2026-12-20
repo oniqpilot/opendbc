@@ -177,6 +177,23 @@ def create_ccnc_copy(CAN, cam_dat: bytes, engaged: bool, main_on: bool, set_spee
   return CanData(0x161, bytes(dat), CAN.ECAN)
 
 
+CLUSTER_CARS_ADDR = 0x162
+
+
+def create_cluster_cars(CAN, cam_dat: bytes) -> CanData:
+  """Convert the camera's front and corner box codes while preserving all other payload bits."""
+  dat = bytearray(cam_dat)
+  front = _field(dat, (64, 5))
+  if front in (1, 2):
+    _set_field(dat, (64, 5), front + 2)
+  # LF, RF, LR, RR. The left rear distance is the full byte at 168.
+  for detect, distance in ((112, (117, 11)), (136, (141, 11)), (163, (168, 8)), (192, (197, 8))):
+    if _field(dat, distance) or _field(dat, (detect, 5)) in (1, 2):
+      _set_field(dat, (detect, 5), 3)
+  dat[:2] = hkg_can_fd_checksum(CLUSTER_CARS_ADDR, None, dat).to_bytes(2, "little")
+  return CanData(CLUSTER_CARS_ADDR, bytes(dat), CAN.ECAN)
+
+
 def create_angle_car_lfa(packer, CAN, lat_active):
   # LFA (0x12A) on an angle car requests nothing: no torque, ActToiSta 0 and nothing in byte 12, which the panda checks.
   # The rest is the LFA state as the oniqpilot fork sent it on the car.

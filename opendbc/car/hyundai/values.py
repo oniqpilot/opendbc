@@ -125,6 +125,7 @@ class HyundaiSafetyFlags(IntFlag):
   # SPAS2 (0x16A) blinker piggyback behind the parking ECU's own SPAS2; the panda accepts it only with CANFD_ANGLE_STEERING.
   # 2048 (the 12.16 fork's CANFD_CLUSTER_DIRECT_TX) and Carrot's 4096 / 32768 are avoided on purpose
   CANFD_SPAS_PIGGYBACK = 8192
+  CANFD_CLUSTER_CARS = 16384  # RX-paced CCNC_0x162 glyph conversion
 
 
 # Hyundai/Kia/Genesis SCC (Smart Cruise Control) and steering architecture:

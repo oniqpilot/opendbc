@@ -469,9 +469,9 @@ static bool packets_equal(const CANPacket_t *a, const CANPacket_t *b) {
   return equal;
 }
 
-// a frame the safety mode sends right behind msg on msg's bus without the tx hook: it built the frame from msg and from
-// a frame it held (CanMsg.held). Nothing is sent unless both copies built the same frame, and nothing at all after any
-// redundancy fault: the fault resyncs copy B from copy A, which would carry a request one copy refused into both
+// A frame built from msg and authorized by a held host frame (CanMsg.held). The driver either sends it behind msg
+// on the same bus or substitutes it on an already allowed forward. Both safety copies must build the same frame,
+// and a redundancy fault suppresses output: resync could copy a request one copy refused into both.
 bool safety_rx_tx_hook(const CANPacket_t *msg, CANPacket_t *to_send) {
   safety_ts = microsecond_timer_get();
   CANPacket_t to_send_b;

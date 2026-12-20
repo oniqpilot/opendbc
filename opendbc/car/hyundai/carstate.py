@@ -21,7 +21,7 @@ BUTTONS_DICT = {Buttons.RES_ACCEL: ButtonType.accelCruise, Buttons.SET_DECEL: Bu
                 Buttons.GAP_DIST: ButtonType.gapAdjustCruise, Buttons.CANCEL: ButtonType.cancel}
 
 
-DISPLAY_ONLY_CAM_ADDRS = (0x161, 0x1E0)  # CCNC_0x161, LFAHDA_CLUSTER: raw bytes for the cluster copies only
+DISPLAY_ONLY_CAM_ADDRS = (0x161, 0x162, 0x1E0)  # raw bytes for the cluster copies only
 
 class CarState(CarStateBase):
   def __init__(self, CP):
@@ -69,6 +69,8 @@ class CarState(CarStateBase):
     self.cluster_dat = b""
     self.cluster_ts = 0
     self.cluster_pending = False
+    self.cluster_cars_dat = b""
+    self.cluster_cars_ts = 0
     self.lfahda_dat = b""  # openpilot longitudinal: the camera's latest LFAHDA_CLUSTER (0x1E0), which the panda keeps from the car
     self.lfahda_ts = 0
 
@@ -284,6 +286,10 @@ class CarState(CarStateBase):
       if cluster_ts != self.cluster_ts:
         self.cluster_pending = True
       self.cluster_ts = cluster_ts
+      if self.CP.carFingerprint == CAR.HYUNDAI_IONIQ_9:
+        cars_state = cp_cam.message_states[0x162]
+        self.cluster_cars_dat = cars_state.dat
+        self.cluster_cars_ts = cars_state.timestamps[-1] if cars_state.timestamps else 0
     if self.CP.flags & HyundaiFlags.ANGLE_CONTROL and self.CP.openpilotLongitudinalControl:
       lfahda_state = cp_cam.message_states[0x1E0]
       self.lfahda_dat = lfahda_state.dat
@@ -364,6 +370,8 @@ class CarState(CarStateBase):
       # the camera's cluster frame, copied with openpilot's LFA state (and set speed with openpilot longitudinal); raw bytes
       # only; nan frequency: a missing or stale frame never invalidates canValid, the panda then forwards the camera's own
       cam_msgs += [("CCNC_0x161", float("nan"))]
+      if CP.carFingerprint == CAR.HYUNDAI_IONIQ_9:
+        cam_msgs += [("CCNC_0x162", float("nan"))]
       if CP.openpilotLongitudinalControl:
         cam_msgs += [("SCC_CONTROL", 50)]  # the camera's own SCC: its MAIN gates openpilot longitudinal
         cam_msgs += [("LFAHDA_CLUSTER", float("nan"))]

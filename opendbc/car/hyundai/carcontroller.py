@@ -87,6 +87,7 @@ class CarController(CarControllerBase):
     self.cancel_counter = 0
     self.spas_blink_last = 0
     self.lat_active_sent = False  # angle cars: LFA_ALT requested steering (level 2) this frame
+    self.cluster_cars_ts = 0
     self.cluster_copy_armed = False  # the last CCNC_0x161 copy went while the panda may allow controls: it may block the next
     self.lfahda_ts = 0     # the camera's last LFAHDA_CLUSTER seen, and the frame it was new on
     self.lfahda_frame = -LFAHDA_FRESH_FRAMES
@@ -247,6 +248,11 @@ class CarController(CarControllerBase):
     engaged = CC.enabled and main_on and cruise_on and not CS.out.brakePressed
     steering = self.lat_active_sent and engaged
     hide_hands_off = engaged and hud_control.visualAlert != VisualAlert.steerRequired
+    if (self.CP.safetyConfigs[-1].safetyParam & HyundaiSafetyFlags.CANFD_CLUSTER_CARS and
+        CS.cluster_cars_ts != self.cluster_cars_ts and len(CS.cluster_cars_dat) == hyundaicanfd.CLUSTER_LEN):
+      can_sends.append(hyundaicanfd.create_cluster_cars(self.CAN, CS.cluster_cars_dat))
+      self.cluster_cars_ts = CS.cluster_cars_ts
+
     if self.angle_control and cluster_copy and CS.cluster_pending:
       CS.cluster_pending = False
       # Every accepted copy keeps the camera's next frame from the cluster, so a copy goes for every camera frame while the
