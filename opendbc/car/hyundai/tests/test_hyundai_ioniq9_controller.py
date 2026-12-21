@@ -112,12 +112,13 @@ class Loop:
     return self.cs
 
   def step(self, enabled=False, lat_active=False, angle=0., accel=0., long_active=False, cancel=False, resume=False,
-           override=False, dt=DT, cam_delay=None, set_speed_kph=255., visual_alert=None):
+           override=False, dt=DT, cam_delay=None, set_speed_kph=255., visual_alert=None, gap_bars=0):
     """One frame: the car's frames, then the controller's. Returns [(addr, bus, dat, allowed)]."""
     self.rx(dt, cam_delay)
     CC = structs.CarControl()
     if visual_alert is not None:
       CC.hudControl.visualAlert = visual_alert
+    CC.hudControl.leadDistanceBars = gap_bars
     CC.hudControl.setSpeed = set_speed_kph * CV.KPH_TO_MS  # vCruiseCluster; 255 unset
     CC.enabled = enabled
     CC.latActive = lat_active

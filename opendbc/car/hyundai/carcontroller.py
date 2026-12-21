@@ -271,7 +271,9 @@ class CarController(CarControllerBase):
         # green only beside engaged: the steering this frame's LFA_ALT asked for under the state this frame's CAN shows
         copy = hyundaicanfd.create_ccnc_copy(self.CAN, CS.cluster_dat, engaged, main_on, set_speed, steering,
                                              scc_display=op_long, hide_hands_off=hide_hands_off,
-                                             hide_scc_hold=op_long and engaged and CC.longActive)
+                                             hide_scc_hold=op_long and engaged and CC.longActive,
+                                             gap_bars=hud_control.leadDistanceBars if op_long and
+                                             self.CP.carFingerprint == CAR.HYUNDAI_IONIQ_9 else None)
         can_sends.append(copy)
         self.cluster_copy_armed = may_block
 
@@ -280,6 +282,10 @@ class CarController(CarControllerBase):
     lfahda_copy = self.angle_control and cluster_copy and op_long
     if lfahda_copy and CS.lfahda_ts != self.lfahda_ts:
       self.lfahda_ts, self.lfahda_frame = CS.lfahda_ts, self.frame
+    if self.CP.safetyConfigs[-1].safetyParam in (0x8C0D, 0xAC0D, 0xCC0D, 0xEC0D):
+      can_sends.extend(hyundaicanfd.create_corner_radar_activation(
+        self.CAN, self.frame, CS.lfahda_dat,
+        lfahda_copy and CS.lfahda_ts > 0 and self.frame - self.lfahda_frame <= LFAHDA_FRESH_FRAMES))
     if self.frame % 5 == 0 and (not lka_steering or lka_steering_long):
       if lfahda_copy and self.frame - self.lfahda_frame <= LFAHDA_FRESH_FRAMES and \
          len(CS.lfahda_dat) == hyundaicanfd.LFAHDA_CLUSTER_LEN:

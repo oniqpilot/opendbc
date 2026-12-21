@@ -240,3 +240,12 @@ void init_tests(void){
 
   ignition_can_reset();
 }
+
+// Boundary probes for the static ccNC field reader and camera-only MAIN gate.
+uint8_t get_hyundai_cluster_last_field(const uint8_t *data) {
+  return hyundai_canfd_cluster_field(data, 251U, 0x1FU);
+}
+
+void check_hyundai_camera_main(void) {
+  hyundai_canfd_camera_main_check();
+}

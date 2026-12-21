@@ -532,10 +532,10 @@ static bool hyundai_canfd_cluster_copy_violation(const CANPacket_t *msg, bool ma
   // bits that stay the camera's, by byte: all but the checksum (bytes 0-1), the prompts checked below (ALERTS_2: byte 16 bits
   // 6-7 and byte 17 bits 0-2; ALERTS_5: byte 19 bits 0-4; SOUNDS_2: byte 20 bits 4-7; SOUNDS_4: byte 21 bits 4-6), LFA_ICON (byte 28 bits 0-2; bit 3,
   // 227, stays the camera's) and, with openpilot longitudinal only, SETSPEED_HUD (byte 22 bits 5-7), SETSPEED_SPEED (byte
-  // 25) and SETSPEED (byte 26 bits 0-3)
+  // 25), DISTANCE and DISTANCE_SPACING (byte 24, constrained below) and SETSPEED (byte 26 bits 0-3)
   static const uint8_t keep_long[HYUNDAI_CLUSTER_LEN] = {
     0x00U, 0x00U, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU,
-    0x3FU, 0xF8U, 0xFFU, 0xE0U, 0x0FU, 0x8FU, 0x1FU, 0xFFU, 0xFFU, 0x00U, 0xF0U, 0xFFU, 0xF8U, 0xFFU, 0xFFU, 0xFFU,
+    0x3FU, 0xF8U, 0xFFU, 0xE0U, 0x0FU, 0x8FU, 0x1FU, 0xFFU, 0x00U, 0x00U, 0xF0U, 0xFFU, 0xF8U, 0xFFU, 0xFFU, 0xFFU,
   };
   static const uint8_t keep_stock_long[HYUNDAI_CLUSTER_LEN] = {
     0x00U, 0x00U, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU,
@@ -545,6 +545,9 @@ static bool hyundai_canfd_cluster_copy_violation(const CANPacket_t *msg, bool ma
   for (uint32_t i = 0U; i < HYUNDAI_CLUSTER_LEN; i++) {
     violation = violation || ((msg->data[i] & keep[i]) != (cam[i] & keep[i]));
   }
+  // The original byte is always valid. Only allow 1-3 HUD bars with ccNC spacing 3.
+  const uint8_t gap = msg->data[24];
+  violation = violation || ((gap != cam[24]) && (gap != 0x13U) && (gap != 0x23U) && (gap != 0x33U));
   violation = violation || hyundai_canfd_cluster_prompts_violation(msg->data, cam, controls);
   // stock longitudinal: only while controls are allowed (see the cluster copy above)
   violation = violation || (!safety_setup.hyundai_longitudinal && !controls);
@@ -577,14 +580,7 @@ static void hyundai_canfd_cluster_cars_corner(uint8_t *byte, uint32_t shift, boo
 }
 
 // Carrot's RX-paced replacement, with the glyphs derived from this camera frame so a stale host body cannot hide faults.
-static bool hyundai_canfd_cluster_cars_rx(const CANPacket_t *msg, CANPacket_t *to_send) {
-  const bool valid = (GET_LEN(msg) == HYUNDAI_CLUSTER_LEN) && (msg->extended == 0U) &&
-                     (hyundai_common_canfd_compute_checksum(msg) == hyundai_canfd_get_checksum(msg));
-  safety.hyundai_cluster_cars_pending = valid;
-  if (!valid) {
-    safety.hyundai_cluster_cars_armed = false;
-    return false;
-  }
+static void hyundai_canfd_cluster_cars_prepare(const CANPacket_t *msg, CANPacket_t *to_send) {
   *to_send = *msg;
   to_send->bus = 0U;
   uint8_t *dat = to_send->data;
@@ -606,6 +602,17 @@ static bool hyundai_canfd_cluster_cars_rx(const CANPacket_t *msg, CANPacket_t *t
   safety.hyundai_cluster_cars_rx_tick = safety.safety_mode_cnt;
   safety.hyundai_cluster_cars_armed = safety.hyundai_cluster_cars_armed &&
     !hyundai_canfd_spas_expired(safety.hyundai_cluster_cars_tx_ts, safety.hyundai_cluster_cars_tx_tick, HYUNDAI_CLUSTER_CARS_HOST_MAX_AGE_US);
+}
+
+static bool hyundai_canfd_cluster_cars_rx(const CANPacket_t *msg, CANPacket_t *to_send) {
+  const bool valid = (GET_LEN(msg) == HYUNDAI_CLUSTER_LEN) && (msg->extended == 0U) &&
+                     (hyundai_common_canfd_compute_checksum(msg) == hyundai_canfd_get_checksum(msg));
+  safety.hyundai_cluster_cars_pending = valid;
+  if (!valid) {
+    safety.hyundai_cluster_cars_armed = false;
+  } else {
+    hyundai_canfd_cluster_cars_prepare(msg, to_send);
+  }
   return safety.hyundai_cluster_cars_armed;
 }
 
@@ -625,44 +632,45 @@ static bool hyundai_canfd_cluster_cars_tx(const CANPacket_t *msg) {
 }
 
 static bool hyundai_canfd_rx_tx_hook(const CANPacket_t *msg, CANPacket_t *to_send) {
-  if (safety_setup.hyundai_canfd_cluster_cars && msg_matches(msg, HYUNDAI_CLUSTER_CARS_ADDR, 2U)) {
-    return hyundai_canfd_cluster_cars_rx(msg, to_send);
-  }
   bool send = false;
-  if (safety_setup.hyundai_canfd_cluster_copy && msg_matches(msg, HYUNDAI_CLUSTER_ADDR, 2U)) {
-    hyundai_canfd_cluster_rx(msg);
-  }
-  if (safety_setup.hyundai_canfd_spas_piggyback) {
-    hyundai_canfd_spas_expire();
-  }
-  if (safety_setup.hyundai_canfd_spas_piggyback && msg_matches(msg, HYUNDAI_SPAS2_ADDR, 0U)) {
-    const bool valid = (GET_LEN(msg) == HYUNDAI_SPAS2_LEN) && hyundai_canfd_spas_checksum_valid(msg);
-    if (valid) {
-      const bool advancing = (safety.hyundai_spas_stock_run > 0U) &&
-                             (msg->data[2] == (uint8_t)(safety.hyundai_spas_stock_counter + 1U));
-      safety.hyundai_spas_stock_run = advancing ? safety_min_uint8(safety.hyundai_spas_stock_run + 1U, (uint8_t)HYUNDAI_SPAS_STOCK_RUN) : 1U;
-      safety.hyundai_spas_stock_counter = msg->data[2];
-      safety.hyundai_spas_stock_ts = safety_ts;
-      safety.hyundai_spas_stock_tick = safety.safety_mode_cnt;
-    } else {
-      safety.hyundai_spas_stock_run = 0U;
+  if (safety_setup.hyundai_canfd_cluster_cars && msg_matches(msg, HYUNDAI_CLUSTER_CARS_ADDR, 2U)) {
+    send = hyundai_canfd_cluster_cars_rx(msg, to_send);
+  } else {
+    if (safety_setup.hyundai_canfd_cluster_copy && msg_matches(msg, HYUNDAI_CLUSTER_ADDR, 2U)) {
+      hyundai_canfd_cluster_rx(msg);
     }
-
-    if (safety.hyundai_spas_request != 0U) {
-      // byte 3 0x01 and byte 7 0: no parking function active (E0: PDW / park view changes both)
-      const bool idle = (msg->data[3] == 0x01U) && (msg->data[7] == 0U) && (hyundai_canfd_spas_blinker(msg) == 0U);
-      if (valid && (safety.hyundai_spas_stock_run >= HYUNDAI_SPAS_STOCK_RUN) && idle) {
-        *to_send = *msg;
-        to_send->returned = 0U;
-        to_send->rejected = 0U;
-        to_send->data[2] = (uint8_t)(msg->data[2] + 1U);
-        to_send->data[16] = (uint8_t)((msg->data[16] & 0x1FU) | (uint8_t)((uint32_t)safety.hyundai_spas_request << 5U));
-        const uint32_t checksum = hyundai_common_canfd_compute_checksum(to_send);
-        to_send->data[0] = (uint8_t)(checksum & 0xFFU);
-        to_send->data[1] = (uint8_t)(checksum >> 8);
-        send = true;
+    if (safety_setup.hyundai_canfd_spas_piggyback) {
+      hyundai_canfd_spas_expire();
+    }
+    if (safety_setup.hyundai_canfd_spas_piggyback && msg_matches(msg, HYUNDAI_SPAS2_ADDR, 0U)) {
+      const bool valid = (GET_LEN(msg) == HYUNDAI_SPAS2_LEN) && hyundai_canfd_spas_checksum_valid(msg);
+      if (valid) {
+        const bool advancing = (safety.hyundai_spas_stock_run > 0U) &&
+                               (msg->data[2] == (uint8_t)(safety.hyundai_spas_stock_counter + 1U));
+        safety.hyundai_spas_stock_run = advancing ? safety_min_uint8(safety.hyundai_spas_stock_run + 1U, (uint8_t)HYUNDAI_SPAS_STOCK_RUN) : 1U;
+        safety.hyundai_spas_stock_counter = msg->data[2];
+        safety.hyundai_spas_stock_ts = safety_ts;
+        safety.hyundai_spas_stock_tick = safety.safety_mode_cnt;
+      } else {
+        safety.hyundai_spas_stock_run = 0U;
       }
-      safety.hyundai_spas_request = 0U;  // one request, at most one frame
+
+      if (safety.hyundai_spas_request != 0U) {
+        // byte 3 0x01 and byte 7 0: no parking function active (E0: PDW / park view changes both)
+        const bool idle = (msg->data[3] == 0x01U) && (msg->data[7] == 0U) && (hyundai_canfd_spas_blinker(msg) == 0U);
+        if (valid && (safety.hyundai_spas_stock_run >= HYUNDAI_SPAS_STOCK_RUN) && idle) {
+          *to_send = *msg;
+          to_send->returned = 0U;
+          to_send->rejected = 0U;
+          to_send->data[2] = (uint8_t)(msg->data[2] + 1U);
+          to_send->data[16] = (uint8_t)((msg->data[16] & 0x1FU) | (uint8_t)((uint32_t)safety.hyundai_spas_request << 5U));
+          const uint32_t checksum = hyundai_common_canfd_compute_checksum(to_send);
+          to_send->data[0] = (uint8_t)(checksum & 0xFFU);
+          to_send->data[1] = (uint8_t)(checksum >> 8);
+          send = true;
+        }
+        safety.hyundai_spas_request = 0U;  // one request, at most one frame
+      }
     }
   }
   return send;
@@ -728,6 +736,13 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *msg) {
     } else {
       safety.hyundai_mdps_tx_since_rx = safety_min_uint8(safety.hyundai_mdps_tx_since_rx + 1U, 255U);
       safety.hyundai_mdps_rx_since_copy = 0U;  // a copy reached the camera: keep blocking the real MDPS from it
+    }
+  }
+
+  if (msg->addr == 0x4B9U) {
+    const uint64_t payload = GET_BYTES_64_LE(msg, 0, 8);
+    if ((msg->extended != 0U) || ((payload != 0x000130328A800000ULL) && (payload != 0xFFFFFFFFFFFFFFFFULL))) {
+      tx = false;
     }
   }
 
@@ -912,6 +927,9 @@ static safety_config hyundai_canfd_init(uint16_t param) {
   safety_setup.hyundai_canfd_cluster_cars = safety_setup.hyundai_canfd_angle_steering &&
                                            GET_FLAG(param, HYUNDAI_PARAM_CANFD_CLUSTER_CARS);
 
+  // IONIQ 9 EV, OP long, camera SCC, angle (0x040D), optional SPAS and cluster cars, and both opt-in bits (0x8800).
+  safety_setup.hyundai_canfd_corner_radar = safety_setup.hyundai_longitudinal && ((param & 0x9FFFU) == 0x8C0DU);
+
   safety_config ret;
   if (safety_setup.hyundai_longitudinal) {
     if (safety_setup.hyundai_canfd_lka_steer_msg) {
@@ -969,7 +987,21 @@ static safety_config hyundai_canfd_init(uint16_t param) {
         SET_RX_CHECKS(hyundai_canfd_long_rx_checks, ret);
       }
 
-      if (safety_setup.hyundai_canfd_spas_piggyback) {
+      static const CanMsg hyundai_canfd_corner_tx_msgs[] = {
+        HYUNDAI_CANFD_LFA_STEERING_CAMERA_SCC_ANGLE_TX_MSGS(true)
+        HYUNDAI_CANFD_CLUSTER_COPY_TX_MSGS
+        {0x4B9, 2, 8, .check_relay = false},
+      };
+      static const CanMsg hyundai_canfd_corner_spas_tx_msgs[] = {
+        HYUNDAI_CANFD_LFA_STEERING_CAMERA_SCC_ANGLE_SPAS_TX_MSGS(true)
+        HYUNDAI_CANFD_CLUSTER_COPY_TX_MSGS
+        {0x4B9, 2, 8, .check_relay = false},
+      };
+      if (safety_setup.hyundai_canfd_corner_radar && safety_setup.hyundai_canfd_spas_piggyback) {
+        SET_TX_MSGS(hyundai_canfd_corner_spas_tx_msgs, ret);
+      } else if (safety_setup.hyundai_canfd_corner_radar) {
+        SET_TX_MSGS(hyundai_canfd_corner_tx_msgs, ret);
+      } else if (safety_setup.hyundai_canfd_spas_piggyback) {
         SET_TX_MSGS(hyundai_canfd_lfa_steering_camera_scc_angle_spas_tx_msgs, ret);
       } else if (safety_setup.hyundai_canfd_angle_steering) {
         SET_TX_MSGS(hyundai_canfd_lfa_steering_camera_scc_angle_tx_msgs, ret);
@@ -1087,7 +1119,9 @@ static bool hyundai_canfd_fwd_hook(int bus_num, int addr) {
   const bool mdps = (bus_num == 0) && (addr == 0xEA) && safety_setup.hyundai_canfd_angle_steering && hyundai_canfd_mdps_blocked();
   const bool cluster = (bus_num == 2) && (addr == (int)HYUNDAI_CLUSTER_ADDR) && safety_setup.hyundai_canfd_cluster_copy &&
                        hyundai_canfd_cluster_blocked();
-  return mdps || cluster;
+  // Like Carrot, keep vehicle navigation segments off CAM throughout replacement mode, including between bursts.
+  const bool corner = (bus_num == 0) && (addr == 0x4B9) && safety_setup.hyundai_canfd_corner_radar;
+  return mdps || cluster || corner;
 }
 
 static const safety_hooks hyundai_canfd_hooks = {

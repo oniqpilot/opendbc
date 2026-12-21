@@ -429,6 +429,7 @@ typedef struct {
   bool hyundai_canfd_angle_steering;  // steering by angle on LFA_ALT (0xCB), camera-SCC harness only
   bool hyundai_camera_main_gate;      // openpilot longitudinal needs the camera's MAIN on (CAN-FD angle steering only)
   bool hyundai_canfd_spas_piggyback;  // SPAS2 blinker piggyback, angle steering (camera-SCC harness) only
+  bool hyundai_canfd_corner_radar;    // opt-in camera 0x4B9 replacement
   bool hyundai_canfd_cluster_cars;    // RX-paced CCNC_0x162 glyph conversion
   bool hyundai_canfd_cluster_copy;    // openpilot's CCNC_0x161 display copy, angle steering
 

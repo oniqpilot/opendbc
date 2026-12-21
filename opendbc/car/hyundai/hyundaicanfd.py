@@ -143,14 +143,26 @@ def hide_cluster_prompts(dat: bytearray, hands_off: bool, scc_hold: bool) -> Non
     _set_field(dat, CLUSTER_ALERTS_5, 0)
 
 
+def create_corner_radar_activation(CAN, frame: int, cam_dat: bytes, fresh: bool) -> list[CanData]:
+  """Carrotpilot's six literal 0x4B9 frames every five seconds while OEM HDA is off."""
+  if not fresh or len(cam_dat) != 16 or (cam_dat[3] >> 6) != 0:
+    return []
+  phase = frame % 500
+  if phase in (10, 20, 30):
+    return [CanData(0x4B9, bytes.fromhex("00 00 80 8A 32 30 01 00"), CAN.CAM)]
+  if phase in (40, 50, 60):
+    return [CanData(0x4B9, b"\xff" * 8, CAN.CAM)]
+  return []
+
+
 def create_ccnc_copy(CAN, cam_dat: bytes, engaged: bool, main_on: bool, set_speed: float | None, lat_active: bool, *,
-                     scc_display: bool = True, hide_hands_off: bool = False, hide_scc_hold: bool = False) -> CanData:
+                     scc_display: bool = True, hide_hands_off: bool = False, hide_scc_hold: bool = False, gap_bars: int | None = None) -> CanData:
   """The camera's CCNC_0x161 (bus 2) to the cluster (bus 0) with openpilot's set speed, its color and the LFA icon.
 
   The ccNC cluster draws them from this frame, which the camera fills from its own SCC and LFA: under openpilot
   longitudinal it showed the camera's set speed (never below 30) and LFA state, and with stock longitudinal no LFA icon
   while openpilot steers (the camera's own LFA is idle). Only SETSPEED_SPEED (byte 25), SETSPEED (byte 26 bits 0-3),
-  SETSPEED_HUD (byte 22 bits 5-7), LFA_ICON (byte 28 bits 0-2) and the prompts hide_cluster_prompts may hide change; every
+  SETSPEED_HUD (byte 22 bits 5-7), optional gap (byte 24), LFA_ICON (byte 28 bits 0-2) and the prompts hide_cluster_prompts may hide change; every
   other warning, pop-up and chime, the counter and bit 227 stay the camera's (the panda refuses anything else, hyundai_canfd.h).
     - scc_display (openpilot longitudinal): engaged: white, openpilot's set speed; MAIN on, not engaged: gray, openpilot's
       set speed; MAIN off: the camera's. No set speed (None, unset) or one outside 1..254 keeps the camera's byte. No 30
@@ -159,6 +171,9 @@ def create_ccnc_copy(CAN, cam_dat: bytes, engaged: bool, main_on: bool, set_spee
       on); else the camera's.
   """
   dat = bytearray(cam_dat)
+  # Carrotpilot writes leadDistanceBars directly. The existing three personality levels use spacing style 3.
+  if scc_display and gap_bars in (1, 2, 3):
+    dat[24] = (gap_bars << 4) | 3
   color = CLUSTER_ENGAGED if engaged else CLUSTER_STANDBY if main_on else None
   if scc_display and color is not None:
     dat[26] = (dat[26] & 0xF0) | color
