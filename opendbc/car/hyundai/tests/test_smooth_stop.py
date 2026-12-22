@@ -63,7 +63,38 @@ class TestShaper(unittest.TestCase):
     for _ in range(5000):
       args = (rng.random() < 0.95, rng.random() < 0.7, rng.uniform(-3.5, 2.0), rng.uniform(-3.5, 2.0), rng.uniform(0, 3),
               rng.uniform(0, 3), rng.uniform(-3, 2), rng.random() < 0.3, rng.random() < 0.05)
-      self.assertEqual(s.update(*args), (args[1], args[2]))
+      self.assertEqual(s.update(*args, pitch=0.08), (args[1], args[2]))
+
+  def test_uphill_glide_builds_brake_and_latches_hold(self):
+    s = SmoothStop()
+    request = -0.20
+    for i in range(45):
+      stop_req, next_request = s.update(True, True, max(-2.0, -0.22 - i * 0.02), request,
+                                        0.3, 0.3, -0.15, False, False, pitch=0.08)
+      self.assertFalse(stop_req)
+      self.assertLessEqual(request - next_request, ss.HOLD_JERK * ss.DT + 1e-9)
+      request = next_request
+    self.assertLess(request, -0.85)
+    for i in range(10):
+      stop_req, held = s.update(True, True, -1.12 - i * 0.02, request, 0.105, 0.105, -0.15, False, False, pitch=math.nan)
+      self.assertFalse(stop_req)
+      self.assertEqual(held, request)
+    stop_req, held = s.update(True, True, -1.32, request, 0.09, 0.10, -0.15, True, False, pitch=0.02)
+    self.assertTrue(stop_req)
+    self.assertEqual(held, request)
+    stop_req, held = s.update(True, True, -1.34, held, 0.0, 0.0, 0.0, True, False)
+    self.assertTrue(stop_req)
+    self.assertEqual(held, request)
+    self.assertEqual(s.update(True, False, 0.1, held, 0.0, 0.0, 0.0, True, False, pitch=0.08), (False, 0.1))
+    self.assertEqual(s.uphill_request, 0.0)
+
+  def test_unusable_pitch_keeps_flat_handoff(self):
+    for pitch in (-0.08, 0.02, math.nan, math.inf, 0.8):
+      with self.subTest(pitch=pitch):
+        reference, candidate = SmoothStop(), SmoothStop()
+        for speed in (0.3, 0.2, 0.10, 0.09, 0.05, 0.0):
+          args = (True, True, -0.25, -0.20, speed, speed, -0.15, speed <= 0.1, False)
+          self.assertEqual(reference.update(*args), candidate.update(*args, pitch=pitch))
 
   def test_not_stopping_or_inactive_passes_and_resets(self):
     s = SmoothStop()
@@ -327,7 +358,7 @@ def decode_scc(dat: bytes) -> tuple[int, float]:
 class TestController(unittest.TestCase):
   """The Ioniq 9 controller (openpilot long, angle steering) through the panda's safety: what reaches the car."""
 
-  def run_stop(self, enabled, patch_identity=False, brake_at=None, fcw_at=None):
+  def run_stop(self, enabled, patch_identity=False, brake_at=None, fcw_at=None, pitch=0.0):
     loop = Loop(alpha_long=True)
     loop.set_speed(10.)
     for _ in range(10):
@@ -335,7 +366,7 @@ class TestController(unittest.TestCase):
     loop.engage()
     loop.CI.CC.smooth_stop.enabled = enabled
     if patch_identity:
-      loop.CI.CC.smooth_stop.update = lambda active, stopping, accel, *a: (stopping, accel)
+      loop.CI.CC.smooth_stop.update = lambda active, stopping, accel, *a, **kw: (stopping, accel)
     car = Car(v=0.30, a=-0.22)
     stock = -0.22
     out = []
@@ -349,6 +380,7 @@ class TestController(unittest.TestCase):
       loop.rx()
       CC = structs.CarControl()
       CC.enabled = CC.longActive = True
+      CC.orientationNED = [0.0, pitch, 0.0]
       CC.hudControl.setSpeed = 30 / 3.6
       CC.actuators.accel = stock
       CC.actuators.longControlState = LongCtrlState.stopping if stopping else LongCtrlState.pid
@@ -388,6 +420,14 @@ class TestController(unittest.TestCase):
     self.assertLess(decode_scc(by[88])[1], 0.0)  # gliding just before
     self.assertEqual(scc_accel(by[90]), (0, 0))  # exactly zero on the first brake frame
     self.assertEqual(loop.CI.CC.smooth_stop.phase, Phase.idle)
+
+  def test_uphill_starts_hold_earlier_on_the_wire(self):
+    flat, _ = self.run_stop(enabled=True)
+    uphill, _ = self.run_stop(enabled=True, pitch=0.08)
+    flat_edge = next((i, a) for i, d in flat for stop, a in [decode_scc(d)] if stop)
+    uphill_edge = next((i, a) for i, d in uphill for stop, a in [decode_scc(d)] if stop)
+    self.assertLess(uphill_edge[0], flat_edge[0])
+    self.assertLess(uphill_edge[1], flat_edge[1])
 
   def test_fcw_on_the_hud_ends_the_glide_on_the_wire(self):
     frames, loop = self.run_stop(enabled=True, fcw_at=80)

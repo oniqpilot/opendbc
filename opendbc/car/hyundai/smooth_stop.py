@@ -21,6 +21,8 @@ SmoothStop instead, for a stop episode that starts slowly (at most ENTRY_SPEED, 
   SETTLE_SPEED or the standstill flag (one-way timer), StopReq goes to 1. The request stays at the glide value for
   HOLD_DELAY (the wheels report the last centimetres late) and then firms up toward the stock request at HOLD_JERK
   (stock's own stopping rate): the firm hold comes after the stop, as the driver's (0.9-1.7 s after rest, 12-13).
+- uphill hand-over: use the existing stopping ramp to build up to a grade-based request during the glide. At
+  SETTLE_SPEED assert StopReq, and keep that request during HOLD_DELAY before firming to the full stock request.
 - fallback: any rail raises StopReq at once. If the car is not slowing, the request ramps from the glide value toward
   stock at HOLD_JERK. All other rails pass the stock request through immediately. FCW, the switch, bad input and a
   jump in the stock request also cancel a running fallback ramp. A stop that does not meet the entry conditions
@@ -36,6 +38,8 @@ rest, and to a StopReq raised at STOP_SPEED (about 0.4 s before rest, unmodelled
 """
 import math
 from enum import StrEnum
+
+from opendbc.car import ACCELERATION_DUE_TO_GRAVITY
 
 DT = 0.02  # SCC_CONTROL is sent at 50 Hz; update() runs once per sent frame
 
@@ -57,6 +61,9 @@ SETTLE_TIME = 1.0  # s, one-way; the car rests 0.2-0.8 s after 0.10 m/s in gentl
 STOP_SPEED = 0.05  # m/s; hand over at once
 HOLD_DELAY = 0.5  # s after the hand-over with the glide request kept, then it firms up
 HOLD_JERK = 1.0  # m/s^3; then the request firms up toward stock at stock's stopping rate
+UPHILL_PITCH_MIN = math.atan(0.03)  # 3% grade, positive pitch is uphill
+UPHILL_PITCH_MAX = math.radians(20.0)  # reject implausible pose for this low-speed hand-off
+UPHILL_MAX_DECEL = 0.9  # m/s^2; cap the request added during the glide
 MAX_TIME = 3.0  # s of glide before the settle window, else fallback (predicted glides: 1.2-2.2 s)
 MAX_DISTANCE = 0.60  # m rolled during the glide, else fallback (predicted glides on 39 stops: 0.09-0.45 m)
 STALL_SPEED = 0.10  # m/s (= SETTLE_SPEED: a crawl just above the settle band is caught)
@@ -135,6 +142,7 @@ class SmoothStop:
     self.distance = 0.0
     self.min_speed = 0.0
     self.hold_time = 0.0
+    self.uphill_request = 0.0
     self.glide_offset = 0.0  # the offset in use (followed during the glide, then kept)
     self.stock_last = 0.0  # stock's request last frame
     self.fallback_ramp: float | None = None
@@ -169,10 +177,11 @@ class SmoothStop:
     self.min_speed = speed
 
   def update(self, active: bool, stopping: bool, accel: float, accel_last: float, v_ego: float, v_ego_raw: float,
-             a_ego: float, standstill: bool, fcw: bool) -> tuple[bool, float]:
+             a_ego: float, standstill: bool, fcw: bool, *, pitch: float = 0.0) -> tuple[bool, float]:
     """One SCC_CONTROL frame. Returns (StopReq, request).
     active: openpilot long is sending a live request this frame (engaged, no brake, no gas override).
-    stopping, accel: what stock would send. accel_last: the request sent on the previous frame."""
+    stopping, accel: what stock would send. accel_last: the request sent on the previous frame.
+    pitch: calibrated vehicle pitch in radians, positive uphill. Zero when unavailable."""
     finite = all(math.isfinite(x) for x in (v_ego, v_ego_raw, a_ego, accel, accel_last))  # each one, before max()
     speed = max(v_ego, v_ego_raw) if finite else math.nan
     self.observe(active and self.enabled, stopping, accel_last, speed, a_ego)
@@ -197,16 +206,24 @@ class SmoothStop:
         self._enter(speed, standstill, accel, accel_last, fcw)
 
     if self.phase == Phase.glide:
+      if UPHILL_PITCH_MIN <= pitch <= UPHILL_PITCH_MAX:
+        # Retain the last uphill target for this stop if pitch drops out during the hand-off.
+        self.uphill_request = -min(UPHILL_MAX_DECEL, END_DECEL + ACCELERATION_DUE_TO_GRAVITY * math.sin(pitch))
       self._glide(speed, a_ego, standstill)
     if self.phase == Phase.glide:
       self.glide_offset = self.offset()  # followed during the glide (observe); latched once the settle window opens
       raw = glide_target(speed, self.gain) - self.glide_offset
       self.value = min(0.0, max(self.value - APPLY_JERK * DT, min(raw, self.value + RELEASE_JERK * DT)))
+      if self.uphill_request:
+        # Rate-limit from the last value actually sent, including the first shaped frame.
+        self.value = min(self.value, max(accel, self.uphill_request, accel_last - HOLD_JERK * DT))
       return False, self.value
     if self.phase == Phase.hold:
       self.hold_time += DT
       if self.hold_time > HOLD_DELAY:
         self.value = max(accel, self.value - HOLD_JERK * DT)
+      elif self.uphill_request:
+        self.value = min(self.value, max(accel, self.uphill_request, self.value - HOLD_JERK * DT))
       return True, self.value
     if self.fallback_ramp is not None:
       if self.enabled and finite and not fcw and not stock_jump:
@@ -235,5 +252,6 @@ class SmoothStop:
       return
     if self.settle_time > 0.0 or standstill or speed <= SETTLE_SPEED:
       self.settle_time += DT  # one-way: a creep back above the band does not extend it
-    if speed <= STOP_SPEED or self.settle_time >= SETTLE_TIME:
+    uphill_handoff = self.uphill_request < 0.0 and speed <= SETTLE_SPEED
+    if speed <= STOP_SPEED or self.settle_time >= SETTLE_TIME or uphill_handoff:
       self.phase, self.reason = Phase.hold, "handoff"

@@ -319,10 +319,11 @@ class CarController(CarControllerBase):
           # this frame's CAN, as for steering: exactly 0 on the frame the panda stops allowing accel (brake, gas)
           long_enabled = long_enabled and not CS.out.brakePressed
           gas_override = gas_override or CS.out.gasPressed
-        # oniq smooth stop: StopReq waits until the car rests, the request tapers (smooth_stop.py); off: unchanged
+        # Pass the calibrated vehicle pitch on the Ioniq 9, where the uphill handoff has recorded evidence.
+        pitch = CC.orientationNED[1] if self.CP.carFingerprint == CAR.HYUNDAI_IONIQ_9 and len(CC.orientationNED) == 3 else 0.0
         stopping, accel = self.smooth_stop.update(long_enabled and not gas_override, stopping, accel, self.accel_last,
                                                   CS.out.vEgo, CS.out.vEgoRaw, CS.out.aEgo, CS.out.standstill,
-                                                  hud_control.visualAlert == VisualAlert.fcw)
+                                                  hud_control.visualAlert == VisualAlert.fcw, pitch=pitch)
         can_sends.append(hyundaicanfd.create_acc_control(self.packer, self.CAN, long_enabled, self.accel_last, accel, stopping, gas_override,
                                                          set_speed_in_units, hud_control))
         if self.angle_control:
