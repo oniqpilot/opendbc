@@ -267,6 +267,21 @@ class TestShaper(unittest.TestCase):
       self.assertEqual(s.reason, "fallback_off")
       self.assertEqual(s.output(-0.36), -0.36)
 
+  def test_switch_off_cancels_running_stall_fallback_ramp(self):
+    s = self._glide()
+    s.stall_time = ss.STALL_TIME - ss.DT / 2
+    glide_request = s.value
+    stop, request = s.update(True, True, -0.34, glide_request, 0.29, 0.29, 0.0, False, False)
+    self.assertEqual(s.reason, "fallback_not_slowing")
+    self.assertTrue(stop)
+    self.assertAlmostEqual(request, glide_request - ss.HOLD_JERK * ss.DT)
+    self.assertEqual(s.output(-0.34), request)
+    s.enabled = False
+    self.assertEqual(s.update(True, True, -0.36, request, 0.29, 0.29, 0.0, False, False), (True, -0.36))
+    self.assertEqual(s.output(-0.36), -0.36)
+    s.enabled = True
+    self.assertEqual(s.update(True, True, -0.38, -0.36, 0.29, 0.29, 0.0, False, False), (True, -0.38))
+
   def test_fcw_falls_back_in_the_hold(self):
     s = self._hold()
     self.assertEqual(s.update(True, True, -0.36, s.value, 0.0, 0.0, -0.1, True, True), (True, -0.36))
