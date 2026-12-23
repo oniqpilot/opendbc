@@ -354,6 +354,15 @@ typedef struct {
   // angle steering, openpilot longitudinal: acc_main_on is the camera's own SCC_CONTROL MainMode_ACC (its MAIN), fresh
   uint8_t hyundai_camera_main_fresh;        // real MDPS frames before the camera's last SCC_CONTROL counts as stale
   uint32_t hyundai_camera_main_ts;          // safety_ts of the camera's last valid SCC_CONTROL (stale by the clock too)
+  bool hyundai_camera_main_known;           // acc_main_on is what the camera said last (false: stale, invalid or never seen)
+  // standstill engage (see hyundai_canfd.h)
+  bool hyundai_driver_main;                 // controls came from a SET / RES press at a standstill, not the camera's MAIN
+  uint8_t hyundai_standstill_button;        // HYUNDAI_STANDSTILL_* or the HYUNDAI_BTN_* held since a standstill press
+  uint8_t hyundai_standstill_counter;       // counter of the last button frame
+  uint32_t hyundai_standstill_ts;           // safety_ts of the last button frame
+  uint32_t hyundai_standstill_wheel_ts;     // safety_ts and safety_mode_cnt of the last wheel speed frame
+  uint32_t hyundai_standstill_wheel_tick;
+  uint32_t hyundai_standstill_tick;         // safety_mode_cnt then
   // SPAS2 blinker piggyback (0x16A on bus 0, see hyundai_canfd.h): openpilot's request and the parking ECU's stock stream
   uint8_t hyundai_spas_request;            // BLINKER_CONTROL openpilot asked for and is not yet sent: 0 none, 3 left, 4 right
   uint8_t hyundai_spas_stock_counter;      // counter of the last valid stock SPAS2
@@ -428,6 +437,7 @@ typedef struct {
   bool hyundai_canfd_lka_steer_msg_alt;
   bool hyundai_canfd_angle_steering;  // steering by angle on LFA_ALT (0xCB), camera-SCC harness only
   bool hyundai_camera_main_gate;      // openpilot longitudinal needs the camera's MAIN on (CAN-FD angle steering only)
+  bool hyundai_canfd_standstill_engage;  // SET / RES at a standstill enters controls with the camera's MAIN off (opt-in)
   bool hyundai_canfd_spas_piggyback;  // SPAS2 blinker piggyback, angle steering (camera-SCC harness) only
   bool hyundai_canfd_corner_radar;    // opt-in camera 0x4B9 replacement
   bool hyundai_canfd_cluster_cars;    // RX-paced CCNC_0x162 glyph conversion

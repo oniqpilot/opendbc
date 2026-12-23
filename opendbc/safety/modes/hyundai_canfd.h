@@ -97,12 +97,42 @@ static uint32_t hyundai_canfd_get_checksum(const CANPacket_t *msg) {
 // Angle steering with openpilot longitudinal: the camera keeps its own SCC and its MAIN (SCC_CONTROL MainMode_ACC on bus 2,
 // 50 Hz) while openpilot's SCC_CONTROL drives the car. The camera boots with MAIN off and turns it on only at the driver's
 // MAIN press (Ioniq 9, 2026-12-17); it stays on through the camera's own brake exit (ACCMode 4). openpilot controls are
-// allowed only while the camera's MAIN is on: SET / RES enter controls only then, and MAIN off, a stale camera SCC_CONTROL
-// or an invalid one (checksum / counter, RX check) exits them. Staleness is counted in real MDPS frames (100 Hz), like the
+// allowed only while the camera's MAIN is on (the one exception is the standstill engage below): SET / RES enter controls
+// only then, and MAIN off, a stale camera SCC_CONTROL or an invalid one (checksum / counter, RX check) exits them. Staleness is counted in real MDPS frames (100 Hz), like the
 // MDPS copy, so the two safety copies agree: two per camera frame, at most 4 in the logs. It is also bounded by the clock,
 // so MAIN expires when the MDPS frames stop too. A MAIN that is stale or comes from an invalid check is unknown, which is off.
 #define HYUNDAI_CAMERA_MAIN_FRESH_FRAMES 10U        // ~100 ms without the camera's SCC_CONTROL: its MAIN is unknown
 #define HYUNDAI_CAMERA_MAIN_MAX_AGE_US 100000U      // the same ~100 ms by the clock, independent of the MDPS frames
+
+// Standstill engage (safety_setup.hyundai_canfd_standstill_engage, opt-in): the camera refuses its own MAIN at a standstill
+// without a lead, so there one physical SET or RES press and release enters controls without it (driver_main). Only while the
+// camera is known to say MAIN off (a fresh, valid SCC_CONTROL) and only when press and release are both on the car's own
+// button frames (0x1CF, bus 0) with fresh wheel speeds at a standstill the whole time: the press must follow a frame with no
+// button, and movement, a gap in the wheel frames, the camera's MAIN, another button or a missing button frame drops it. No
+// openpilot frame ever enters controls. exit_controls() clears driver_main and the press, so every exit (brake, cancel, heartbeat, RX checks, stale
+// camera) ends both, and so does an invalid frame of any checked message, even between two button frames. A MAIN press ends
+// it too, and the camera's own MAIN coming on, which is the gate again from then on.
+#define HYUNDAI_STANDSTILL_NOT_READY 0U
+#define HYUNDAI_STANDSTILL_MAX_COUNTER 14U
+#define HYUNDAI_STANDSTILL_IDLE 8U                  // the last button frame had no button; HYUNDAI_BTN_*: that button is held
+#define HYUNDAI_STANDSTILL_MAX_GAP_US 100000U       // between button frames (50 Hz), and the age of the wheel speeds (100 Hz)
+
+// The 1 Hz safety tick count covers a silence long enough for the microsecond timer to wrap (more than one tick apart is far
+// past any window used here)
+static bool hyundai_canfd_spas_expired(uint32_t ts, uint32_t tick, uint32_t window_us) {
+  return (safety_get_ts_elapsed(safety_ts, ts) >= window_us) || ((safety.safety_mode_cnt - tick) > 1U);
+}
+
+// MAIN as the controls gate sees it: the camera's, or the driver's own press at a standstill while its controls last
+static bool hyundai_canfd_main_on(void) {
+  return safety.acc_main_on || safety.hyundai_driver_main;
+}
+
+static void hyundai_canfd_camera_main_unknown(void) {
+  safety.acc_main_on = false;
+  safety.hyundai_camera_main_known = false;
+  exit_controls();
+}
 
 // true while the real MDPS 0xEA is kept from the camera (see above). The fwd hook sees no payload and runs before the RX hook,
 // so a frame is forwarded on the state its predecessors left; the Lv2 and op-LFA terms cover that one-frame lag.
@@ -132,8 +162,7 @@ static void hyundai_canfd_mdps_rx(const CANPacket_t *msg) {
       safety.hyundai_camera_main_fresh--;
     }
     if (safety.hyundai_camera_main_fresh == 0U) {
-      safety.acc_main_on = false;  // the camera's MAIN is unknown: no controls until a fresh frame shows it on
-      exit_controls();
+      hyundai_canfd_camera_main_unknown();  // no controls until a fresh frame shows the camera's MAIN
     }
   }
 }
@@ -152,8 +181,7 @@ static void hyundai_canfd_camera_main_check(void) {
   }
   bool recent = safety_get_ts_elapsed(safety_ts, safety.hyundai_camera_main_ts) <= HYUNDAI_CAMERA_MAIN_MAX_AGE_US;
   if (!check_valid || !recent) {
-    safety.acc_main_on = false;
-    exit_controls();
+    hyundai_canfd_camera_main_unknown();
   }
 }
 
@@ -161,9 +189,61 @@ static void hyundai_canfd_camera_main_rx(const CANPacket_t *msg) {
   safety.acc_main_on = GET_BIT(msg, 66U);  // MainMode_ACC
   safety.hyundai_camera_main_fresh = HYUNDAI_CAMERA_MAIN_FRESH_FRAMES;
   safety.hyundai_camera_main_ts = safety_ts;
-  if (!safety.acc_main_on) {
+  safety.hyundai_camera_main_known = true;
+  if (safety.acc_main_on) {
+    safety.hyundai_driver_main = false;  // the camera's own MAIN is the gate again
+    safety.hyundai_standstill_button = HYUNDAI_STANDSTILL_NOT_READY;
+  }
+  if (!hyundai_canfd_main_on() && safety.controls_allowed) {  // else nothing to exit, and a press on its way stays
     exit_controls();
   }
+}
+
+// at a standstill by wheel speeds that are valid and recent
+static bool hyundai_canfd_standing(void) {
+  bool recent = false;
+  const safety_config *cfg = &safety_setup.current_safety_config;
+  for (int i = 0; i < cfg->rx_checks_len; i++) {
+    if (cfg->rx_checks[i].msg[0].addr == 0xa0U) {
+      const RxStatus *status = &safety.rx_status[i];
+      recent = status->msg_seen && is_msg_valid(i) &&
+               (safety_get_ts_elapsed(safety_ts, status->last_timestamp) < HYUNDAI_STANDSTILL_MAX_GAP_US);
+    }
+  }
+  return recent && !safety.vehicle_moving;
+}
+
+// one button frame (0x1CF, bus 0) with the standstill engage on, after the common button check (which the camera's MAIN gates)
+static void hyundai_canfd_standstill_buttons(uint8_t cruise_button, bool main_button, uint8_t counter) {
+  // the car's button counter runs 0-14 (never 15), so after 14 comes 0
+  const uint8_t last = safety.hyundai_standstill_counter;
+  const bool next = counter == ((last < HYUNDAI_STANDSTILL_MAX_COUNTER) ? (last + 1U) : 0U);
+  const bool gap = !next || hyundai_canfd_spas_expired(safety.hyundai_standstill_ts, safety.hyundai_standstill_tick,
+                                                       HYUNDAI_STANDSTILL_MAX_GAP_US);
+  const uint8_t before = gap ? HYUNDAI_STANDSTILL_NOT_READY : safety.hyundai_standstill_button;
+  const bool ready = safety.hyundai_camera_main_known && !safety.acc_main_on && hyundai_canfd_standing();
+  const bool enable_button = (cruise_button == HYUNDAI_BTN_RESUME) || (cruise_button == HYUNDAI_BTN_SET);
+
+  uint8_t now = HYUNDAI_STANDSTILL_NOT_READY;
+  if (main_button) {
+    if (safety.hyundai_driver_main) {
+      exit_controls();
+    }
+  } else if (cruise_button == 0U) {
+    now = HYUNDAI_STANDSTILL_IDLE;
+    if (ready && ((before == HYUNDAI_BTN_RESUME) || (before == HYUNDAI_BTN_SET))) {
+      safety.hyundai_driver_main = true;
+      enter_controls();
+    }
+  } else if (enable_button && ready && ((before == HYUNDAI_STANDSTILL_IDLE) || (before == cruise_button))) {
+    now = cruise_button;
+  } else {
+    // another button, or a press that did not start here: not ready until a frame with no button
+  }
+  safety.hyundai_standstill_button = now;
+  safety.hyundai_standstill_counter = counter;
+  safety.hyundai_standstill_ts = safety_ts;
+  safety.hyundai_standstill_tick = safety.safety_mode_cnt;
 }
 
 static void hyundai_canfd_camera_lfa_alt_rx(const CANPacket_t *msg) {
@@ -250,6 +330,9 @@ static void hyundai_canfd_rx_hook(const CANPacket_t *msg) {
       main_button = GET_BIT(msg, 34U);
     }
     hyundai_common_cruise_buttons_check(cruise_button, main_button);
+    if (safety_setup.hyundai_canfd_standstill_engage) {
+      hyundai_canfd_standstill_buttons(cruise_button, main_button, hyundai_canfd_get_counter(msg));
+    }
   }
 
   // gas press, different for EV, hybrid, and ICE models
@@ -276,6 +359,13 @@ static void hyundai_canfd_rx_hook(const CANPacket_t *msg) {
     uint32_t rr = (GET_BYTES_LE(msg, 14, 2)) & 0x3FFFU;
     safety.vehicle_moving = (fl > HYUNDAI_STANDSTILL_THRSLD) || (fr > HYUNDAI_STANDSTILL_THRSLD) ||
                      (rl > HYUNDAI_STANDSTILL_THRSLD) || (rr > HYUNDAI_STANDSTILL_THRSLD);
+    // a move, or a gap in these frames, between two button frames counts
+    if (safety.vehicle_moving || hyundai_canfd_spas_expired(safety.hyundai_standstill_wheel_ts, safety.hyundai_standstill_wheel_tick,
+                                                            HYUNDAI_STANDSTILL_MAX_GAP_US)) {
+      safety.hyundai_standstill_button = HYUNDAI_STANDSTILL_NOT_READY;
+    }
+    safety.hyundai_standstill_wheel_ts = safety_ts;
+    safety.hyundai_standstill_wheel_tick = safety.safety_mode_cnt;
 
     // the angle limits depend on speed: average wheel speed, 0.03125 kph
     if (safety_setup.hyundai_canfd_angle_steering) {
@@ -366,12 +456,7 @@ static bool hyundai_canfd_spas_checksum_valid(const CANPacket_t *msg) {
 }
 
 // the stock run ends HYUNDAI_SPAS_STOCK_FRESH_US after the last valid stock frame, a request HYUNDAI_SPAS_REQUEST_US after
-// it was taken; called for every frame both hooks see. The 1 Hz safety tick count covers a silence long enough for the
-// microsecond timer to wrap (more than one tick apart is far past either window)
-static bool hyundai_canfd_spas_expired(uint32_t ts, uint32_t tick, uint32_t window_us) {
-  return (safety_get_ts_elapsed(safety_ts, ts) >= window_us) || ((safety.safety_mode_cnt - tick) > 1U);
-}
-
+// it was taken; called for every frame both hooks see
 static void hyundai_canfd_spas_expire(void) {
   if (hyundai_canfd_spas_expired(safety.hyundai_spas_stock_ts, safety.hyundai_spas_stock_tick, HYUNDAI_SPAS_STOCK_FRESH_US)) {
     safety.hyundai_spas_stock_run = 0U;
@@ -403,7 +488,7 @@ static bool hyundai_canfd_spas_request_violation(const CANPacket_t *msg) {
 // openpilot sends one copy of each camera frame on bus 0 that differs from it only in:
 //   - SETSPEED_SPEED (byte 25): the set speed, only while the copy shows openpilot's cruise state (SETSPEED 1 or 3, below);
 //   - SETSPEED (byte 26 bits 0-3) and SETSPEED_HUD (byte 22 bits 5-7): the camera's value, 1 GRAY (standby) while the
-//     camera's MAIN is on (acc_main_on, the panda's controls gate), or 3 WHITE (engaged) while controls are allowed;
+//     MAIN is on (hyundai_canfd_main_on, the panda's controls gate), or 3 WHITE (engaged) while controls are allowed;
 //   - LFA_ICON (byte 28 bits 0-2; bit 3 stays the camera's): the camera's value, 1 GRAY while MAIN is on, or 2 GREEN while
 //     controls are allowed;
 //   - its checksum. The counter is the camera frame's own.
@@ -752,15 +837,16 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *msg) {
 
   // the cluster display copy (allowed on bus 0 with angle steering only)
   if (msg->addr == HYUNDAI_CLUSTER_ADDR) {
-    const bool now_ok = !hyundai_canfd_cluster_copy_violation(msg, safety.acc_main_on, safety.controls_allowed);
+    const bool main_on = hyundai_canfd_main_on();
+    const bool now_ok = !hyundai_canfd_cluster_copy_violation(msg, main_on, safety.controls_allowed);
     // a blocked frame's copy may show the state the last accepted copy was checked under (see the cluster copy above)
     const bool grace_ok = !now_ok && safety.hyundai_cluster_cam_blocked &&
-                          !hyundai_canfd_cluster_copy_violation(msg, safety.hyundai_cluster_prev_main || safety.acc_main_on,
+                          !hyundai_canfd_cluster_copy_violation(msg, safety.hyundai_cluster_prev_main || main_on,
                                                                 safety.hyundai_cluster_prev_controls || safety.controls_allowed);
     if (now_ok || grace_ok) {
       safety.hyundai_cluster_cam_copied = true;
       safety.hyundai_cluster_copy_fresh = now_ok ? HYUNDAI_CLUSTER_UNBLOCK_FRAMES : 0U;
-      safety.hyundai_cluster_prev_main = safety.acc_main_on;
+      safety.hyundai_cluster_prev_main = main_on;
       safety.hyundai_cluster_prev_controls = safety.controls_allowed;
     } else {
       tx = false;
@@ -845,6 +931,8 @@ static safety_config hyundai_canfd_init(uint16_t param) {
   const uint16_t HYUNDAI_PARAM_CANFD_ANGLE_STEERING = 1024;
   const uint16_t HYUNDAI_PARAM_CANFD_SPAS_PIGGYBACK = 8192;
   const uint16_t HYUNDAI_PARAM_CANFD_CLUSTER_CARS = 16384;
+  // opt-ins without a free param bit, in the alternative experience (set before the mode)
+  const int HYUNDAI_ALT_EXP_STANDSTILL_ENGAGE = 256;
 
   static const CanMsg HYUNDAI_CANFD_LKA_STEER_MSG_TX_MSGS[] = {
     HYUNDAI_CANFD_LKA_STEER_MSG_COMMON_TX_MSGS(0, 1)
@@ -921,6 +1009,8 @@ static safety_config hyundai_canfd_init(uint16_t param) {
   safety_setup.hyundai_canfd_angle_steering = GET_FLAG(param, HYUNDAI_PARAM_CANFD_ANGLE_STEERING) &&
                                               safety_setup.hyundai_camera_scc && !safety_setup.hyundai_canfd_lka_steer_msg;
   safety_setup.hyundai_camera_main_gate = safety_setup.hyundai_longitudinal && safety_setup.hyundai_canfd_angle_steering;
+  safety_setup.hyundai_canfd_standstill_engage = safety_setup.hyundai_camera_main_gate && !safety_setup.hyundai_canfd_alt_buttons &&
+                                                 GET_FLAG(safety_setup.alternative_experience, HYUNDAI_ALT_EXP_STANDSTILL_ENGAGE);
   safety_setup.hyundai_canfd_spas_piggyback = GET_FLAG(param, HYUNDAI_PARAM_CANFD_SPAS_PIGGYBACK) &&
                                              safety_setup.hyundai_canfd_angle_steering;
   safety_setup.hyundai_canfd_cluster_copy = safety_setup.hyundai_canfd_angle_steering;

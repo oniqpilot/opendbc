@@ -576,6 +576,9 @@ static void enter_controls(void) {
 
 static void exit_controls(void) {
   safety.controls_allowed = false;
+  // the Ioniq 9 standstill engage (hyundai_canfd.h): every exit, and every invalid frame, ends it and drops a press on its way
+  safety.hyundai_driver_main = false;
+  safety.hyundai_standstill_button = 0U;
 }
 
 static void pcm_cruise_check(bool cruise_engaged) {

@@ -6,6 +6,7 @@ from opendbc.can import CANDefine, CANParser
 from opendbc.car import Bus, create_button_events, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.hyundai.hyundaicanfd import CanBus
+from opendbc.car.hyundai.standstill_engage import StandstillEngage
 from opendbc.car.hyundai.values import HyundaiFlags, CAR, DBC, Buttons, CarControllerParams
 from opendbc.car.interfaces import CarStateBase
 
@@ -59,6 +60,7 @@ class CarState(CarStateBase):
                                  "CRUISE_BUTTONS"
     self.is_metric = False
     self.buttons_counter = 0
+    self.standstill_engage = StandstillEngage()  # off unless card turns it on with the panda's opt-in
 
     # angle control: the last real MDPS frame and the camera's own LFA_ALT request, for the MDPS copy to the camera, and
     # mdps_pending: a new real MDPS frame (its rx time moved) not yet taken by the controller. CarState only ever sets it, so
@@ -348,6 +350,10 @@ class CarState(CarStateBase):
     self.main_buttons.extend(cp.vl_all[self.cruise_btns_msg_canfd]["ADAPTIVE_CRUISE_MAIN_BTN"])
     self.lda_button = cp.vl[self.cruise_btns_msg_canfd]["LDA_BTN"]
     self.buttons_counter = cp.vl[self.cruise_btns_msg_canfd]["COUNTER"]
+    if self.standstill_engage.enabled:
+      # SET / RES at a full stop: the panda enters controls with the camera's MAIN off, so cruise is available with it
+      if self.standstill_engage.update_can(cp, cp_cam, ret.brakePressed):
+        ret.cruiseState.available = cp.vl["TCS"]["ACCEnable"] == 0
     ret.accFaulted = cp.vl["TCS"]["ACCEnable"] != 0  # 0 ACC CONTROL ENABLED, 1-3 ACC CONTROL DISABLED
 
     if self.CP.flags & HyundaiFlags.CANFD_LKA_STEER_MSG:

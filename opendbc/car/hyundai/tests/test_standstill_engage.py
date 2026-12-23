@@ -1,0 +1,327 @@
+"""SET / RES at a full stop with the camera's MAIN off: the host side against the real car port and the real panda safety."""
+import random
+import unittest
+from types import SimpleNamespace as NS
+
+from opendbc.car.hyundai.standstill_engage import ENGAGE_FRAMES, STOPPED_FRAMES, StandstillEngage
+from opendbc.car.hyundai.tests.test_hyundai_ioniq9_controller import Loop, cluster_fields
+from opendbc.car.hyundai.values import Buttons
+from opendbc.car.structs import CarParams, car
+from opendbc.safety import ALTERNATIVE_EXPERIENCE
+
+ButtonType = car.CarState.ButtonEvent.Type
+SET, RES, NONE, CANCEL = Buttons.SET_DECEL, Buttons.RES_ACCEL, Buttons.NONE, Buttons.CANCEL
+
+
+class StopLoop(Loop):
+  """the car stopped with the camera's MAIN off, card's opt-in on; enabled follows as selfdrived would"""
+
+  def __init__(self, opt_in=True):
+    super().__init__(alpha_long=True)
+    self.engage_state = self.CI.CS.standstill_engage
+    self.engage_state.enabled = opt_in
+    self.lib.safety_alternative_experience(ALTERNATIVE_EXPERIENCE.HYUNDAI_CANFD_STANDSTILL_ENGAGE if opt_in else 0)
+    assert self.lib.set_safety_hooks(CarParams.SafetyModel.hyundaiCanfd, self.CP.safetyConfigs[-1].safetyParam) == 0
+    self.lib.init_tests()
+    self.camera_main(0)
+    self.set_speed(0.)
+    self.on = False
+    self.run(30)
+
+  def camera_main(self, on):
+    self.bench.cam_values['SCC_CONTROL']['MainMode_ACC'] = on
+
+  def buttons(self, button=NONE, main=0):
+    self.bench.values['CRUISE_BUTTONS'].update(CRUISE_BUTTONS=button, ADAPTIVE_CRUISE_MAIN_BTN=main)
+
+  def run(self, n=1, refuse=False, **kw):
+    for _ in range(n):
+      if self.bench.pt.counters.get(0x1CF) == 15:
+        self.bench.pt.counters[0x1CF] = 0  # the car's button counter runs 0-14
+      self.sends = self.step(enabled=self.on, **kw)
+      cs = self.cs
+      cancel = any(b.type == ButtonType.cancel for b in cs.buttonEvents)
+      if not cs.cruiseState.available or refuse or cancel or (cs.brakePressed and not (cs.standstill and self.brake_prev)):
+        self.on = False
+      elif cs.buttonEnable:
+        self.on = True
+      self.brake_prev = cs.brakePressed
+      self.engage_state.openpilot(self.on)
+    return self
+
+  brake_prev = False
+
+  def press(self, button=SET, n=5, **kw):
+    self.buttons(button)
+    self.run(n, **kw)
+    self.buttons()
+    return self.run(3, **kw)
+
+  @property
+  def panda(self):
+    return bool(self.lib.get_controls_allowed())
+
+
+class TestStandstillEngageLoop(unittest.TestCase):
+  def test_one_press_engages_both(self):
+    for button in (SET, RES):
+      loop = StopLoop()
+      self.assertFalse(loop.cs.cruiseState.available)
+      loop.buttons(button)
+      loop.run(5)
+      self.assertFalse(loop.cs.cruiseState.available, "held: nothing yet")
+      loop.buttons()
+      loop.run(1)
+      # the release event and cruise available arrive in the same carState, so the press is not refused as wrongCarMode
+      self.assertEqual([False], [b.pressed for b in loop.cs.buttonEvents])
+      self.assertTrue(loop.cs.cruiseState.available)
+      self.assertTrue(loop.engage_state.started)
+      self.assertTrue(loop.on and loop.panda)
+      loop.run(1)
+      self.assertFalse(loop.engage_state.started, "once")
+      loop.set_speed(5.)
+      loop.run(300)
+      self.assertTrue(loop.on and loop.panda and loop.cs.cruiseState.available, "it drives off")
+
+  def test_off_is_the_old_behaviour(self):
+    loop = StopLoop(opt_in=False)
+    loop.press()
+    self.assertFalse(loop.cs.cruiseState.available or loop.on or loop.panda)
+    loop.camera_main(1)
+    loop.run(3).press()
+    self.assertTrue(loop.on and loop.panda)
+
+  def test_main_alone_does_nothing(self):
+    loop = StopLoop()
+    loop.buttons(main=1)
+    loop.run(5)
+    loop.buttons()
+    loop.run(5)
+    self.assertFalse(loop.cs.cruiseState.available or loop.on or loop.panda)
+
+  def test_tcs_fault_refuses(self):
+    loop = StopLoop()
+    loop.bench.values['TCS']['ACCEnable'] = 1
+    loop.run(3).press()
+    self.assertFalse(loop.cs.cruiseState.available or loop.on)
+
+  def test_exits(self):
+    def brake(loop):
+      loop.bench.values['TCS']['DriverBraking'] = 1
+
+    def cancel(loop):
+      loop.buttons(CANCEL)
+
+    def main(loop):
+      loop.buttons(main=1)
+
+    for leave in (brake, cancel, main):
+      for speed in (0., 8.):
+        loop = StopLoop().press()
+        self.assertTrue(loop.on and loop.panda)
+        loop.set_speed(speed)
+        loop.run(20)
+        leave(loop)
+        loop.run(3)
+        self.assertFalse(loop.on or loop.panda or loop.cs.cruiseState.available, (leave.__name__, speed))
+        loop.bench.values['TCS']['DriverBraking'] = 0
+        loop.buttons()
+        loop.run(20).press()
+        self.assertEqual(speed == 0., loop.on, (leave.__name__, speed))
+        self.assertEqual(loop.on, loop.panda)
+
+  def test_brake_held(self):
+    # pressed with the brake held: engaged on both sides (selfdrived pre-enables), the next brake press ends it
+    loop = StopLoop()
+    loop.bench.values['TCS']['DriverBraking'] = 1
+    loop.run(20).press()
+    self.assertTrue(loop.on and loop.panda)
+    loop.bench.values['TCS']['DriverBraking'] = 0
+    loop.run(20)
+    self.assertTrue(loop.on and loop.panda)
+    loop.bench.values['TCS']['DriverBraking'] = 1
+    loop.run(2)
+    self.assertFalse(loop.on or loop.panda or loop.cs.cruiseState.available)
+
+  def test_openpilot_disengaging_ends_it(self):
+    # a door, a fault: selfdrived disengages without the panda or the car state seeing why. A press while moving must not engage
+    loop = StopLoop().press()
+    loop.set_speed(8.)
+    loop.run(20)
+    loop.run(1, refuse=True)
+    self.assertFalse(loop.on)
+    loop.run(1)
+    self.assertFalse(loop.cs.cruiseState.available)
+    loop.press()
+    self.assertFalse(loop.on)
+
+  def test_refused_press_is_spent(self):
+    loop = StopLoop()
+    loop.press(refuse=True)
+    self.assertTrue(loop.cs.cruiseState.available)
+    loop.run(ENGAGE_FRAMES + 2)
+    self.assertFalse(loop.cs.cruiseState.available)
+
+  def test_the_cameras_main_takes_over(self):
+    loop = StopLoop().press()
+    loop.camera_main(1)
+    loop.run(5)
+    self.assertTrue(loop.on and loop.panda and not loop.engage_state.active)
+    loop.camera_main(0)
+    loop.run(3)
+    self.assertFalse(loop.on or loop.panda)
+
+  def test_no_frame_is_refused(self):
+    # cluster copies included: gray with the brake held, white once it is released, the camera's own after the exit
+    loop = StopLoop()
+    loop.cluster_values = {"SETSPEED": 0, "SETSPEED_HUD": 0, "SETSPEED_SPEED": 0, "LFA_ICON": 0}
+    loop.bench.values['TCS']['DriverBraking'] = 1
+    colors = []
+
+    def run(n, **kw):
+      for _ in range(n):
+        loop.run(1, set_speed_kph=40., gap_bars=2, **kw)
+        # selfdrived disengages a frame after the panda, as for every exit: that frame's SCC_CONTROL is refused
+        self.assertEqual([], [(hex(a), b) for a, b, _, ok in loop.sends if not ok and loop.on])
+      colors.append(cluster_fields(loop.cluster[-1][1])['setspeed'])
+
+    run(20)
+    loop.buttons(SET)
+    run(10)
+    loop.buttons()
+    run(20)
+    loop.bench.values['TCS']['DriverBraking'] = 0
+    run(20, long_active=True)
+    loop.buttons(main=1)
+    run(3)
+    loop.buttons()
+    run(20)
+    self.assertEqual([0, 0, 1, 3], colors[:4])
+    self.assertEqual(0, colors[-1])
+    self.assertEqual([], loop.refused)
+
+  def test_never_engaged_where_the_panda_is_not(self):
+    # random driving of the buttons, brake, wheels and the camera's MAIN: openpilot engages only where the panda did
+    rng = random.Random(9)
+    engaged = 0
+    for _ in range(12):
+      loop = StopLoop()
+      for _ in range(150):
+        what = rng.random()
+        if what < .45:
+          loop.buttons(rng.choice((NONE, SET, RES, SET, RES, CANCEL, Buttons.GAP_DIST)), int(rng.random() < .08))
+        elif what < .6:
+          loop.bench.values['TCS']['DriverBraking'] = rng.getrandbits(1)
+        elif what < .7:
+          loop.set_speed(rng.choice((0., 0., 0., .1, .11, 3.)))
+        elif what < .75:
+          loop.camera_main(int(rng.random() < .3))
+        else:
+          loop.buttons()
+        for _ in range(rng.randint(1, 14)):
+          loop.run(1, refuse=rng.random() < .01)
+          engaged += loop.on
+          self.assertTrue(loop.panda or not loop.on)
+    self.assertGreater(engaged, 200)
+
+
+class TestStandstillEngageLogic(unittest.TestCase):
+  def setUp(self):
+    self.s = StandstillEngage(True)
+    self.ns = self.n = 0
+
+  def update(self, *buttons, main=0, camera=False, stopped=True, brake=False, gap_ms=20, skip=0):
+    self.ns += gap_ms * 1_000_000
+    counters = [(self.n + i + 1) % 15 for i in range(len(buttons))]
+    self.n += len(buttons) + skip
+    return self.s.update(camera, stopped, brake, list(buttons), [main] * len(buttons), counters, self.ns)
+
+  def ready(self):
+    for _ in range(STOPPED_FRAMES):
+      self.update(NONE)
+
+  def test_frames_after_the_release_do_not_count(self):
+    # the wheels and the camera's MAIN are as old as they were when the button frame came, whatever else is in the batch
+    class Parser:
+      def __init__(self, times, latest, new):
+        self.message_states = {a: NS(timestamps=[x * 1_000_000 for x in t]) for a, t in times.items()}
+        self.vl, self.vl_all = latest, new
+
+    for wheels, main, ok in (([160, 170], [150, 170], True), ([89, 99], [150, 170], False), ([89, 99, 195], [150, 170], False),
+                             ([160, 170], [79, 99, 195], False), ([89, 99, 190], [150, 170], False), ([160, 170], [79, 99, 190], False),
+                             ([], [150, 170], False), ([160, 170, 190, 195], [150, 170, 190], True)):
+      self.setUp()
+      self.ready()
+      self.ns = 170_000_000
+      self.update(SET, gap_ms=0)
+      speeds = {f"WHL_Spd{w}Val": 0. for w in ("FL", "FR", "RL", "RR")}
+      cp = Parser({0x1cf: [190], 0xa0: wheels}, {"WHEEL_SPEEDS": speeds},
+                  {"WHEEL_SPEEDS": {k: [v] for k, v in speeds.items()},
+                   "CRUISE_BUTTONS": {"CRUISE_BUTTONS": [NONE], "ADAPTIVE_CRUISE_MAIN_BTN": [0], "COUNTER": [(self.n + 1) % 15]}})
+      cam = Parser({0x1a0: main}, {"SCC_CONTROL": {"MainMode_ACC": 0}}, {"SCC_CONTROL": {"MainMode_ACC": [0]}})
+      self.assertEqual(ok, self.s.update_can(cp, cam, False), (wheels, main))
+
+  def test_disabled(self):
+    self.s.enabled = False
+    self.ready()
+    self.update(SET)
+    self.assertFalse(self.update(NONE))
+
+  def test_press_and_release_in_one_update(self):
+    # carState reports no button event for it, so openpilot will not engage: nor may cruise read available
+    self.ready()
+    self.assertFalse(self.update(SET, NONE))
+    self.update(SET)
+    self.assertFalse(self.update(NONE, SET), "released and pressed again: no event either")
+    self.assertTrue(self.update(SET, NONE))
+
+  def test_anything_in_between_drops_the_press(self):
+    for between in (dict(stopped=False), dict(camera=True), dict(brake=True)):
+      self.setUp()
+      self.ready()
+      self.update(SET)
+      self.update(**between, gap_ms=5)
+      for _ in range(STOPPED_FRAMES):  # stopped long enough again, the button still held
+        self.update(SET, gap_ms=10)
+      self.assertFalse(self.update(NONE), between)
+
+  def test_missing_button_frame(self):
+    self.ready()
+    self.update(SET, skip=1)
+    self.assertFalse(self.update(NONE))
+
+  def test_stopped_long_enough(self):
+    for _ in range(STOPPED_FRAMES - 2):
+      self.update(NONE)
+    self.update(SET)  # one frame short
+    self.assertFalse(self.update(NONE))
+    self.update(SET)
+    self.assertTrue(self.update(NONE))
+
+  def test_gaps(self):
+    for gap_ms, ok in ((90, True), (91, False)):
+      self.setUp()
+      self.ready()
+      self.update(SET, gap_ms=gap_ms)
+      self.assertEqual(ok, self.update(NONE), gap_ms)
+      self.setUp()
+      self.ready()
+      self.update(SET)
+      self.assertEqual(ok, self.update(NONE, gap_ms=gap_ms), gap_ms)
+
+  def test_updates_without_button_frames(self):
+    # buttons at 50 Hz, carState at 100 Hz
+    self.ready()
+    self.update(SET, gap_ms=10)
+    self.update(gap_ms=10)
+    self.assertTrue(self.update(NONE, gap_ms=10))
+
+  def test_switched_button(self):
+    self.ready()
+    self.update(SET)
+    self.update(RES)
+    self.assertFalse(self.update(NONE))
+
+
+if __name__ == "__main__":
+  unittest.main()

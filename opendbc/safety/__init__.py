@@ -7,3 +7,4 @@ class ALTERNATIVE_EXPERIENCE:
   DEFAULT = 0
   RAISE_LONGITUDINAL_LIMITS_TO_ISO_MAX = 8
   ALLOW_AEB = 16
+  HYUNDAI_CANFD_STANDSTILL_ENGAGE = 256  # SET / RES at a standstill enters controls with the camera's MAIN off (hyundai_canfd.h)
