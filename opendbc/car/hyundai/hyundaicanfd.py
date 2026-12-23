@@ -103,6 +103,8 @@ CLUSTER_WARNING_FIELDS = ((24, 3), (27, 3), (42, 3), (51, 3), (54, 3), CLUSTER_A
                           (160, 4), CLUSTER_SOUNDS_2, (168, 4), CLUSTER_SOUNDS_4, (240, 3))  # FCA, BCA, the alerts, every sound, DAW
 CLUSTER_CARS_FAULTS = ((52, 3), (213, 39))  # CCNC_0x162 VIBRATE, FAULT_FSS - FAULT_ESS
 CLUSTER_DISTANCE_LEAD = (184, 5)
+CLUSTER_LCA_ICONS = ((228, 3), (232, 3))  # LCA_LEFT_ICON, LCA_RIGHT_ICON
+CLUSTER_LCA_GRAY, CLUSTER_LCA_GREEN = 1, 2
 CLUSTER_HANDS_OFF = (1, 2)  # ALERTS_2 KEEP_HANDS_ON_STEERING_WHEEL, red
 CLUSTER_HANDS_OFF_CHIME = 2  # SOUNDS_4 DOUBLE CHIME
 CLUSTER_SCC_HOLD_PROMPT = 5  # ALERTS_5 USE_SWITCH_OR_PEDAL_TO_ACCELERATE
@@ -169,7 +171,7 @@ def create_corner_radar_activation(CAN, frame: int, cam_dat: bytes, fresh: bool)
 
 def create_ccnc_copy(CAN, cam_dat: bytes, engaged: bool, main_on: bool, set_speed: float | None, lat_active: bool, *,
                      scc_display: bool = True, hide_hands_off: bool = False, hide_scc_hold: bool = False, gap_bars: int | None = None,
-                     lead_code: int | None = None) -> CanData:
+                     lead_code: int | None = None, blindspots: tuple[bool, bool] | None = None) -> CanData:
   """The camera's CCNC_0x161 (bus 2) to the cluster (bus 0) with openpilot's set speed, its color and the LFA icon.
 
   The ccNC cluster draws them from this frame, which the camera fills from its own SCC and LFA: under openpilot
@@ -181,7 +183,10 @@ def create_ccnc_copy(CAN, cam_dat: bytes, engaged: bool, main_on: bool, set_spee
       set speed; MAIN off: the camera's, the gap too. No set speed (None, unset) or one outside 1..254 keeps the camera's byte. No 30
       floor. Without it (stock longitudinal, the camera's SCC is real) set speed and colors stay the camera's;
     - LFA: green while openpilot steers; with scc_display gray while it does not and the camera claims an active LFA (MAIN
-      on); else the camera's.
+      on); else the camera's;
+    - blindspots (left, right; None: the camera's icons): the lane change icons, as carrotpilot draws them: green, gray on
+      the side whose blind spot is occupied. They say that this mode changes lanes, not that the lane is free now. The
+      panda allows them only with its opt-in (ALTERNATIVE_EXPERIENCE.HYUNDAI_CANFD_LCA_ICON).
   """
   dat = bytearray(cam_dat)
   # Carrotpilot writes leadDistanceBars directly. The existing three personality levels use spacing style 3. With MAIN off the
@@ -203,6 +208,9 @@ def create_ccnc_copy(CAN, cam_dat: bytes, engaged: bool, main_on: bool, set_spee
   dat[28] = (dat[28] & 0xF8) | lfa
   if lead_code is not None:  # the smoothed lead beside the gap (LeadSmooth); the camera's otherwise
     _set_field(dat, CLUSTER_DISTANCE_LEAD, lead_code)
+  if blindspots is not None:
+    for icon, occupied in zip(CLUSTER_LCA_ICONS, blindspots, strict=True):
+      _set_field(dat, icon, CLUSTER_LCA_GRAY if occupied else CLUSTER_LCA_GREEN)
   hide_cluster_prompts(dat, hide_hands_off, hide_scc_hold)
   dat[0:2] = hkg_can_fd_checksum(0x161, None, dat).to_bytes(2, "little")
   return CanData(0x161, bytes(dat), CAN.ECAN)

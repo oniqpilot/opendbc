@@ -37,6 +37,7 @@ CANCEL_BUTTON_DELAY_FRAMES = 10
 
 # angle steering with openpilot longitudinal: LFAHDA_CLUSTER is the camera's own frame when one arrived this recently (20 Hz),
 # else the zero frame
+LCA_ICON_HOLD_FRAMES = 10  # at a pull-away CC, a loop or more old, still has steering off: the icons do not blink for it
 LFAHDA_FRESH_FRAMES = 20
 V_CRUISE_UNSET_KPH = 255  # openpilot's vCruiseCluster when no set speed is chosen
 
@@ -89,6 +90,8 @@ class CarController(CarControllerBase):
     self.spas_blink_last = 0
     self.lat_active_sent = False  # angle cars: LFA_ALT requested steering (level 2) this frame
     self.cluster_cars_ts = 0
+    self.lca_icon_frame = -LCA_ICON_HOLD_FRAMES - 1  # the last copy with a reason to show them
+    self.lca_icon = False  # the lane change icons in the CCNC_0x161 copy: card turns them on with the panda's opt-in
     self.cluster_copy_armed = False  # the last CCNC_0x161 copy went while the panda may allow controls: it may block the next
     self.lfahda_ts = 0     # the camera's last LFAHDA_CLUSTER seen, and the frame it was new on
     self.lfahda_frame = -LFAHDA_FRESH_FRAMES
@@ -274,13 +277,19 @@ class CarController(CarControllerBase):
       if send and len(CS.cluster_dat) == hyundaicanfd.CLUSTER_LEN:
         # unset (vCruiseCluster 255 km/h) is decided in km/h: in mph the sentinel would read as a 158 set speed
         set_speed = None if round(hud_control.setSpeed * CV.MS_TO_KPH) >= V_CRUISE_UNSET_KPH else set_speed_in_units
+        # lane change icons, as carrotpilot: on while openpilot is to steer, and through a stop, where it only pauses. The
+        # pause is controlsd's: it begins a little above standstill
+        if CC.latActive or CS.out.standstill or abs(CS.out.vEgo) <= max(self.CP.minSteerSpeed, 0.3):
+          self.lca_icon_frame = self.frame
+        lca_icon = self.lca_icon and engaged and self.frame - self.lca_icon_frame <= LCA_ICON_HOLD_FRAMES
         # green only beside engaged: the steering this frame's LFA_ALT asked for under the state this frame's CAN shows
         copy = hyundaicanfd.create_ccnc_copy(self.CAN, CS.cluster_dat, engaged, main_on, set_speed, steering,
                                              scc_display=op_long, hide_hands_off=hide_hands_off,
                                              hide_scc_hold=op_long and engaged and CC.longActive,
                                              gap_bars=hud_control.leadDistanceBars if op_long and
                                              self.CP.carFingerprint == CAR.HYUNDAI_IONIQ_9 else None,
-                                             lead_code=CS.lead_smooth.code)
+                                             lead_code=CS.lead_smooth.code,
+                                             blindspots=(CS.out.leftBlindspot, CS.out.rightBlindspot) if lca_icon else None)
         can_sends.append(copy)
         self.cluster_copy_armed = may_block
 

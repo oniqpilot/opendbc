@@ -491,6 +491,8 @@ static bool hyundai_canfd_spas_request_violation(const CANPacket_t *msg) {
 //     MAIN is on (hyundai_canfd_main_on, the panda's controls gate), or 3 WHITE (engaged) while controls are allowed;
 //   - LFA_ICON (byte 28 bits 0-2; bit 3 stays the camera's): the camera's value, 1 GRAY while MAIN is on, or 2 GREEN while
 //     controls are allowed;
+//   - LCA_LEFT_ICON (byte 28 bits 4-6) and LCA_RIGHT_ICON (byte 29 bits 0-2), with the opt-in hyundai_canfd_lca_icon only:
+//     the camera's value, or 1 GRAY / 2 GREEN while controls are allowed;
 //   - its checksum. The counter is the camera frame's own.
 // Without openpilot longitudinal the camera's SCC is real: its set speed and colors stay the camera's, and LFA_ICON may only
 // be the camera's or 2 GREEN while controls are allowed (the camera's own LFA is idle while openpilot steers, LFA_ICON 0).
@@ -526,6 +528,8 @@ static bool hyundai_canfd_spas_request_violation(const CANPacket_t *msg) {
 #define HYUNDAI_CLUSTER_STANDBY 1U               // SETSPEED / SETSPEED_HUD / LFA_ICON GRAY
 #define HYUNDAI_CLUSTER_ENGAGED 3U               // SETSPEED / SETSPEED_HUD WHITE
 #define HYUNDAI_CLUSTER_LFA_ACTIVE 2U            // LFA_ICON GREEN
+#define HYUNDAI_CLUSTER_LCA_GRAY 1U              // LCA_LEFT_ICON / LCA_RIGHT_ICON GRAY
+#define HYUNDAI_CLUSTER_LCA_GREEN 2U             // LCA_LEFT_ICON / LCA_RIGHT_ICON GREEN
 #define HYUNDAI_CLUSTER_HANDS_OFF 1U             // ALERTS_2 KEEP_HANDS_ON_STEERING_WHEEL
 #define HYUNDAI_CLUSTER_HANDS_OFF_RED 2U         // ALERTS_2 KEEP_HANDS_ON_STEERING_WHEEL_RED
 #define HYUNDAI_CLUSTER_HANDS_OFF_CHIME 2U       // SOUNDS_4 DOUBLE CHIME
@@ -712,6 +716,13 @@ static bool hyundai_canfd_lead_code_ok(uint8_t value, uint8_t camera) {
   return (value == camera) || smoothed;
 }
 
+// LCA_LEFT_ICON / LCA_RIGHT_ICON of a 0x161 copy: the camera's, or with the lane change icon opt-in and controls allowed 1 GRAY
+// or 2 GREEN, whatever the camera shows. Its lane change arrows, alerts and sounds are other fields and stay the camera's.
+static bool hyundai_canfd_lca_icon_ok(uint8_t value, uint8_t camera, bool controls) {
+  return (value == camera) || (safety_setup.hyundai_canfd_lca_icon && controls &&
+                               ((value == HYUNDAI_CLUSTER_LCA_GRAY) || (value == HYUNDAI_CLUSTER_LCA_GREEN)));
+}
+
 static bool hyundai_canfd_cluster_copy_violation(const CANPacket_t *msg, bool main_on, bool controls) {
   const uint8_t *cam = safety.hyundai_cluster_cam;
   bool violation = !safety.hyundai_cluster_cam_valid || safety.hyundai_cluster_cam_copied ||
@@ -721,15 +732,16 @@ static bool hyundai_canfd_cluster_copy_violation(const CANPacket_t *msg, bool ma
 
   // bits that stay the camera's, by byte: all but the checksum (bytes 0-1), the prompts checked below (ALERTS_2: byte 16 bits
   // 6-7 and byte 17 bits 0-2; ALERTS_5: byte 19 bits 0-4; SOUNDS_2: byte 20 bits 4-7; SOUNDS_4: byte 21 bits 4-6), LFA_ICON (byte 28 bits 0-2; bit 3,
-  // 227, stays the camera's), DISTANCE_LEAD (byte 23 bits 0-4) and, with openpilot longitudinal only, SETSPEED_HUD (byte 22 bits 5-7), SETSPEED_SPEED (byte
+  // 227, stays the camera's), LCA_LEFT_ICON (byte 28 bits 4-6), LCA_RIGHT_ICON (byte 29 bits 0-2), DISTANCE_LEAD (byte 23
+  // bits 0-4) and, with openpilot longitudinal only, SETSPEED_HUD (byte 22 bits 5-7), SETSPEED_SPEED (byte
   // 25), DISTANCE and DISTANCE_SPACING (byte 24, constrained below) and SETSPEED (byte 26 bits 0-3)
   static const uint8_t keep_long[HYUNDAI_CLUSTER_LEN] = {
     0x00U, 0x00U, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU,
-    0x3FU, 0xF8U, 0xFFU, 0xE0U, 0x0FU, 0x8FU, 0x1FU, 0xE0U, 0x00U, 0x00U, 0xF0U, 0xFFU, 0xF8U, 0xFFU, 0xFFU, 0xFFU,
+    0x3FU, 0xF8U, 0xFFU, 0xE0U, 0x0FU, 0x8FU, 0x1FU, 0xE0U, 0x00U, 0x00U, 0xF0U, 0xFFU, 0x88U, 0xF8U, 0xFFU, 0xFFU,
   };
   static const uint8_t keep_stock_long[HYUNDAI_CLUSTER_LEN] = {
     0x00U, 0x00U, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU,
-    0x3FU, 0xF8U, 0xFFU, 0xE0U, 0x0FU, 0x8FU, 0xFFU, 0xE0U, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xF8U, 0xFFU, 0xFFU, 0xFFU,
+    0x3FU, 0xF8U, 0xFFU, 0xE0U, 0x0FU, 0x8FU, 0xFFU, 0xE0U, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0x88U, 0xF8U, 0xFFU, 0xFFU,
   };
   const uint8_t *keep = safety_setup.hyundai_longitudinal ? keep_long : keep_stock_long;
   for (uint32_t i = 0U; i < HYUNDAI_CLUSTER_LEN; i++) {
@@ -740,6 +752,8 @@ static bool hyundai_canfd_cluster_copy_violation(const CANPacket_t *msg, bool ma
   violation = violation || ((gap != cam[24]) && (gap != 0x13U) && (gap != 0x23U) && (gap != 0x33U));
   violation = violation || hyundai_canfd_cluster_prompts_violation(msg->data, cam, controls);
   violation = violation || !hyundai_canfd_lead_code_ok(msg->data[23] & 0x1FU, cam[23] & 0x1FU);
+  violation = violation || !hyundai_canfd_lca_icon_ok((msg->data[28] >> 4) & 0x7U, (cam[28] >> 4) & 0x7U, controls);
+  violation = violation || !hyundai_canfd_lca_icon_ok(msg->data[29] & 0x7U, cam[29] & 0x7U, controls);
   // stock longitudinal: only while controls are allowed (see the cluster copy above)
   violation = violation || (!safety_setup.hyundai_longitudinal && !controls);
 
@@ -1048,6 +1062,7 @@ static safety_config hyundai_canfd_init(uint16_t param) {
   // opt-ins without a free param bit, in the alternative experience (set before the mode)
   const int HYUNDAI_ALT_EXP_STANDSTILL_ENGAGE = 256;
   const int HYUNDAI_ALT_EXP_LEAD_SMOOTH = 512;
+  const int HYUNDAI_ALT_EXP_LCA_ICON = 1024;
 
   static const CanMsg HYUNDAI_CANFD_LKA_STEER_MSG_TX_MSGS[] = {
     HYUNDAI_CANFD_LKA_STEER_MSG_COMMON_TX_MSGS(0, 1)
@@ -1133,6 +1148,8 @@ static safety_config hyundai_canfd_init(uint16_t param) {
                                            GET_FLAG(param, HYUNDAI_PARAM_CANFD_CLUSTER_CARS);
   safety_setup.hyundai_canfd_lead_smooth = safety_setup.hyundai_canfd_cluster_cars &&
                                            GET_FLAG(safety_setup.alternative_experience, HYUNDAI_ALT_EXP_LEAD_SMOOTH);
+  safety_setup.hyundai_canfd_lca_icon = safety_setup.hyundai_canfd_cluster_copy &&
+                                        GET_FLAG(safety_setup.alternative_experience, HYUNDAI_ALT_EXP_LCA_ICON);
 
   // IONIQ 9 EV, OP long, camera SCC, angle (0x040D), optional SPAS and cluster cars, and both opt-in bits (0x8800).
   safety_setup.hyundai_canfd_corner_radar = safety_setup.hyundai_longitudinal && ((param & 0x9FFFU) == 0x8C0DU);

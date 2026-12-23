@@ -9,3 +9,4 @@ class ALTERNATIVE_EXPERIENCE:
   ALLOW_AEB = 16
   HYUNDAI_CANFD_STANDSTILL_ENGAGE = 256  # SET / RES at a standstill enters controls with the camera's MAIN off (hyundai_canfd.h)
   HYUNDAI_CANFD_LEAD_SMOOTH = 512  # the cluster's lead does not blink when the camera drops it for a moment, needs CANFD_CLUSTER_CARS
+  HYUNDAI_CANFD_LCA_ICON = 1024  # openpilot sets the cluster's lane change icons (gray or green), needs CANFD_ANGLE_STEERING

@@ -453,6 +453,7 @@ typedef struct {
   bool hyundai_canfd_corner_radar;    // opt-in camera 0x4B9 replacement
   bool hyundai_canfd_cluster_cars;    // RX-paced CCNC_0x162 glyph conversion
   bool hyundai_canfd_lead_smooth;     // a lead that comes or goes for a moment does not blink on the cluster
+  bool hyundai_canfd_lca_icon;        // openpilot's cluster copy may set the lane change icons
   bool hyundai_canfd_cluster_copy;    // openpilot's CCNC_0x161 display copy, angle steering
 
   bool nissan_alt_eps;
