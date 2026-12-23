@@ -67,6 +67,7 @@ class Loop:
     self.lib.init_tests()
     self.t_us = 0
     self.cs = None
+    self.echoes: list = []  # the panda's returns of openpilot's LFA_ALT, read with the next frames
     self.follow_angle = True  # the MDPS reaches each commanded angle by the next frame
     self.bench.values['MDPS']['MDPS_ADASAciActvSta_Lv2'] = 1  # INACTIVE; follows the accepted LFA_ALT request
     self.bench.cam_values['SCC_CONTROL']['MainMode_ACC'] = 1  # the driver pressed MAIN: with openpilot long it gates controls
@@ -104,10 +105,11 @@ class Loop:
       if (f.address, f.src) == (MDPS, E) and self.lib.safety_fwd_hook(E, MDPS) == CAM:
         self.camera.append(('real', bytes(f.dat)))
       self.lib.safety_rx_hook(libsafety_py.make_CANPacket(f.address, f.src, f.dat))
+    echoes, self.echoes = self.echoes, []
     if cam_delay is None:
-      batches = [(self.bench.t, frames)]
+      batches = [(self.bench.t, frames + echoes)]
     else:
-      batches = [(self.bench.t, [f for f in frames if f.src != CAM]), (self.bench.t + cam_delay, [f for f in frames if f.src == CAM])]
+      batches = [(self.bench.t, [f for f in frames if f.src != CAM] + echoes), (self.bench.t + cam_delay, [f for f in frames if f.src == CAM])]
     self.cs = self.CI.update(batches)
     return self.cs
 
@@ -133,6 +135,8 @@ class Loop:
     for addr, dat, bus in sends:
       allowed = bool(self.lib.safety_tx_hook(libsafety_py.make_CANPacket(addr, bus, dat)))
       out.append((addr, bus, bytes(dat), allowed))
+      if addr == LFA_ALT:
+        self.echoes.append(CanData(addr, bytes(dat), bus + (128 if allowed else 192)))
       if addr == LFA_ALT and allowed:
         self.bench.values['MDPS']['MDPS_ADASAciActvSta_Lv2'] = lfa_alt_fields(dat)['lvl2']
       if addr == LFA_ALT and allowed and self.follow_angle and lfa_alt_fields(dat)['lvl2'] == 2:

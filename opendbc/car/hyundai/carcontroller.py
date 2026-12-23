@@ -3,9 +3,10 @@ import math
 import numpy as np
 from opendbc.can import CANPacker
 from opendbc.car import Bus, DT_CTRL, make_tester_present_msg, structs
-from opendbc.car.lateral import apply_driver_steer_torque_limits, apply_steer_angle_limits_vm, common_fault_avoidance
+from opendbc.car.lateral import apply_driver_steer_torque_limits, apply_steer_angle_limits_vm, common_fault_avoidance, get_max_angle_delta_vm
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.hyundai import hyundaicanfd, hyundaican
+from opendbc.car.hyundai.angle_echo import AngleEcho
 from opendbc.car.hyundai.hyundaicanfd import CanBus
 from opendbc.car.hyundai.smooth_stop import SmoothStop
 from opendbc.car.hyundai.values import HyundaiFlags, HyundaiSafetyFlags, Buttons, CarControllerParams, CAR
@@ -104,6 +105,11 @@ class CarController(CarControllerBase):
       self.start_window = 0  # frames left in which a request off by START_AGREE_ENTER holds it again
       self.start_slow = False  # past START_HOLD_MAX_FRAMES: the command moves at START_SLOW_RATE (window, then catching up)
       self.track_frames = 0  # steering frames in a row with the previous command more than TRACK_HOLD_ERROR from the wheel
+      self.restart_newest = False  # which of the last two measured angles a restart begins at
+      self.restarted = False  # since the last command the panda took
+      self.echo = AngleEcho()  # which commands the panda took
+      self.measured_last = 0.  # the previous frame's measured angle
+      self.unbroken_angle = 0.  # the last command; since a restart, what it would be without one
 
   def update(self, CC, CS, now_nanos):
     actuators = CC.actuators
@@ -399,7 +405,7 @@ class CarController(CarControllerBase):
     TRACK_HOLD_FRAMES frames in a row: the wheel is held, so this frame begins a new start (held, its clock from 0)."""
     # the angle on the bus is the command in whole 0.1 deg (the packer rounds it, halves toward +inf), so the error is that
     # one, not the unrounded command: one that rounds to exactly TRACK_HOLD_ERROR away was never sent further out
-    if not steering or abs(packed_angle(self.apply_angle_last) - measured) <= self.params.TRACK_HOLD_ERROR:
+    if not steering or abs(packed_angle(self.unbroken_angle) - measured) <= self.params.TRACK_HOLD_ERROR:
       self.track_frames = 0
       return
     self.track_frames += 1
@@ -415,6 +421,8 @@ class CarController(CarControllerBase):
     # where every pull-away begins as a start.
     cruise_on = CS.out.cruiseState.enabled or not self.CP.pcmCruise
     lat_active = CC.latActive and CC.enabled and cruise_on and not CS.out.brakePressed and not CS.out.standstill
+    restart = self.echo.update(CS.lfa_alt_echoes)
+    CS.lfa_alt_echoes = []
     # a wheel held against the command hands it back (CarControllerParams.TRACK_HOLD_*), then the start check below
     self.update_track(lat_active and not self.start_held and self.angle_gain > 0, CS.out.steeringAngleDeg)
     # agree before steering: every start is held until openpilot's request agrees with the wheel (CarControllerParams.START_*)
@@ -432,10 +440,35 @@ class CarController(CarControllerBase):
     # the rate falls with speed below 15 km/h (CarControllerParams.ANGLE_RATE_*), and to START_SLOW_RATE on a capped start
     rate = self.params.START_SLOW_RATE if lat_active and self.start_slow else \
       float(np.interp(CS.out.vEgoRaw, self.params.ANGLE_RATE_BP, self.params.ANGLE_RATE_V))
-    target_angle = float(np.clip(target_angle, self.apply_angle_last - rate, self.apply_angle_last + rate))
     # the speed the panda uses is the wheel speed mean (vEgoRaw), filtered down by 1 m/s: this stays inside its limits
-    self.apply_angle_last = apply_steer_angle_limits_vm(target_angle, self.apply_angle_last, CS.out.vEgoRaw,
-                                                        CS.out.steeringAngleDeg, lat_active, self.params, self.VM)
+
+    def limited(target, last):
+      return apply_steer_angle_limits_vm(float(np.clip(target, last - rate, last + rate)), last, CS.out.vEgoRaw,
+                                         CS.out.steeringAngleDeg, lat_active, self.params, self.VM)
+
+    # after a refusal the panda's baseline is the wheel angle of the previous frame or of this one (angle_echo.py)
+    wheel = (self.measured_last, CS.out.steeringAngleDeg)
+    step = get_max_angle_delta_vm(max(CS.out.vEgoRaw - 1, 1), self.VM, self.params) + 0.2  # with the rounding
+
+    near_counts = self.echo.near_counts
+
+    def near(angle):
+      return near_counts and min(abs(angle - w) for w in wheel) <= step
+
+    self.apply_angle_last = limited(target_angle, self.apply_angle_last)
+    self.unbroken_angle = limited(target_angle, self.unbroken_angle)
+    if restart and not near(self.apply_angle_last):
+      if near(self.unbroken_angle):
+        self.apply_angle_last = self.unbroken_angle
+      else:
+        self.restart_newest ^= self.restarted  # the restart before was refused too: try the other one
+        self.restarted = True
+        self.echo.on_restart()
+        self.apply_angle_last = limited(wheel[self.restart_newest], wheel[self.restart_newest])
+    elif not self.echo.refused:
+      self.unbroken_angle = self.apply_angle_last
+      self.restarted = False
+    self.measured_last = CS.out.steeringAngleDeg
     if self.start_slow and self.start_window == 0 and \
        abs(CC.actuators.steeringAngleDeg - self.apply_angle_last) < self.params.START_SLOW_CAUGHT:
       self.start_slow = False
@@ -459,6 +492,7 @@ class CarController(CarControllerBase):
                                          self.angle_gain * self.params.ANGLE_GAIN_SCALE),
       hyundaicanfd.create_angle_car_lfa(self.packer, self.CAN, lat_active),
     ]
+    self.echo.on_sent(msgs[0][1][2], lat_active, near(self.apply_angle_last))  # byte 2: its counter
 
     # Mirror each new real MDPS frame to the camera once, with only the Lv2 nibble set to the camera's own (latest) LFA_ALT
     # request; the copy keeps the real frame's counter. CarState sets CS.mdps_pending when a new real frame arrives and only

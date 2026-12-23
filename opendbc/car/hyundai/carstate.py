@@ -22,6 +22,9 @@ BUTTONS_DICT = {Buttons.RES_ACCEL: ButtonType.accelCruise, Buttons.SET_DECEL: Bu
 
 
 DISPLAY_ONLY_CAM_ADDRS = (0x161, 0x162, 0x1E0)  # raw bytes for the cluster copies only
+# the panda returns openpilot's own frames: + 128 sent to the car, + 192 refused by its safety
+ECHO_SENT_BUS, ECHO_REFUSED_BUS = 128, 192
+MAX_ECHOES = 64
 
 class CarState(CarStateBase):
   def __init__(self, CP):
@@ -64,6 +67,8 @@ class CarState(CarStateBase):
     self.camera_lfa_alt_dat = b""
     self.mdps_ts = 0
     self.mdps_pending = False
+    # what the panda did with openpilot's own LFA_ALT commands: (counter, refused), not yet taken by the controller
+    self.lfa_alt_echoes: list[tuple[int, bool]] = []
     # angle control: the camera's latest CCNC_0x161, for openpilot's display copy to the cluster, and
     # cluster_pending: a new camera frame not yet copied (set here, cleared by the controller, like mdps_pending)
     self.cluster_dat = b""
@@ -279,6 +284,10 @@ class CarState(CarStateBase):
         self.mdps_pending = True  # a camera-only update leaves the cached frame, and the pending flag, as they are
       self.mdps_ts = mdps_ts
 
+      for bus, refused in ((Bus.loopback, False), (Bus.alt, True)):
+        self.lfa_alt_echoes += [(int(counter), refused) for counter in can_parsers[bus].vl_all["LFA_ALT"]["COUNTER"]]
+      self.lfa_alt_echoes = self.lfa_alt_echoes[-MAX_ECHOES:]  # nobody takes them before the controller runs
+
     if self.CP.flags & HyundaiFlags.ANGLE_CONTROL:
       cluster_state = cp_cam.message_states[0x161]
       self.cluster_dat = cluster_state.dat
@@ -382,10 +391,17 @@ class CarState(CarStateBase):
     for addr in DISPLAY_ONLY_CAM_ADDRS:
       if addr in cp_cam.message_states:
         cp_cam.message_states[addr].ignore_counter = True
-    return {
+    parsers = {
       Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], msgs, CanBus(CP).ECAN),
       Bus.cam: cp_cam,
     }
+    if CP.flags & HyundaiFlags.ANGLE_CONTROL:
+      # the panda's echo of openpilot's own LFA_ALT, sent (loopback) and refused (alt). Neither ever makes CarState invalid:
+      # nan frequency, and the counter skips the commands of the other list
+      for bus, offset in ((Bus.loopback, ECHO_SENT_BUS), (Bus.alt, ECHO_REFUSED_BUS)):
+        parsers[bus] = CANParser(DBC[CP.carFingerprint][Bus.pt], [("LFA_ALT", float("nan"))], CanBus(CP).ECAN + offset)
+        parsers[bus].message_states[0xCB].ignore_counter = True
+    return parsers
 
   def get_can_parsers(self, CP):
     if CP.flags & HyundaiFlags.CANFD:
