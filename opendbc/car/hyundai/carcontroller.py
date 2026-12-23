@@ -278,10 +278,12 @@ class CarController(CarControllerBase):
         # unset (vCruiseCluster 255 km/h) is decided in km/h: in mph the sentinel would read as a 158 set speed
         set_speed = None if round(hud_control.setSpeed * CV.MS_TO_KPH) >= V_CRUISE_UNSET_KPH else set_speed_in_units
         # lane change icons, as carrotpilot: on while openpilot is to steer, and through a stop, where it only pauses. The
-        # pause is controlsd's: it begins a little above standstill
+        # pause is controlsd's: it begins a little above standstill. A steering fault takes them off at once, stopped or not
         if CC.latActive or CS.out.standstill or abs(CS.out.vEgo) <= max(self.CP.minSteerSpeed, 0.3):
           self.lca_icon_frame = self.frame
-        lca_icon = self.lca_icon and engaged and self.frame - self.lca_icon_frame <= LCA_ICON_HOLD_FRAMES
+        steer_fault = CS.out.steerFaultTemporary or CS.out.steerFaultPermanent
+        lca_icon = (self.lca_icon and engaged and not steer_fault and
+                    self.frame - self.lca_icon_frame <= LCA_ICON_HOLD_FRAMES)
         # green only beside engaged: the steering this frame's LFA_ALT asked for under the state this frame's CAN shows
         copy = hyundaicanfd.create_ccnc_copy(self.CAN, CS.cluster_dat, engaged, main_on, set_speed, steering,
                                              scc_display=op_long, hide_hands_off=hide_hands_off,

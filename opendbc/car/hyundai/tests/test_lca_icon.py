@@ -79,9 +79,12 @@ class TestLcaIcon(unittest.TestCase):
       self.assertEqual({(2, 2)}, set(loop.icons(60, **paused)))
     loop.set_speed(10.)
     # steering starts again: held until the request agrees with the wheel, the icons on meanwhile
-    held = loop.icons(6, **STEER | {"angle": loop.measured() + 20})
+    frames = len(loop.cluster)
+    loop.icons(12, **STEER | {"angle": loop.measured() + 20})
     self.assertFalse(loop.CI.CC.lat_active_sent)
-    self.assertEqual({(2, 2)}, set(held))
+    held = [d for _, d in loop.cluster[frames:]]
+    self.assertEqual({(2, 2)}, {(_field(d, LEFT), _field(d, RIGHT)) for d in held})
+    self.assertEqual({1}, {(b[2] - a[2]) & 0xFF for a, b in itertools.pairwise(held)})  # every camera frame, once
     loop.start_steering(set_speed_kph=40.)
     # the first frames above 0.3 m/s come with the request of a loop before, without steering
     loop.set_speed(0.25)
@@ -98,6 +101,23 @@ class TestLcaIcon(unittest.TestCase):
     loop.set_speed(0.)
     self.assertEqual({(0, 0)}, set(loop.icons()))  # and at a stop too
     self.assertEqual([], loop.refused)
+
+  def test_off_on_a_steering_fault(self):
+    # not steering for another reason than the stop: moving or stopped, the copy that sees the fault shows the camera's
+    paused = {"enabled": True, "long_active": True}
+    for speed in (10., 0.):
+      self.loop = loop = LcaLoop()
+      loop.drive()
+      loop.set_speed(speed)
+      loop.icons(200, **(paused if speed == 0. else STEER))
+      self.assertEqual({(2, 2)}, set(loop.icons(**(paused if speed == 0. else STEER))))
+      loop.bench.values['MDPS']['MDPS_LkaFailSta'] = 1
+      self.assertEqual({(0, 0)}, set(loop.icons(60, **paused)))
+      self.assertTrue(loop.cs.steerFaultTemporary)
+      loop.bench.values['MDPS']['MDPS_LkaFailSta'] = 0
+      loop.icons(10, **paused)
+      self.assertEqual({(2, 2) if speed == 0. else (0, 0)}, set(loop.icons(60, **paused)))
+      self.assertEqual([], loop.refused)
 
   def test_off(self):
     self.loop = loop = LcaLoop(on=False)
