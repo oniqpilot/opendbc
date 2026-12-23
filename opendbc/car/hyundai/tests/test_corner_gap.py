@@ -42,19 +42,20 @@ def test_gap_byte_and_checksum(bars, engaged, main_on):
 @pytest.mark.parametrize('scc_display', [False, True])
 def test_invalid_gap_preserves_camera(bars, scc_display):
   dat = bytes(range(32))
-  assert create_ccnc_copy(CAN, dat, False, False, None, False, scc_display=scc_display, gap_bars=bars).dat[24] == dat[24]
+  assert create_ccnc_copy(CAN, dat, False, True, None, False, scc_display=scc_display, gap_bars=bars).dat[24] == dat[24]
 
 
 def test_stock_long_keeps_gap():
   dat = bytes(range(32))
-  assert create_ccnc_copy(CAN, dat, False, False, None, False, scc_display=False, gap_bars=3).dat[24] == dat[24]
+  assert create_ccnc_copy(CAN, dat, False, True, None, False, scc_display=False, gap_bars=3).dat[24] == dat[24]
 
 
 @pytest.mark.parametrize('bars', [1, 2, 3])
-def test_main_off_is_the_camera_frame(bars):
+@pytest.mark.parametrize('camera_gap', [0, 0x40, 0x5A])
+def test_main_off_is_the_camera_frame(bars, camera_gap):
   # 1.0.23 wrote the gap whatever MAIN was: a mark on the cluster before the driver turned the cruise on (2026-12-23)
   dat = bytearray(range(32))
-  dat[24], dat[28] = 0, dat[28] & 0xF8
+  dat[24], dat[28] = camera_gap, dat[28] & 0xF8
   dat[:2] = hkg_can_fd_checksum(0x161, None, dat).to_bytes(2, 'little')
   assert create_ccnc_copy(CAN, bytes(dat), False, False, 60, False, gap_bars=bars).dat == bytes(dat)
 
@@ -65,21 +66,20 @@ def test_main_off_on_the_panda():
   loop = Loop(alpha_long=True)
   loop.cluster_values = {"DISTANCE": 0, "DISTANCE_SPACING": 0, "DISTANCE_CAR": 0, "ALERTS_3": 12, "FCA_ICON": 1}
   scc = loop.bench.cam_values['SCC_CONTROL']
-  for main in (0, 1, 0):
-    scc.update(MainMode_ACC=main, ACCMode=0)
+  copies, mains = [], []
+  for frame in range(330):
+    scc.update(MainMode_ACC=int(110 <= frame < 220), ACCMode=0)
+    sent, cams = len(loop.cluster), len(loop.cam_cluster)
     loop.step(gap_bars=3)
-    for _ in range(10):  # the frames that crossed the change
-      loop.step(gap_bars=3)
-    start, cam_start = len(loop.cluster), len(loop.cam_cluster)
-    for _ in range(100):
-      loop.step(gap_bars=3)
-    copies = [dat for kind, dat in loop.cluster[start:] if kind == 'copy']
-    cams = loop.cam_cluster[cam_start:]
-    assert len(copies) == len(cams) == 20
-    if main:
-      assert {dat[24] for dat in copies} == {0x33}
-    else:
-      assert copies == cams
+    new = [dat for kind, dat in loop.cluster[sent:] if kind == 'copy']
+    assert len(new) == len(loop.cam_cluster) - cams  # one copy per camera frame, the frames at the switch too
+    for dat, cam in zip(new, loop.cam_cluster[cams:], strict=True):
+      main = loop.cs.cruiseState.available
+      copies.append(dat)
+      mains.append(main)
+      assert dat[24] == (0x33 if main else 0), frame
+      assert main or dat == cam, frame
+  assert len(copies) == 66 and [m for i, m in enumerate(mains) if i == 0 or m != mains[i - 1]] == [False, True, False]
   assert not loop.refused
 
 
