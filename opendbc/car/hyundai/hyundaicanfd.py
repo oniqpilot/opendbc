@@ -165,14 +165,15 @@ def create_ccnc_copy(CAN, cam_dat: bytes, engaged: bool, main_on: bool, set_spee
   SETSPEED_HUD (byte 22 bits 5-7), optional gap (byte 24), LFA_ICON (byte 28 bits 0-2) and the prompts hide_cluster_prompts may hide change; every
   other warning, pop-up and chime, the counter and bit 227 stay the camera's (the panda refuses anything else, hyundai_canfd.h).
     - scc_display (openpilot longitudinal): engaged: white, openpilot's set speed; MAIN on, not engaged: gray, openpilot's
-      set speed; MAIN off: the camera's. No set speed (None, unset) or one outside 1..254 keeps the camera's byte. No 30
+      set speed; MAIN off: the camera's, the gap too. No set speed (None, unset) or one outside 1..254 keeps the camera's byte. No 30
       floor. Without it (stock longitudinal, the camera's SCC is real) set speed and colors stay the camera's;
     - LFA: green while openpilot steers; with scc_display gray while it does not and the camera claims an active LFA (MAIN
       on); else the camera's.
   """
   dat = bytearray(cam_dat)
-  # Carrotpilot writes leadDistanceBars directly. The existing three personality levels use spacing style 3.
-  if scc_display and gap_bars in (1, 2, 3):
+  # Carrotpilot writes leadDistanceBars directly. The existing three personality levels use spacing style 3. With MAIN off the
+  # camera shows no gap (byte 24 is 0) and the bars would stand alone on the cluster, so the byte stays the camera's.
+  if scc_display and main_on and gap_bars in (1, 2, 3):
     dat[24] = (gap_bars << 4) | 3
   color = CLUSTER_ENGAGED if engaged else CLUSTER_STANDBY if main_on else None
   if scc_display and color is not None:

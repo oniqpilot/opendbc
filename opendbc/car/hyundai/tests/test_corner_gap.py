@@ -28,7 +28,7 @@ def test_activation_missing_or_stale(dat, fresh):
 
 
 @pytest.mark.parametrize('bars', [1, 2, 3])
-@pytest.mark.parametrize('engaged,main_on', [(False, False), (False, True), (True, True)])
+@pytest.mark.parametrize('engaged,main_on', [(False, True), (True, True)])
 def test_gap_byte_and_checksum(bars, engaged, main_on):
   dat = bytes(range(32))
   baseline = create_ccnc_copy(CAN, dat, engaged, main_on, None, False)
@@ -48,6 +48,39 @@ def test_invalid_gap_preserves_camera(bars, scc_display):
 def test_stock_long_keeps_gap():
   dat = bytes(range(32))
   assert create_ccnc_copy(CAN, dat, False, False, None, False, scc_display=False, gap_bars=3).dat[24] == dat[24]
+
+
+@pytest.mark.parametrize('bars', [1, 2, 3])
+def test_main_off_is_the_camera_frame(bars):
+  # 1.0.23 wrote the gap whatever MAIN was: a mark on the cluster before the driver turned the cruise on (2026-12-23)
+  dat = bytearray(range(32))
+  dat[24], dat[28] = 0, dat[28] & 0xF8
+  dat[:2] = hkg_can_fd_checksum(0x161, None, dat).to_bytes(2, 'little')
+  assert create_ccnc_copy(CAN, bytes(dat), False, False, 60, False, gap_bars=bars).dat == bytes(dat)
+
+
+def test_main_off_on_the_panda():
+  # MAIN off, on, off through the controller and the real safety: no copy refused; MAIN off gives the camera's whole frame
+  from opendbc.car.hyundai.tests.test_hyundai_ioniq9_controller import Loop
+  loop = Loop(alpha_long=True)
+  loop.cluster_values = {"DISTANCE": 0, "DISTANCE_SPACING": 0, "DISTANCE_CAR": 0, "ALERTS_3": 12, "FCA_ICON": 1}
+  scc = loop.bench.cam_values['SCC_CONTROL']
+  for main in (0, 1, 0):
+    scc.update(MainMode_ACC=main, ACCMode=0)
+    loop.step(gap_bars=3)
+    for _ in range(10):  # the frames that crossed the change
+      loop.step(gap_bars=3)
+    start, cam_start = len(loop.cluster), len(loop.cam_cluster)
+    for _ in range(100):
+      loop.step(gap_bars=3)
+    copies = [dat for kind, dat in loop.cluster[start:] if kind == 'copy']
+    cams = loop.cam_cluster[cam_start:]
+    assert len(copies) == len(cams) == 20
+    if main:
+      assert {dat[24] for dat in copies} == {0x33}
+    else:
+      assert copies == cams
+  assert not loop.refused
 
 
 @pytest.mark.parametrize('param', [0x040d, 0x640d, 0x8c0d, 0xec0d])
