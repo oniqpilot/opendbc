@@ -3,12 +3,13 @@ import math
 import numpy as np
 from opendbc.can import CANPacker
 from opendbc.car import Bus, DT_CTRL, make_tester_present_msg, structs
-from opendbc.car.lateral import apply_driver_steer_torque_limits, apply_steer_angle_limits_vm, common_fault_avoidance, get_max_angle_delta_vm
+from opendbc.car.lateral import apply_driver_steer_torque_limits, apply_steer_angle_limits_vm, common_fault_avoidance, get_max_angle_delta_vm, get_max_angle_vm
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.hyundai import hyundaicanfd, hyundaican
 from opendbc.car.hyundai.angle_echo import AngleEcho
 from opendbc.car.hyundai.hyundaicanfd import CanBus
 from opendbc.car.hyundai.smooth_stop import SmoothStop
+from opendbc.car.hyundai.steer_watch import SteerWatch
 from opendbc.car.hyundai.values import HyundaiFlags, HyundaiSafetyFlags, Buttons, CarControllerParams, CAR
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.vehicle_model import VehicleModel
@@ -111,6 +112,7 @@ class CarController(CarControllerBase):
       self.restart_newest = False  # which of the last two measured angles a restart begins at
       self.restarted = False  # since the last command the panda took
       self.echo = AngleEcho()  # which commands the panda took
+      self.steer_watch = SteerWatch()  # whether to tell the driver to steer; read by card, never here
       self.measured_last = 0.  # the previous frame's measured angle
       self.unbroken_angle = 0.  # the last command; since a restart, what it would be without one
 
@@ -434,6 +436,8 @@ class CarController(CarControllerBase):
     # where every pull-away begins as a start.
     cruise_on = CS.out.cruiseState.enabled or not self.CP.pcmCruise
     lat_active = CC.latActive and CC.enabled and cruise_on and not CS.out.brakePressed and not CS.out.standstill
+    panda_limit = min(get_max_angle_vm(max(CS.out.vEgoRaw - 1, 1), self.VM, self.params), self.params.ANGLE_LIMITS.STEER_ANGLE_MAX)
+    self.steer_watch.update(CS.lfa_alt_echoes, lat_active, abs(CS.out.steeringAngleDeg) > panda_limit, CS.out.steeringPressed)
     restart = self.echo.update(CS.lfa_alt_echoes)
     CS.lfa_alt_echoes = []
     # a wheel held against the command hands it back (CarControllerParams.TRACK_HOLD_*), then the start check below
@@ -506,6 +510,7 @@ class CarController(CarControllerBase):
       hyundaicanfd.create_angle_car_lfa(self.packer, self.CAN, lat_active),
     ]
     self.echo.on_sent(msgs[0][1][2], lat_active, near(self.apply_angle_last))  # byte 2: its counter
+    self.steer_watch.on_sent(msgs[0][1][2], lat_active)
 
     # Mirror each new real MDPS frame to the camera once, with only the Lv2 nibble set to the camera's own (latest) LFA_ALT
     # request; the copy keeps the real frame's counter. CarState sets CS.mdps_pending when a new real frame arrives and only
