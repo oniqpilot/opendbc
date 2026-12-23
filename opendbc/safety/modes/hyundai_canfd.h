@@ -607,6 +607,111 @@ static bool hyundai_canfd_cluster_prompts_violation(const uint8_t *dat, const ui
          ((alerts_5 != cam_alerts_5) && !alerts_5_hidden);
 }
 
+// Lead display smoothing (safety_setup.hyundai_canfd_lead_smooth, opt-in, with the 0x162 replacement below). The camera drops
+// and picks up a lead for a fraction of a second at a time, and the car ahead blinks on the cluster. With it the panda's own
+// 0x162 replacement shows a new lead once it has been there for HYUNDAI_LEAD_SHOW_US and keeps a lost one, where it was
+// last seen, for less than HYUNDAI_LEAD_HOLD_US; if it is back on the next frame it just stays. It is display only: nothing that drives the car reads these frames. A lead nearer
+// than HYUNDAI_LEAD_NEAR_DM or one second of travel shows at once. While the camera warns of anything, reports a fault, or
+// its frames stop, both cluster frames show the camera's lead as it is, at once, and the times start over.
+// 0x161 carries the same lead (DISTANCE_LEAD, the camera's LEAD code) beside the gap: its copy may show the camera's own or
+// the one 0x162 shows now or showed a frame ago: openpilot builds the copy from the frames it has read so far, and a refused
+// copy would cost the cluster the whole frame. So this one icon can follow a near lead or a fault in 0x162 one 0x162 frame
+// (normally 50 ms) late; the car ahead itself is in 0x162. A warning in the copied 0x161 allows only the camera's own.
+#define HYUNDAI_LEAD_SHOW_US 500000U
+#define HYUNDAI_LEAD_HOLD_US 1000000U
+#define HYUNDAI_LEAD_NEAR_DM 150U       // 15 m
+#define HYUNDAI_LEAD_MAX_GAP_US 150000U  // between camera frames (three periods)
+#define HYUNDAI_LEAD_NO_DISTANCE 2046U  // LEAD_DISTANCE as the camera sends it without a lead
+
+// a prompt, warning, chime or collision icon in the camera's 0x161. Two are not: ALERTS_2 1 (keep hands on the wheel) and
+// ALERTS_5 5 (use the switch or pedal to accelerate) are about the camera's own LFA and SCC, last for minutes under openpilot
+// and are the ones its copy may hide
+static bool hyundai_canfd_lead_warning(const uint8_t *cam) {
+  const uint8_t alerts_2 = hyundai_canfd_cluster_field(cam, 134U, 0x1FU);
+  const uint8_t alerts_5 = hyundai_canfd_cluster_field(cam, 152U, 0x1FU);
+  bool warning = ((alerts_2 != 0U) && (alerts_2 != HYUNDAI_CLUSTER_HANDS_OFF)) ||
+                 ((alerts_5 != 0U) && (alerts_5 != HYUNDAI_CLUSTER_SCC_HOLD_PROMPT));
+  // FCA_ICON, FCA_ALT_ICON, FCA_IMAGE, BCA_LEFT, BCA_RIGHT, ALERTS_1, ALERTS_3, ALERTS_4, SOUNDS_1 - SOUNDS_4, DAW_ICON
+  static const uint8_t starts[] = {24U, 27U, 42U, 51U, 54U, 128U, 139U, 144U, 160U, 164U, 168U, 172U, 240U};
+  static const uint8_t masks[] = {0x7U, 0x7U, 0x7U, 0x7U, 0x7U, 0x3FU, 0x1FU, 0xFFU, 0xFU, 0xFU, 0xFU, 0x7U, 0x7U};
+  for (uint32_t i = 0U; i < sizeof(starts); i++) {
+    warning = warning || (hyundai_canfd_cluster_field(cam, starts[i], masks[i]) != 0U);
+  }
+  return warning;
+}
+
+// the camera's 0x162 shake (VIBRATE) or a fault (FAULT_FSS - FAULT_ESS, bits 213-251)
+static bool hyundai_canfd_lead_fault(const uint8_t *dat) {
+  return ((dat[6] & 0x70U) != 0U) || ((dat[26] & 0xE0U) != 0U) || (dat[27] != 0U) || (dat[28] != 0U) || (dat[29] != 0U) ||
+         (dat[30] != 0U) || ((dat[31] & 0xFU) != 0U);
+}
+
+// one valid 0x162 of the camera (cam, as received): what the cluster shows of its lead, written to dat, its replacement with
+// the glyphs converted. Called before the time of the last one (hyundai_cluster_cars_rx_ts) moves on
+static void hyundai_canfd_lead_smooth(const uint8_t *cam, uint8_t *dat) {
+  const uint8_t code = cam[8] & 0x1FU;
+  const bool lead = code != 0U;
+  const uint32_t distance = ((uint32_t)cam[8] >> 5) | ((uint32_t)cam[9] << 3);  // 0.1 m
+  const bool gap = !safety.hyundai_lead_started ||
+                   hyundai_canfd_spas_expired(safety.hyundai_cluster_cars_rx_ts, safety.hyundai_cluster_cars_rx_tick, HYUNDAI_LEAD_MAX_GAP_US);
+  const bool cluster_ok = safety.hyundai_cluster_cam_valid &&
+                          !hyundai_canfd_spas_expired(safety.hyundai_cluster_cam_ts, safety.hyundai_cluster_cam_tick, HYUNDAI_LEAD_MAX_GAP_US);
+  const bool raw = gap || !cluster_ok || hyundai_canfd_lead_warning(safety.hyundai_cluster_cam) || hyundai_canfd_lead_fault(cam);
+
+  safety.hyundai_lead_started = true;
+  if (lead) {
+    // speed in mm/s, distance in 0.1 m: within one second of travel
+    const bool near = (distance < HYUNDAI_LEAD_NEAR_DM) || (((int)distance * 100) < safety.vehicle_speed.max);
+    if (raw || !safety.hyundai_lead_present) {
+      safety.hyundai_lead_first_ts = safety_ts;
+      safety.hyundai_lead_first_tick = safety.safety_mode_cnt;
+    }
+    safety.hyundai_lead_seen_ts = safety_ts;
+    safety.hyundai_lead_seen_tick = safety.safety_mode_cnt;
+    safety.hyundai_lead_shown = safety.hyundai_lead_shown || near ||
+                                hyundai_canfd_spas_expired(safety.hyundai_lead_first_ts, safety.hyundai_lead_first_tick, HYUNDAI_LEAD_SHOW_US);
+  } else {
+    safety.hyundai_lead_shown = safety.hyundai_lead_shown &&
+                                !hyundai_canfd_spas_expired(safety.hyundai_lead_seen_ts, safety.hyundai_lead_seen_tick, HYUNDAI_LEAD_HOLD_US);
+  }
+  safety.hyundai_lead_present = lead;
+  if (raw) {
+    safety.hyundai_lead_shown = lead;
+  }
+
+  uint8_t shown_code = 0U;
+  if (lead) {
+    shown_code = safety.hyundai_lead_shown ? code : 0U;
+    for (uint32_t i = 0U; i < sizeof(safety.hyundai_lead_last); i++) {
+      safety.hyundai_lead_last[i] = dat[8U + i];
+    }
+    if (!safety.hyundai_lead_shown) {
+      dat[8] = (uint8_t)((HYUNDAI_LEAD_NO_DISTANCE & 0x7U) << 5);
+      dat[9] = (uint8_t)(HYUNDAI_LEAD_NO_DISTANCE >> 3);
+      dat[10] &= 0x80U;  // LEAD_LATERAL 0
+    }
+  } else if (safety.hyundai_lead_shown) {
+    shown_code = safety.hyundai_lead_code;
+    dat[8] = safety.hyundai_lead_last[0];
+    dat[9] = safety.hyundai_lead_last[1];
+    dat[10] = (dat[10] & 0x80U) | (safety.hyundai_lead_last[2] & 0x7FU);
+  } else {
+    // no lead and none held: the camera's frame as it is
+  }
+  safety.hyundai_lead_code_prev = safety.hyundai_lead_code;
+  safety.hyundai_lead_code = shown_code;
+}
+
+// DISTANCE_LEAD of a 0x161 copy: the camera's, or the smoothed lead while the camera shows no warning and its 0x162 is recent
+static bool hyundai_canfd_lead_code_ok(uint8_t value, uint8_t camera) {
+  const bool smoothed = safety_setup.hyundai_canfd_lead_smooth && safety.hyundai_lead_started &&
+                        ((value == safety.hyundai_lead_code) || (value == safety.hyundai_lead_code_prev)) &&
+                        !hyundai_canfd_spas_expired(safety.hyundai_cluster_cars_rx_ts, safety.hyundai_cluster_cars_rx_tick,
+                                                    HYUNDAI_LEAD_MAX_GAP_US) &&
+                        !hyundai_canfd_lead_warning(safety.hyundai_cluster_cam);
+  return (value == camera) || smoothed;
+}
+
 static bool hyundai_canfd_cluster_copy_violation(const CANPacket_t *msg, bool main_on, bool controls) {
   const uint8_t *cam = safety.hyundai_cluster_cam;
   bool violation = !safety.hyundai_cluster_cam_valid || safety.hyundai_cluster_cam_copied ||
@@ -616,15 +721,15 @@ static bool hyundai_canfd_cluster_copy_violation(const CANPacket_t *msg, bool ma
 
   // bits that stay the camera's, by byte: all but the checksum (bytes 0-1), the prompts checked below (ALERTS_2: byte 16 bits
   // 6-7 and byte 17 bits 0-2; ALERTS_5: byte 19 bits 0-4; SOUNDS_2: byte 20 bits 4-7; SOUNDS_4: byte 21 bits 4-6), LFA_ICON (byte 28 bits 0-2; bit 3,
-  // 227, stays the camera's) and, with openpilot longitudinal only, SETSPEED_HUD (byte 22 bits 5-7), SETSPEED_SPEED (byte
+  // 227, stays the camera's), DISTANCE_LEAD (byte 23 bits 0-4) and, with openpilot longitudinal only, SETSPEED_HUD (byte 22 bits 5-7), SETSPEED_SPEED (byte
   // 25), DISTANCE and DISTANCE_SPACING (byte 24, constrained below) and SETSPEED (byte 26 bits 0-3)
   static const uint8_t keep_long[HYUNDAI_CLUSTER_LEN] = {
     0x00U, 0x00U, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU,
-    0x3FU, 0xF8U, 0xFFU, 0xE0U, 0x0FU, 0x8FU, 0x1FU, 0xFFU, 0x00U, 0x00U, 0xF0U, 0xFFU, 0xF8U, 0xFFU, 0xFFU, 0xFFU,
+    0x3FU, 0xF8U, 0xFFU, 0xE0U, 0x0FU, 0x8FU, 0x1FU, 0xE0U, 0x00U, 0x00U, 0xF0U, 0xFFU, 0xF8U, 0xFFU, 0xFFU, 0xFFU,
   };
   static const uint8_t keep_stock_long[HYUNDAI_CLUSTER_LEN] = {
     0x00U, 0x00U, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU,
-    0x3FU, 0xF8U, 0xFFU, 0xE0U, 0x0FU, 0x8FU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xF8U, 0xFFU, 0xFFU, 0xFFU,
+    0x3FU, 0xF8U, 0xFFU, 0xE0U, 0x0FU, 0x8FU, 0xFFU, 0xE0U, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xF8U, 0xFFU, 0xFFU, 0xFFU,
   };
   const uint8_t *keep = safety_setup.hyundai_longitudinal ? keep_long : keep_stock_long;
   for (uint32_t i = 0U; i < HYUNDAI_CLUSTER_LEN; i++) {
@@ -634,6 +739,7 @@ static bool hyundai_canfd_cluster_copy_violation(const CANPacket_t *msg, bool ma
   const uint8_t gap = msg->data[24];
   violation = violation || ((gap != cam[24]) && (gap != 0x13U) && (gap != 0x23U) && (gap != 0x33U));
   violation = violation || hyundai_canfd_cluster_prompts_violation(msg->data, cam, controls);
+  violation = violation || !hyundai_canfd_lead_code_ok(msg->data[23] & 0x1FU, cam[23] & 0x1FU);
   // stock longitudinal: only while controls are allowed (see the cluster copy above)
   violation = violation || (!safety_setup.hyundai_longitudinal && !controls);
 
@@ -683,6 +789,13 @@ static void hyundai_canfd_cluster_cars_prepare(const CANPacket_t *msg, CANPacket
   for (uint32_t i = 0U; i < HYUNDAI_CLUSTER_LEN; i++) {
     safety.hyundai_cluster_cars_expected[i] = dat[i];
   }
+  if (safety_setup.hyundai_canfd_lead_smooth) {
+    // only in the frame the panda sends: openpilot's, which authorizes it, stays the plain conversion
+    hyundai_canfd_lead_smooth(msg->data, dat);
+    const uint32_t smooth_checksum = hyundai_common_canfd_compute_checksum(to_send);
+    dat[0] = (uint8_t)(smooth_checksum & 0xFFU);
+    dat[1] = (uint8_t)(smooth_checksum >> 8);
+  }
   safety.hyundai_cluster_cars_rx_ts = safety_ts;
   safety.hyundai_cluster_cars_rx_tick = safety.safety_mode_cnt;
   safety.hyundai_cluster_cars_armed = safety.hyundai_cluster_cars_armed &&
@@ -695,6 +808,7 @@ static bool hyundai_canfd_cluster_cars_rx(const CANPacket_t *msg, CANPacket_t *t
   safety.hyundai_cluster_cars_pending = valid;
   if (!valid) {
     safety.hyundai_cluster_cars_armed = false;
+    safety.hyundai_lead_started = false;
   } else {
     hyundai_canfd_cluster_cars_prepare(msg, to_send);
   }
@@ -933,6 +1047,7 @@ static safety_config hyundai_canfd_init(uint16_t param) {
   const uint16_t HYUNDAI_PARAM_CANFD_CLUSTER_CARS = 16384;
   // opt-ins without a free param bit, in the alternative experience (set before the mode)
   const int HYUNDAI_ALT_EXP_STANDSTILL_ENGAGE = 256;
+  const int HYUNDAI_ALT_EXP_LEAD_SMOOTH = 512;
 
   static const CanMsg HYUNDAI_CANFD_LKA_STEER_MSG_TX_MSGS[] = {
     HYUNDAI_CANFD_LKA_STEER_MSG_COMMON_TX_MSGS(0, 1)
@@ -1016,6 +1131,8 @@ static safety_config hyundai_canfd_init(uint16_t param) {
   safety_setup.hyundai_canfd_cluster_copy = safety_setup.hyundai_canfd_angle_steering;
   safety_setup.hyundai_canfd_cluster_cars = safety_setup.hyundai_canfd_angle_steering &&
                                            GET_FLAG(param, HYUNDAI_PARAM_CANFD_CLUSTER_CARS);
+  safety_setup.hyundai_canfd_lead_smooth = safety_setup.hyundai_canfd_cluster_cars &&
+                                           GET_FLAG(safety_setup.alternative_experience, HYUNDAI_ALT_EXP_LEAD_SMOOTH);
 
   // IONIQ 9 EV, OP long, camera SCC, angle (0x040D), optional SPAS and cluster cars, and both opt-in bits (0x8800).
   safety_setup.hyundai_canfd_corner_radar = safety_setup.hyundai_longitudinal && ((param & 0x9FFFU) == 0x8C0DU);

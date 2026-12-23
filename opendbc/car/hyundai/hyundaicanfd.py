@@ -99,6 +99,10 @@ CLUSTER_ALERTS_5 = (152, 5)
 CLUSTER_SOUNDS_2 = (164, 4)
 CLUSTER_COLLISION_FIELDS = ((24, 3), (27, 3), (42, 3), (51, 3), (54, 3), (57, 3), (60, 3))
 CLUSTER_SOUNDS_4 = (172, 3)
+CLUSTER_WARNING_FIELDS = ((24, 3), (27, 3), (42, 3), (51, 3), (54, 3), CLUSTER_ALERTS_1, CLUSTER_ALERTS_3, CLUSTER_ALERTS_4,
+                          (160, 4), CLUSTER_SOUNDS_2, (168, 4), CLUSTER_SOUNDS_4, (240, 3))  # FCA, BCA, the alerts, every sound, DAW
+CLUSTER_CARS_FAULTS = ((52, 3), (213, 39))  # CCNC_0x162 VIBRATE, FAULT_FSS - FAULT_ESS
+CLUSTER_DISTANCE_LEAD = (184, 5)
 CLUSTER_HANDS_OFF = (1, 2)  # ALERTS_2 KEEP_HANDS_ON_STEERING_WHEEL, red
 CLUSTER_HANDS_OFF_CHIME = 2  # SOUNDS_4 DOUBLE CHIME
 CLUSTER_SCC_HOLD_PROMPT = 5  # ALERTS_5 USE_SWITCH_OR_PEDAL_TO_ACCELERATE
@@ -143,6 +147,14 @@ def hide_cluster_prompts(dat: bytearray, hands_off: bool, scc_hold: bool) -> Non
     _set_field(dat, CLUSTER_ALERTS_5, 0)
 
 
+def cluster_warning(cluster_dat, cars_dat) -> bool:
+  """The camera warns of anything in CCNC_0x161 or shakes the wheel or reports a fault in CCNC_0x162, as the panda reads it
+  for the lead display smoothing (hyundai_canfd.h). Its prompts about its own LFA and SCC (ALERTS_2 1, ALERTS_5 5) are none."""
+  return _field(cluster_dat, CLUSTER_ALERTS_2) not in (0, CLUSTER_HANDS_OFF[0]) or \
+    _field(cluster_dat, CLUSTER_ALERTS_5) not in (0, CLUSTER_SCC_HOLD_PROMPT) or \
+    any(_field(cluster_dat, f) for f in CLUSTER_WARNING_FIELDS) or any(_field(cars_dat, f) for f in CLUSTER_CARS_FAULTS)
+
+
 def create_corner_radar_activation(CAN, frame: int, cam_dat: bytes, fresh: bool) -> list[CanData]:
   """Carrotpilot's six literal 0x4B9 frames every five seconds while OEM HDA is off."""
   if not fresh or len(cam_dat) != 16 or (cam_dat[3] >> 6) != 0:
@@ -156,7 +168,8 @@ def create_corner_radar_activation(CAN, frame: int, cam_dat: bytes, fresh: bool)
 
 
 def create_ccnc_copy(CAN, cam_dat: bytes, engaged: bool, main_on: bool, set_speed: float | None, lat_active: bool, *,
-                     scc_display: bool = True, hide_hands_off: bool = False, hide_scc_hold: bool = False, gap_bars: int | None = None) -> CanData:
+                     scc_display: bool = True, hide_hands_off: bool = False, hide_scc_hold: bool = False, gap_bars: int | None = None,
+                     lead_code: int | None = None) -> CanData:
   """The camera's CCNC_0x161 (bus 2) to the cluster (bus 0) with openpilot's set speed, its color and the LFA icon.
 
   The ccNC cluster draws them from this frame, which the camera fills from its own SCC and LFA: under openpilot
@@ -188,6 +201,8 @@ def create_ccnc_copy(CAN, cam_dat: bytes, engaged: bool, main_on: bool, set_spee
   elif scc_display and lfa in CLUSTER_LFA_ACTIVE_CAMERA and main_on:
     lfa = CLUSTER_STANDBY
   dat[28] = (dat[28] & 0xF8) | lfa
+  if lead_code is not None:  # the smoothed lead beside the gap (LeadSmooth); the camera's otherwise
+    _set_field(dat, CLUSTER_DISTANCE_LEAD, lead_code)
   hide_cluster_prompts(dat, hide_hands_off, hide_scc_hold)
   dat[0:2] = hkg_can_fd_checksum(0x161, None, dat).to_bytes(2, "little")
   return CanData(0x161, bytes(dat), CAN.ECAN)

@@ -389,6 +389,17 @@ typedef struct {
   uint32_t hyundai_cluster_cars_rx_tick;
   uint32_t hyundai_cluster_cars_tx_ts;
   uint32_t hyundai_cluster_cars_tx_tick;
+  // lead display smoothing (see hyundai_canfd.h): the camera's lead over its last 0x162 frames and what the cluster shows of it
+  bool hyundai_lead_started;                // a valid 0x162 came before, so its gap and the times below mean something
+  bool hyundai_lead_shown;
+  bool hyundai_lead_present;                // the last frame had a lead
+  uint32_t hyundai_lead_first_ts;           // safety_ts and safety_mode_cnt of the first frame of the current lead, or the last
+  uint32_t hyundai_lead_first_tick;         // one that showed the camera as it is
+  uint32_t hyundai_lead_seen_ts;            // and of the last frame with a lead
+  uint32_t hyundai_lead_seen_tick;
+  uint8_t hyundai_lead_last[3];             // bytes 8-10 of the last frame with a lead: code, distance, lateral
+  uint8_t hyundai_lead_code;                // the camera's code (0x162 LEAD, 0x161 DISTANCE_LEAD) shown now, 0 none
+  uint8_t hyundai_lead_code_prev;           // and one frame ago
 
   bool tesla_stock_aeb;
   // Only rising edges while controls are not allowed are considered for these systems:
@@ -441,6 +452,7 @@ typedef struct {
   bool hyundai_canfd_spas_piggyback;  // SPAS2 blinker piggyback, angle steering (camera-SCC harness) only
   bool hyundai_canfd_corner_radar;    // opt-in camera 0x4B9 replacement
   bool hyundai_canfd_cluster_cars;    // RX-paced CCNC_0x162 glyph conversion
+  bool hyundai_canfd_lead_smooth;     // a lead that comes or goes for a moment does not blink on the cluster
   bool hyundai_canfd_cluster_copy;    // openpilot's CCNC_0x161 display copy, angle steering
 
   bool nissan_alt_eps;

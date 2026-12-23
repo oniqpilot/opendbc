@@ -5,7 +5,8 @@ import math
 from opendbc.can import CANDefine, CANParser
 from opendbc.car import Bus, create_button_events, structs
 from opendbc.car.common.conversions import Conversions as CV
-from opendbc.car.hyundai.hyundaicanfd import CanBus
+from opendbc.car.hyundai.hyundaicanfd import CanBus, cluster_warning
+from opendbc.car.hyundai.lead_smooth import LeadSmooth
 from opendbc.car.hyundai.standstill_engage import StandstillEngage
 from opendbc.car.hyundai.values import HyundaiFlags, CAR, DBC, Buttons, CarControllerParams
 from opendbc.car.interfaces import CarStateBase
@@ -60,6 +61,7 @@ class CarState(CarStateBase):
                                  "CRUISE_BUTTONS"
     self.is_metric = False
     self.buttons_counter = 0
+    self.lead_smooth = LeadSmooth()  # off unless card turns it on with the panda's opt-in
     self.standstill_engage = StandstillEngage()  # off unless card turns it on with the panda's opt-in
 
     # angle control: the last real MDPS frame and the camera's own LFA_ALT request, for the MDPS copy to the camera, and
@@ -350,6 +352,12 @@ class CarState(CarStateBase):
     self.main_buttons.extend(cp.vl_all[self.cruise_btns_msg_canfd]["ADAPTIVE_CRUISE_MAIN_BTN"])
     self.lda_button = cp.vl[self.cruise_btns_msg_canfd]["LDA_BTN"]
     self.buttons_counter = cp.vl[self.cruise_btns_msg_canfd]["COUNTER"]
+    if self.lead_smooth.enabled:
+      cars = cp_cam.vl_all["CCNC_0x162"]
+      codes = cars["LEAD"]
+      self.lead_smooth.update(codes, cars["LEAD_DISTANCE"], list(cp_cam.message_states[0x162].timestamps)[-len(codes):] if codes else [],
+                              ret.vEgoRaw, len(cp_cam.vl_all["CCNC_0x161"]["COUNTER"]) > 1 or
+                              cluster_warning(self.cluster_dat, self.cluster_cars_dat), self.cluster_ts)
     if self.standstill_engage.enabled:
       # SET / RES at a full stop: the panda enters controls with the camera's MAIN off, so cruise is available with it
       if self.standstill_engage.update_can(cp, cp_cam, ret.brakePressed):

@@ -279,7 +279,8 @@ class CarController(CarControllerBase):
                                              scc_display=op_long, hide_hands_off=hide_hands_off,
                                              hide_scc_hold=op_long and engaged and CC.longActive,
                                              gap_bars=hud_control.leadDistanceBars if op_long and
-                                             self.CP.carFingerprint == CAR.HYUNDAI_IONIQ_9 else None)
+                                             self.CP.carFingerprint == CAR.HYUNDAI_IONIQ_9 else None,
+                                             lead_code=CS.lead_smooth.code)
         can_sends.append(copy)
         self.cluster_copy_armed = may_block
 
