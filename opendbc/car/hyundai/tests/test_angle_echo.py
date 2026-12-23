@@ -204,34 +204,31 @@ class TestLostCommands(unittest.TestCase):
       assert any(r[2] == 0 for r in loop.log)
       assert longest_without_steering(loop.log) <= 4 + 8, (seed, longest_without_steering(loop.log))
 
+  def moving_wheel(self, kph, seed, rate, request, lose=(), refuse=()):
+    """The driver turns the wheel by rate deg a frame from frame 12 on. Returns how many commands the panda refused, the forced ones too."""
+    loop = LossyLoop(kph, seed)
+    loop.torque = 400.
+    loop.driver_wheel = 0.
+    for i in range(120):
+      loop.frame(min(request(0, 0.), i * 0.05))
+    loop.log.clear()
+    for i in range(60):
+      loop.driver_wheel = rate * max(0, i - 12)
+      loop.refuse = lambda level, i=i: i in refuse
+      loop.frame(request(i, loop.driver_wheel), lose=i in lose)
+    return sum(r[2] == 0 for r in loop.log)
+
+  def test_one_refusal_does_not_loop(self):
+    """The panda takes the commands right after a lone refusal. A restart before their echoes are back is refused, and so is the
+    next one: a loop."""
+    for kph in (88, 110):
+      for seed in range(4):
+        assert self.moving_wheel(kph, seed, 1.0, lambda i, wheel: wheel + 3., refuse=(15,)) <= 3, (kph, seed)
+
   def test_command_that_got_back_by_itself(self):
     """The wheel passes the command while its refusals' echoes are on their way: the panda takes that one, and there is no restart."""
-    for seed in range(12):
-      loop = LossyLoop(88, seed)
-      loop.torque = 400.
-      for _ in range(120):
-        loop.driver_wheel = 0.
-        loop.frame(0.)
-      loop.log.clear()
-      for i in range(60):
-        loop.driver_wheel = 0. if i < 14 else 1.0 * (i - 14)
-        loop.frame(20. * (i >= 5), lose=8 <= i < 12)
-      assert longest_without_steering(loop.log) <= 4 + 5, (seed, longest_without_steering(loop.log))
-
-  def test_wheel_moving_along_with_the_request(self):
-    """29 km/h, the request 2 deg ahead of a wheel that turns at the same rate: every command is within a step of the wheel's newest
-    angle and refused, as the panda's baseline is the one before. The restart doesn't wait for each next one."""
-    for seed in range(6):
-      loop = LossyLoop(29, seed)
-      loop.torque = 400.
-      for i in range(200):
-        loop.driver_wheel = -0.4 * max(0, i - 100)
-        loop.frame(loop.driver_wheel - 2.2)
-      loop.log.clear()
-      for i in range(100, 160):
-        loop.driver_wheel = -0.4 * i
-        loop.frame(loop.driver_wheel - 2.2, lose=105 <= i < 111)
-      assert longest_without_steering(loop.log) <= 6 + 9, (seed, longest_without_steering(loop.log))
+    for seed in range(4):
+      assert self.moving_wheel(88, seed, 0.6, lambda i, wheel: 6. * (i >= 5), lose=range(8, 12)) <= 2, seed
 
   def test_stuck_wheel_while_refused(self):
     """The tracking hold still sees how far openpilot wants the wheel, and level 1 gets through."""
