@@ -128,9 +128,12 @@ class TestLcaIcon(unittest.TestCase):
       for _ in range(phase):  # of the camera's 5 frame period: one of them has its copy on the frame that sees the fault
         loop.step(**(paused if speed == 0. else STEER), set_speed_kph=40., angle=loop.measured())
       loop.bench.values['MDPS']['MDPS_LkaFailSta'] = 1
-      while not loop.cs.steerFaultTemporary:
+      for _ in range(10):
         start = len(loop.cluster)
         loop.step(**(paused if speed == 0. else STEER), set_speed_kph=40., angle=loop.measured())
+        if loop.cs.steerFaultTemporary:
+          break
+      self.assertTrue(loop.cs.steerFaultTemporary)
       first += len(loop.cluster) - start
       loop.icons(60, **paused)
       self.assertEqual({(0, 0)}, {(_field(d, LEFT), _field(d, RIGHT)) for _, d in loop.cluster[start:]})

@@ -84,6 +84,7 @@ class CarState(CarStateBase):
     self.lfahda_ts = 0
 
     self.cruise_info = {}
+    self.camera_main = False  # the camera's own MAIN, also while cruise is available on a standstill press
 
     # On some cars, CLU15->CF_Clu_VehicleSpeed can oscillate faster than the dash updates. Sample at 5 Hz
     self.cluster_speed = 0
@@ -326,7 +327,8 @@ class CarState(CarStateBase):
       # the camera keeps its own SCC and MAIN: it boots with MAIN off and turns it on at the driver's MAIN press. The panda
       # allows controls only while the camera's MAIN is on (hyundai_canfd.h), so cruise is available only then (registered
       # at its rate: a missing or stale camera SCC_CONTROL invalidates canValid)
-      ret.cruiseState.available = ret.cruiseState.available and cp_cam.vl["SCC_CONTROL"]["MainMode_ACC"] == 1
+      self.camera_main = cp_cam.vl["SCC_CONTROL"]["MainMode_ACC"] == 1
+      ret.cruiseState.available = ret.cruiseState.available and self.camera_main
     if self.CP.openpilotLongitudinalControl:
       # These are not used for engage/disengage since openpilot keeps track of state using the buttons
       ret.cruiseState.enabled = cp.vl["TCS"]["ACC_REQ"] == 1

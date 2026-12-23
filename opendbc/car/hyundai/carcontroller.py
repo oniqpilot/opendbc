@@ -289,7 +289,7 @@ class CarController(CarControllerBase):
                                              scc_display=op_long, hide_hands_off=hide_hands_off,
                                              hide_scc_hold=op_long and engaged and CC.longActive,
                                              # the camera's own MAIN: after a standstill press it is still off, its gap too
-                                             gap_bars=hud_control.leadDistanceBars if op_long and not CS.standstill_engage.active and
+                                             gap_bars=hud_control.leadDistanceBars if op_long and CS.camera_main and
                                              self.CP.carFingerprint == CAR.HYUNDAI_IONIQ_9 else None,
                                              lead_code=CS.lead_smooth.code,
                                              blindspots=(CS.out.leftBlindspot, CS.out.rightBlindspot) if lca_icon else None)

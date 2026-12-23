@@ -26,6 +26,13 @@ class StopLoop(Loop):
     self.camera_main(0)
     self.set_speed(0.)
     self.on = False
+    update = self.CI.update
+
+    def as_card(batches):  # card tells it between carState and the controller, from the carControl of a loop before
+      cs = update(batches)
+      self.engage_state.openpilot(self.on)
+      return cs
+    self.CI.update = as_card
     self.run(30)
 
   def camera_main(self, on):
@@ -46,7 +53,6 @@ class StopLoop(Loop):
       elif cs.buttonEnable:
         self.on = True
       self.brake_prev = cs.brakePressed
-      self.engage_state.openpilot(self.on)
     return self
 
   brake_prev = False
@@ -150,7 +156,7 @@ class TestStandstillEngageLoop(unittest.TestCase):
     loop.run(20)
     loop.run(1, refuse=True)
     self.assertFalse(loop.on)
-    loop.run(1)
+    loop.run(2)  # card says so after the first of them
     self.assertFalse(loop.cs.cruiseState.available)
     loop.press()
     self.assertFalse(loop.on)
@@ -191,6 +197,24 @@ class TestStandstillEngageLoop(unittest.TestCase):
     gaps(5)
     self.assertEqual({(3, 0x33)}, gaps(40))
     self.assertEqual([], loop.refused)
+
+  def test_gap_while_openpilot_disengages(self):
+    # the update that ends the press still says cruise available; at each phase of the camera's 5 frame period
+    seen = 0
+    for phase in range(5):
+      loop = StopLoop()
+      loop.cluster_values = {}
+      loop.press(set_speed_kph=40., gap_bars=3)
+      loop.run(20 + phase, set_speed_kph=40., gap_bars=3)
+      self.assertTrue(loop.on and loop.engage_state.active)
+      loop.on = False
+      start = len(loop.cluster)
+      loop.run(1, set_speed_kph=40., gap_bars=3)
+      self.assertTrue(loop.cs.cruiseState.available and not loop.engage_state.active)
+      seen += any(kind == 'copy' for kind, _ in loop.cluster[start:])
+      loop.run(20, set_speed_kph=40., gap_bars=3)
+      self.assertEqual({0}, {d[24] for _, d in loop.cluster[start:]})
+    self.assertEqual(1, seen)
 
   def test_no_frame_is_refused(self):
     # cluster copies included: gray with the brake held, white once it is released, the camera's own after the exit
