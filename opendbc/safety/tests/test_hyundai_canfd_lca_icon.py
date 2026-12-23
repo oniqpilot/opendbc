@@ -88,18 +88,32 @@ class TestLcaIcon(unittest.TestCase):
           self.camera(base)
           self.assertFalse(self.copy(icons, flip=bit), (base, alt, bit))
 
-  def test_controls_exit(self):
-    # as the set speed color: the copy of a frame the last copy blocked may still show it once, and then blocks nothing
-    self.start()
-    icons = {LEFT: 2, RIGHT: 2}
-    self.camera()
-    self.assertTrue(self.copy(icons))
-    self.safety.set_controls_allowed(False)
-    self.assertFalse(self.camera())
-    self.assertTrue(self.copy(icons))
-    for _ in range(3):
-      self.assertTrue(self.camera())
-      self.assertFalse(self.copy(icons))
+  def test_controls_exit_grace_is_one_frame(self):
+    # accepted residual (display only, as the set speed color and LFA_ICON): a refused copy would cost the cluster a whole
+    # frame, so the copy of the one frame the last copy blocked may still show the icons. One copy, and it blocks nothing
+    icons = {LEFT: 2, RIGHT: 1}
+    for alt in (LCA, LCA | OTHERS):
+      for blocked in (False, True):  # controls end before or after the camera's next frame is blocked
+        self.start(alt=alt)
+        self.camera()
+        self.assertTrue(self.copy(icons))
+        if blocked:
+          self.assertFalse(self.camera())
+        self.safety.set_controls_allowed(False)
+        if not blocked:
+          self.assertFalse(self.camera())
+        self.assertFalse(self.copy({LEFT: 4}))  # the grace is for 1 and 2 only
+        self.assertTrue(self.copy(icons))
+        self.assertFalse(self.copy(icons))  # not twice for the same frame
+        for _ in range(5):
+          self.assertTrue(self.camera())
+          self.assertFalse(self.copy(icons))
+        # copies without the icons block frames again, but do not open it again
+        self.assertTrue(self.copy({}))
+        for _ in range(5):
+          self.assertFalse(self.camera())
+          self.assertFalse(self.copy(icons))
+          self.assertTrue(self.copy({}))
 
   def test_needs_angle_steering(self):
     self.start(HyundaiSafetyFlags.CAMERA_SCC | HyundaiSafetyFlags.EV_GAS)
