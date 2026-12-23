@@ -288,7 +288,8 @@ class CarController(CarControllerBase):
         copy = hyundaicanfd.create_ccnc_copy(self.CAN, CS.cluster_dat, engaged, main_on, set_speed, steering,
                                              scc_display=op_long, hide_hands_off=hide_hands_off,
                                              hide_scc_hold=op_long and engaged and CC.longActive,
-                                             gap_bars=hud_control.leadDistanceBars if op_long and
+                                             # the camera's own MAIN: after a standstill press it is still off, its gap too
+                                             gap_bars=hud_control.leadDistanceBars if op_long and not CS.standstill_engage.active and
                                              self.CP.carFingerprint == CAR.HYUNDAI_IONIQ_9 else None,
                                              lead_code=CS.lead_smooth.code,
                                              blindspots=(CS.out.leftBlindspot, CS.out.rightBlindspot) if lca_icon else None)

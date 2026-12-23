@@ -23,7 +23,7 @@ LEAD, DISTANCE, LATERAL = (64, 5), (69, 11), (80, 7)
 DISTANCE_LEAD = (184, 5)
 ALERTS_2, ALERTS_5 = (134, 5), (152, 5)
 # every field of the two frames that makes the cluster show the camera's lead as it is, with one bit at each end of it
-WARN_161 = [(24, 3), (27, 3), (42, 3), (51, 3), (54, 3), (128, 6), (139, 5), (144, 8), (160, 4), (164, 4), (168, 4), (172, 3), (240, 3)]
+WARN_161 = [(24, 3), (27, 3), (42, 3), (51, 3), (54, 3), (57, 3), (60, 3), (128, 6), (139, 5), (144, 8), (160, 4), (164, 4), (168, 4), (172, 3), (240, 3)]
 WARN_162 = [(52, 3), (213, 39)]
 
 

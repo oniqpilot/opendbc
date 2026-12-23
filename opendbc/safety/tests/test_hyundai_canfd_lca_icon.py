@@ -61,12 +61,13 @@ class TestLcaIcon(unittest.TestCase):
       for alt in (0, OTHERS, LCA, LCA | OTHERS):
         for controls in (False, True):
           for icon in (LEFT, RIGHT):
-            for cam in range(8):
-              for value in range(8):
+            icon = (icon[0], 4)  # with the bit above it, always the camera's
+            for cam in range(16):
+              for value in range(16):
                 self.start(param, alt, controls)
                 self.camera({icon: cam})
                 # stock longitudinal has no copy without controls
-                want = (value == cam or (bool(alt & LCA) and controls and value in (1, 2))) and (controls or param == LONG)
+                want = (value == cam or (bool(alt & LCA) and controls and cam < 8 and value in (1, 2))) and (controls or param == LONG)
                 self.assertEqual(want, self.copy({icon: value}), (param, alt, controls, icon, cam, value))
 
   def test_each_side_is_checked(self):

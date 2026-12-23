@@ -492,7 +492,7 @@ static bool hyundai_canfd_spas_request_violation(const CANPacket_t *msg) {
 //   - LFA_ICON (byte 28 bits 0-2; bit 3 stays the camera's): the camera's value, 1 GRAY while MAIN is on, or 2 GREEN while
 //     controls are allowed;
 //   - LCA_LEFT_ICON (byte 28 bits 4-6) and LCA_RIGHT_ICON (byte 29 bits 0-2), with the opt-in hyundai_canfd_lca_icon only:
-//     the camera's value, or 1 GRAY / 2 GREEN while controls are allowed;
+//     the camera's value, or 1 GRAY / 2 GREEN while controls are allowed and the camera's bit above the icon (231, 235) is 0;
 //   - its checksum. The counter is the camera frame's own.
 // Without openpilot longitudinal the camera's SCC is real: its set speed and colors stay the camera's, and LFA_ICON may only
 // be the camera's or 2 GREEN while controls are allowed (the camera's own LFA is idle while openpilot steers, LFA_ICON 0).
@@ -635,9 +635,9 @@ static bool hyundai_canfd_lead_warning(const uint8_t *cam) {
   const uint8_t alerts_5 = hyundai_canfd_cluster_field(cam, 152U, 0x1FU);
   bool warning = ((alerts_2 != 0U) && (alerts_2 != HYUNDAI_CLUSTER_HANDS_OFF)) ||
                  ((alerts_5 != 0U) && (alerts_5 != HYUNDAI_CLUSTER_SCC_HOLD_PROMPT));
-  // FCA_ICON, FCA_ALT_ICON, FCA_IMAGE, BCA_LEFT, BCA_RIGHT, ALERTS_1, ALERTS_3, ALERTS_4, SOUNDS_1 - SOUNDS_4, DAW_ICON
-  static const uint8_t starts[] = {24U, 27U, 42U, 51U, 54U, 128U, 139U, 144U, 160U, 164U, 168U, 172U, 240U};
-  static const uint8_t masks[] = {0x7U, 0x7U, 0x7U, 0x7U, 0x7U, 0x3FU, 0x1FU, 0xFFU, 0xFU, 0xFU, 0xFU, 0x7U, 0x7U};
+  // FCA_ICON, FCA_ALT_ICON, FCA_IMAGE, BCA_LEFT, BCA_RIGHT, LCA_LEFT_ARROW, LCA_RIGHT_ARROW, ALERTS_1, ALERTS_3, ALERTS_4, SOUNDS_1 - SOUNDS_4, DAW_ICON
+  static const uint8_t starts[] = {24U, 27U, 42U, 51U, 54U, 57U, 60U, 128U, 139U, 144U, 160U, 164U, 168U, 172U, 240U};
+  static const uint8_t masks[] = {0x7U, 0x7U, 0x7U, 0x7U, 0x7U, 0x7U, 0x7U, 0x3FU, 0x1FU, 0xFFU, 0xFU, 0xFU, 0xFU, 0x7U, 0x7U};
   for (uint32_t i = 0U; i < sizeof(starts); i++) {
     warning = warning || (hyundai_canfd_cluster_field(cam, starts[i], masks[i]) != 0U);
   }
@@ -717,7 +717,8 @@ static bool hyundai_canfd_lead_code_ok(uint8_t value, uint8_t camera) {
 }
 
 // LCA_LEFT_ICON / LCA_RIGHT_ICON of a 0x161 copy: the camera's, or with the lane change icon opt-in and controls allowed 1 GRAY
-// or 2 GREEN, whatever the camera shows. Its lane change arrows, alerts and sounds are other fields and stay the camera's.
+// or 2 GREEN. Checked with the bit above each icon, which stays the camera's: while the camera sets it that side stays the
+// camera's too, so no copy makes a 9 or 10 of it. Its lane change arrows, alerts and sounds are other fields and stay the camera's.
 static bool hyundai_canfd_lca_icon_ok(uint8_t value, uint8_t camera, bool controls) {
   return (value == camera) || (safety_setup.hyundai_canfd_lca_icon && controls &&
                                ((value == HYUNDAI_CLUSTER_LCA_GRAY) || (value == HYUNDAI_CLUSTER_LCA_GREEN)));
@@ -752,8 +753,8 @@ static bool hyundai_canfd_cluster_copy_violation(const CANPacket_t *msg, bool ma
   violation = violation || ((gap != cam[24]) && (gap != 0x13U) && (gap != 0x23U) && (gap != 0x33U));
   violation = violation || hyundai_canfd_cluster_prompts_violation(msg->data, cam, controls);
   violation = violation || !hyundai_canfd_lead_code_ok(msg->data[23] & 0x1FU, cam[23] & 0x1FU);
-  violation = violation || !hyundai_canfd_lca_icon_ok((msg->data[28] >> 4) & 0x7U, (cam[28] >> 4) & 0x7U, controls);
-  violation = violation || !hyundai_canfd_lca_icon_ok(msg->data[29] & 0x7U, cam[29] & 0x7U, controls);
+  violation = violation || !hyundai_canfd_lca_icon_ok(msg->data[28] >> 4, cam[28] >> 4, controls);
+  violation = violation || !hyundai_canfd_lca_icon_ok(msg->data[29] & 0xFU, cam[29] & 0xFU, controls);
   // stock longitudinal: only while controls are allowed (see the cluster copy above)
   violation = violation || (!safety_setup.hyundai_longitudinal && !controls);
 

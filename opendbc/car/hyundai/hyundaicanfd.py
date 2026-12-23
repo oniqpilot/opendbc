@@ -99,8 +99,8 @@ CLUSTER_ALERTS_5 = (152, 5)
 CLUSTER_SOUNDS_2 = (164, 4)
 CLUSTER_COLLISION_FIELDS = ((24, 3), (27, 3), (42, 3), (51, 3), (54, 3), (57, 3), (60, 3))
 CLUSTER_SOUNDS_4 = (172, 3)
-CLUSTER_WARNING_FIELDS = ((24, 3), (27, 3), (42, 3), (51, 3), (54, 3), CLUSTER_ALERTS_1, CLUSTER_ALERTS_3, CLUSTER_ALERTS_4,
-                          (160, 4), CLUSTER_SOUNDS_2, (168, 4), CLUSTER_SOUNDS_4, (240, 3))  # FCA, BCA, the alerts, every sound, DAW
+CLUSTER_WARNING_FIELDS = (*CLUSTER_COLLISION_FIELDS, CLUSTER_ALERTS_1, CLUSTER_ALERTS_3, CLUSTER_ALERTS_4, (160, 4), CLUSTER_SOUNDS_2,
+                          (168, 4), CLUSTER_SOUNDS_4, (240, 3))  # FCA, BCA, the LCA arrows, the alerts, every sound, DAW
 CLUSTER_CARS_FAULTS = ((52, 3), (213, 39))  # CCNC_0x162 VIBRATE, FAULT_FSS - FAULT_ESS
 CLUSTER_DISTANCE_LEAD = (184, 5)
 CLUSTER_LCA_ICONS = ((228, 3), (232, 3))  # LCA_LEFT_ICON, LCA_RIGHT_ICON
@@ -185,8 +185,8 @@ def create_ccnc_copy(CAN, cam_dat: bytes, engaged: bool, main_on: bool, set_spee
     - LFA: green while openpilot steers; with scc_display gray while it does not and the camera claims an active LFA (MAIN
       on); else the camera's;
     - blindspots (left, right; None: the camera's icons): the lane change icons, as carrotpilot draws them: green, gray on
-      the side whose blind spot is occupied. They say that this mode changes lanes, not that the lane is free now. The
-      panda allows them only with its opt-in (ALTERNATIVE_EXPERIENCE.HYUNDAI_CANFD_LCA_ICON).
+      the side whose blind spot is occupied; the camera's while it sets the bit above the icon. They say that this mode
+      changes lanes, not that the lane is free now. The panda allows them only with its opt-in (ALTERNATIVE_EXPERIENCE.HYUNDAI_CANFD_LCA_ICON).
   """
   dat = bytearray(cam_dat)
   # Carrotpilot writes leadDistanceBars directly. The existing three personality levels use spacing style 3. With MAIN off the
@@ -210,7 +210,8 @@ def create_ccnc_copy(CAN, cam_dat: bytes, engaged: bool, main_on: bool, set_spee
     _set_field(dat, CLUSTER_DISTANCE_LEAD, lead_code)
   if blindspots is not None:
     for icon, occupied in zip(CLUSTER_LCA_ICONS, blindspots, strict=True):
-      _set_field(dat, icon, CLUSTER_LCA_GRAY if occupied else CLUSTER_LCA_GREEN)
+      if _field(dat, (icon[0] + 3, 1)) == 0:  # the DBC's field is 4 bits wide: no 9 or 10
+        _set_field(dat, icon, CLUSTER_LCA_GRAY if occupied else CLUSTER_LCA_GREEN)
   hide_cluster_prompts(dat, hide_hands_off, hide_scc_hold)
   dat[0:2] = hkg_can_fd_checksum(0x161, None, dat).to_bytes(2, "little")
   return CanData(0x161, bytes(dat), CAN.ECAN)

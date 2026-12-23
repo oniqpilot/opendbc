@@ -13,15 +13,15 @@ from opendbc.safety.tests.libsafety import libsafety_py
 CARS = 0x162
 
 
-class LeadLoop(Loop):
-  def __init__(self, enabled=True):
-    super().__init__(alpha_long=True)
+class CarsLoop(Loop):
+  """Loop with the camera's 0x162 and the panda's replacement"""
+
+  def start_cars(self, opt_ins):
     config = self.CP.safetyConfigs[-1]
     config.safetyParam |= int(HyundaiSafetyFlags.CANFD_CLUSTER_CARS)
-    self.lib.set_alternative_experience(ALTERNATIVE_EXPERIENCE.HYUNDAI_CANFD_LEAD_SMOOTH if enabled else 0)
+    self.lib.set_alternative_experience(opt_ins)
     assert self.lib.set_safety_hooks(structs.CarParams.SafetyModel.hyundaiCanfd, config.safetyParam) == 0
     self.lib.init_tests()
-    self.CI.CS.lead_smooth.enabled = enabled
     self.cluster_values = {}
     self.lead = 0
     self.shown = []  # LEAD of the panda's 0x162 replacement, one per camera frame; None: the camera's own went
@@ -49,6 +49,13 @@ class LeadLoop(Loop):
           self.shown.append(_field(bytes(to_send.data[0:32]), (64, 5)) if self.lib.safety_rx_tx_hook(pkt, to_send) else None)
         return ret
     self.lib = Lib()
+
+
+class LeadLoop(CarsLoop):
+  def __init__(self, enabled=True):
+    super().__init__(alpha_long=True)
+    self.CI.CS.lead_smooth.enabled = enabled
+    self.start_cars(ALTERNATIVE_EXPERIENCE.HYUNDAI_CANFD_LEAD_SMOOTH if enabled else 0)
 
   def run(self, lead, frames, **kw):
     """camera frames with this lead; the lead shown in each 0x162 and in each 0x161 copy"""
@@ -86,6 +93,17 @@ class TestLeadSmoothPort(unittest.TestCase):
     self.assertEqual([0] * 3, cars[1:])
     self.assertEqual([0] * 4, copies)
     self.assertEqual([], loop.refused)
+
+  def test_lane_change_arrow(self):
+    for arrow in ("LCA_LEFT_ARROW", "LCA_RIGHT_ARROW"):
+      loop = LeadLoop()
+      loop.run(0, 10)
+      loop.run(2, 15)
+      loop.cluster_values = {arrow: 1}
+      cars, copies = loop.run(0, 4)
+      self.assertEqual([0] * 3, cars[1:])
+      self.assertEqual([0] * 4, copies)
+      self.assertEqual([], loop.refused)
 
   def test_off(self):
     loop = LeadLoop(enabled=False)

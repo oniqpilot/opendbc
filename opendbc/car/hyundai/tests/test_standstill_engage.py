@@ -171,6 +171,27 @@ class TestStandstillEngageLoop(unittest.TestCase):
     loop.run(3)
     self.assertFalse(loop.on or loop.panda)
 
+  def test_gap_stays_the_cameras_until_its_main(self):
+    loop = StopLoop()
+    loop.cluster_values = {}
+
+    def gaps(n):
+      start = len(loop.cluster)
+      loop.run(n, set_speed_kph=40., gap_bars=3)
+      return {(cluster_fields(d)['setspeed'], d[24]) for _, d in loop.cluster[start:]}
+    for button in (NONE, SET):
+      loop.buttons(button)
+      self.assertEqual({(0, 0)}, gaps(20))
+    loop.buttons()
+    gaps(5)
+    self.assertEqual({(3, 0)}, gaps(40))  # engaged on the press: openpilot's set speed, no bars
+    loop.set_speed(5.)
+    self.assertEqual({(3, 0)}, gaps(100))
+    loop.camera_main(1)
+    gaps(5)
+    self.assertEqual({(3, 0x33)}, gaps(40))
+    self.assertEqual([], loop.refused)
+
   def test_no_frame_is_refused(self):
     # cluster copies included: gray with the brake held, white once it is released, the camera's own after the exit
     loop = StopLoop()

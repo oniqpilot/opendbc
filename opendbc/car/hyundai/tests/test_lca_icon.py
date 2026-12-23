@@ -47,7 +47,7 @@ class TestLcaIcon(unittest.TestCase):
 
   def test_only_the_icons_change(self):
     self.loop = LcaLoop()
-    cam = bytes(range(32, 64))
+    cam = bytes(range(32, 61)) + bytes([0x35, 62, 63])
     for blind in itertools.product((False, True), repeat=2):
       for engaged, steering in ((True, True), (True, False)):
         base = create_ccnc_copy(CAN, cam, engaged, True, 40, steering).dat
@@ -55,6 +55,19 @@ class TestLcaIcon(unittest.TestCase):
         diff = int.from_bytes(base[2:], "little") ^ int.from_bytes(dat[2:], "little")
         self.assertEqual(0, diff & ~((7 << 212) | (7 << 216)))
         self.assertEqual(tuple(1 if b else 2 for b in blind), (_field(dat, LEFT), _field(dat, RIGHT)))
+
+  def test_bit_above_the_icon(self):
+    # the camera sets bit 231 or 235: that side stays as it is, and the panda takes the copy
+    self.loop = loop = LcaLoop()
+    loop.drive()
+    for left, right in ((8, 0), (0, 12), (9, 15)):
+      loop.cluster_values = {"LCA_LEFT_ICON": left, "LCA_RIGHT_ICON": right}
+      loop.icons(6, **STEER)
+      start = len(loop.cluster)
+      loop.icons(40, **STEER)
+      shown = {(_field(d, (228, 4)), _field(d, (232, 4))) for _, d in loop.cluster[start:]}
+      self.assertEqual({(left or 2, right or 2)}, shown)
+    self.assertEqual([], loop.refused)
 
   def test_on_while_driving(self):
     for alpha_long in (True, False):
@@ -105,19 +118,27 @@ class TestLcaIcon(unittest.TestCase):
   def test_off_on_a_steering_fault(self):
     # not steering for another reason than the stop: moving or stopped, the copy that sees the fault shows the camera's
     paused = {"enabled": True, "long_active": True}
-    for speed in (10., 0.):
+    first = 0
+    for speed, phase in itertools.product((10., 0.), range(5)):
       self.loop = loop = LcaLoop()
       loop.drive()
       loop.set_speed(speed)
       loop.icons(200, **(paused if speed == 0. else STEER))
       self.assertEqual({(2, 2)}, set(loop.icons(**(paused if speed == 0. else STEER))))
+      for _ in range(phase):  # of the camera's 5 frame period: one of them has its copy on the frame that sees the fault
+        loop.step(**(paused if speed == 0. else STEER), set_speed_kph=40., angle=loop.measured())
       loop.bench.values['MDPS']['MDPS_LkaFailSta'] = 1
-      self.assertEqual({(0, 0)}, set(loop.icons(60, **paused)))
-      self.assertTrue(loop.cs.steerFaultTemporary)
+      while not loop.cs.steerFaultTemporary:
+        start = len(loop.cluster)
+        loop.step(**(paused if speed == 0. else STEER), set_speed_kph=40., angle=loop.measured())
+      first += len(loop.cluster) - start
+      loop.icons(60, **paused)
+      self.assertEqual({(0, 0)}, {(_field(d, LEFT), _field(d, RIGHT)) for _, d in loop.cluster[start:]})
       loop.bench.values['MDPS']['MDPS_LkaFailSta'] = 0
       loop.icons(10, **paused)
       self.assertEqual({(2, 2) if speed == 0. else (0, 0)}, set(loop.icons(60, **paused)))
       self.assertEqual([], loop.refused)
+    self.assertEqual(2, first)  # one phase at each speed
 
   def test_off(self):
     self.loop = loop = LcaLoop(on=False)
