@@ -14,12 +14,13 @@ FULL, LEAST = CarControllerParams.ANGLE_GAIN_MAX, CarControllerParams.ANGLE_GAIN
 FALL = 12  # frames from full authority to the least
 
 # The torque sensor at 100 Hz from drives with 1.0.25 and 1.0.26. release: the car let go mid-turn (the authority fell under
-# half at frame 140, 260); at 12:10:31 the touch sensor read no hand when it began. grab: the driver takes the wheel; of the
+# half at that frame); at 12:10:31 the touch sensor read no hand when it began. grab: the driver takes the wheel; of the
 # recorded grabs, the one the request filter (openpilot oniq/steer_smooth.py) answers latest. torque_with_filter is a
 # model's estimate of the same moment with that filter on.
 with open(os.path.join(os.path.dirname(__file__), 'data', 'steady_hand.json')) as f:
   RECORDED = json.load(f)
 RELEASES = {'release 2026-12-24 11:25:50': 140, 'release 2026-12-24 12:10:31': 140,
+            'release 2026-12-24 12:10:32': 200,  # the narrowest: the authority dips to 52 %
             'release 2026-12-23 13:14:08': 260}
 GRAB = RECORDED['grab 2026-12-20 14:05:03']
 
