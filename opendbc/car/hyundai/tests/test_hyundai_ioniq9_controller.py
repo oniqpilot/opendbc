@@ -288,12 +288,13 @@ class TestIoniq9ClusterCopy(unittest.TestCase):
         for a5 in (0, 4, 5):
           for s4 in (0, 2, 3):
             self.loop.cluster_values = CAMERA_CLUSTER | {"ALERTS_1": a1, "ALERTS_2": a2, "ALERTS_5": a5, "SOUNDS_4": s4,
-                                                         "SOUNDS_2": 0}
+                                                         "SOUNDS_2": 0, "FCA_ICON": 0, "BCA_RIGHT": 0}
             stream = self.run_frames(10, **kw)
             p = cluster_prompts(stream[-1][1])
             case = (a1, a2, a5, s4)
             self.assertEqual(0 if a2 in (1, 2) else a2, p['alerts_2'], case)
-            self.assertEqual(0, p['alerts_5'], case)  # 4 and 5 both hidden
+            alone = a1 == 0 and a2 in (0, 1, 2) and s4 == 0  # 4 goes only without another warning or chime
+            self.assertEqual(4 if a5 == 4 and not alone else 0, p['alerts_5'], case)
             self.assertEqual(0 if s4 == 2 and a1 == 0 and a5 == 0 and a2 in (0, 1, 2) else s4, p['sounds_4'], case)
             self.assertEqual(a1, p['alerts_1'], case)
     # ALERTS_3 or ALERTS_4 as the only other alert: the chime is theirs and stays, the hands-off text still goes
@@ -307,8 +308,10 @@ class TestIoniq9ClusterCopy(unittest.TestCase):
         self.assertEqual(value, v >> 139 & 0x1F if other == "ALERTS_3" else v >> 144 & 0xFF, (other, value, a2))
     self.assertEqual([], self.loop.refused)
 
+  QUIET = CAMERA_CLUSTER | {"ALERTS_2": 0, "ALERTS_5": 0, "SOUNDS_2": 0, "FCA_ICON": 0, "BCA_RIGHT": 0}  # no prompt, warning or chime
+
   def refusal(self, **other):
-    self.loop.cluster_values = CAMERA_CLUSTER | {"ALERTS_2": 0, "ALERTS_5": 4, "SOUNDS_2": 0} | other
+    self.loop.cluster_values = self.QUIET | {"ALERTS_5": 4} | other
 
   def alerts_5(self, n=10, **kw):
     """ALERTS_5 as the cluster gets it from the second frame on; no copy refused, every other bit the camera's"""
@@ -334,26 +337,30 @@ class TestIoniq9ClusterCopy(unittest.TestCase):
     self.refusal()
     self.assertEqual({4}, self.alerts_5(100))
 
-  def test_scc_refusal_every_other_field_the_cameras(self):
-    # beside it every warning, sound and icon passes bit for bit, the hands-off chimes too
+  # openpilot's own display in a copy: checksum, HUD, gap, speed, color, LFA icon
+  DISPLAY_BITS = 0xFFFF | 7 << 181 | 0xFFF << 200 | 7 << 224
+  WARNINGS = ({"ALERTS_1": 11}, {"ALERTS_3": 26}, {"ALERTS_3": 12}, {"ALERTS_4": 145}, {"FCA_ICON": 2}, {"FCA_ALT_ICON": 1}, {"FCA_IMAGE": 2},
+              {"BCA_LEFT": 2}, {"BCA_RIGHT": 2}, {"LCA_LEFT_ARROW": 1}, {"LCA_RIGHT_ARROW": 1}, {"DAW_ICON": 1}, {"ALERTS_2": 9},
+              *({s: v} for s in ("SOUNDS_1", "SOUNDS_2", "SOUNDS_3", "SOUNDS_4") for v in range(1, 5)))
+
+  def changed_bits(self, dat):
+    cam = next(d for d in reversed(self.loop.cam_cluster) if d[2] == dat[2])
+    self.assertEqual(hkg_can_fd_checksum(CCNC, None, bytearray(dat)), int.from_bytes(dat[:2], 'little'))
+    return (int.from_bytes(dat, 'little') ^ int.from_bytes(cam, 'little')) & ~self.DISPLAY_BITS
+
+  def test_scc_refusal_beside_a_warning_is_not_edited(self):
+    # any warning, message, chime or icon beside it: the refusal stays, every bit the camera's
     kw = dict(enabled=True, long_active=True)
-    for other in ({"ALERTS_1": 11}, {"ALERTS_3": 26}, {"ALERTS_4": 145}, {"FCA_ICON": 2}, {"FCA_ALT_ICON": 3}, {"FCA_IMAGE": 2},
-                  {"BCA_LEFT": 2}, {"BCA_RIGHT": 2}, {"LCA_LEFT_ARROW": 1}, {"LCA_RIGHT_ARROW": 1}, {"DAW_ICON": 1},
-                  {"ALERTS_2": 9}, *({s: v} for s in ("SOUNDS_1", "SOUNDS_2", "SOUNDS_3", "SOUNDS_4") for v in range(1, 5))):
+    for other in self.WARNINGS:
       self.refusal(**other)
-      stream = self.run_frames(10, **kw)
-      cams = {d[2]: int.from_bytes(d, 'little') for d in self.loop.cam_cluster}
-      kind, dat = stream[-1]
-      self.assertEqual('copy', kind, other)
-      # openpilot's display (HUD, gap, speed, color, LFA icon), the checksum and ALERTS_5; nothing else
-      ours = 0xFFFF | 0x1F << 152 | 7 << 181 | 0xFFF << 200 | 7 << 224
-      self.assertEqual(0, (int.from_bytes(dat, 'little') ^ cams[dat[2]]) & ~ours, other)
-      self.assertEqual(0, cluster_prompts(dat)['alerts_5'], other)
-      self.assertEqual(hkg_can_fd_checksum(CCNC, None, bytearray(dat)), int.from_bytes(dat[:2], 'little'), other)
-    # with the red hands-on prompt only the prompt itself goes, as before: its constant chime stays
-    self.refusal(ALERTS_2=2, SOUNDS_2=3)
-    p = cluster_prompts(self.run_frames(10, **kw)[-1][1])
-    self.assertEqual((0, 0, 3), (p['alerts_2'], p['alerts_5'], p['sounds_2']))
+      kind, dat = self.run_frames(10, **kw)[-1]
+      self.assertEqual(('copy', 0), (kind, self.changed_bits(dat)), other)
+    # alone only ALERTS_5 changes; beside the hands-off prompt both go, but with its chime the refusal stays
+    for other, changed in (({}, 4 << 152), ({"ALERTS_2": 1}, 4 << 152 | 1 << 134), ({"ALERTS_2": 2}, 4 << 152 | 2 << 134),
+                           ({"ALERTS_2": 2, "SOUNDS_2": 3}, 2 << 134), ({"ALERTS_2": 1, "SOUNDS_4": 2}, 1 << 134)):
+      self.refusal(**other)
+      kind, dat = self.run_frames(10, **kw)[-1]
+      self.assertEqual(('copy', changed), (kind, self.changed_bits(dat)), other)
     self.assertEqual([], self.loop.refused)
 
   def brake(self, pressed):
@@ -361,11 +368,7 @@ class TestIoniq9ClusterCopy(unittest.TestCase):
 
   def test_scc_refusal_with_the_brake_held_at_a_stop(self):
     # SET with the brake held at a stop engages openpilot and the panda (recorded 12-19): hidden through the hold and the release
-    self.loop.set_speed(0.)
-    self.loop.lib.set_controls_allowed(False)
-    self.brake(True)
-    self.run_frames(40)
-    self.loop.engage()
+    self.engage_with_the_brake_held()
     self.refusal()
     kw = dict(enabled=True, long_active=True)
     self.assertEqual({0}, self.alerts_5(20, **kw))
@@ -397,19 +400,77 @@ class TestIoniq9ClusterCopy(unittest.TestCase):
           if held > lag:
             self.assertEqual([], self.loop.refused, case)
 
-  def test_scc_refusal_pulling_away_with_the_brake_held(self):
-    # the wheels turn under a held brake: the panda exits controls
+  def engage_with_the_brake_held(self):
     self.loop.set_speed(0.)
     self.loop.lib.set_controls_allowed(False)
     self.brake(True)
     self.run_frames(40)
     self.loop.engage()
-    self.refusal()
-    self.assertEqual({0}, self.alerts_5(20, enabled=True, long_active=True))
-    self.loop.set_speed(3.)
-    self.run_frames(5, enabled=True, long_active=True)
-    self.assertFalse(self.loop.lib.get_controls_allowed())
-    self.assertEqual({4}, self.alerts_5(20))
+
+  def test_scc_refusal_pulling_away_with_the_brake_held(self):
+    # the wheels turn under a held brake: the panda exits controls. CC says enabled for a few loops more: from the first frame
+    # after the move the prompt is back, and no copy is refused
+    for phase in range(5):
+      self.setUp()
+      self.engage_with_the_brake_held()
+      self.refusal()
+      kw = dict(enabled=True, long_active=True)
+      self.assertEqual({0}, self.alerts_5(20 + phase, **kw))
+      sent = len(self.loop.cam_cluster)
+      self.loop.set_speed(3.)
+      stream = self.run_frames(5, **kw)  # one camera frame
+      self.assertFalse(self.loop.lib.get_controls_allowed())
+      self.assertEqual([(self.loop.cam_cluster[sent][2], 4)], [(d[2], cluster_prompts(d)['alerts_5']) for _, d in stream], phase)
+      self.assertEqual({4}, self.alerts_5(20))
+
+  def pulse(self, name, moved, still):
+    """the next step's update holds two frames of a message: moved, then still"""
+    bench, frames = self.loop.bench, self.loop.bench.frames
+    def two():
+      bench.frames = frames
+      first = CanData(*bench.pt.make_can_msg(name, E, bench.values[name] | moved))
+      bench.values[name] = bench.values[name] | still
+      return [first] + frames()
+    bench.frames = two
+
+  def test_scc_refusal_after_an_exit_between_two_samples(self):
+    # one update holds the wheels turning and stopped again, or the brake released and pressed again: the panda exits controls
+    # on the first frame while the newest sample shows nothing. The prompt is back, no copy refused, each camera frame arrives
+    wheels = [f'WHL_Spd{w}Val' for w in ('FL', 'FR', 'RL', 'RR')]
+    pulses = [('WHEEL_SPEEDS', {w: 13 * 0.03125}, {w: 0.}) for w in wheels] + [('TCS', {'DriverBraking': 0}, {'DriverBraking': 1})]
+    for pulse in pulses:
+      for phase in range(5):
+        self.setUp()
+        self.engage_with_the_brake_held()
+        self.refusal()
+        kw = dict(enabled=True, long_active=True)
+        self.assertEqual({0}, self.alerts_5(30 + phase, **kw))
+        sent = len(self.loop.cam_cluster)
+        self.pulse(*pulse)
+        stream = self.run_frames(15, **kw)
+        self.assertTrue(self.loop.cs.standstill and self.loop.cs.brakePressed)
+        self.assertFalse(self.loop.lib.get_controls_allowed(), pulse)
+        self.assertEqual([(d[2], 4) for d in self.loop.cam_cluster[sent:]], [(d[2], cluster_prompts(d)['alerts_5']) for _, d in stream],
+                         (pulse, phase))
+        self.assertEqual([], self.loop.refused)
+
+  def test_warning_beside_scc_refusal_survives_an_unseen_exit(self):
+    # should the panda exit controls without openpilot seeing why, a warning beside the refusal still arrives, in every frame
+    for other in self.WARNINGS:
+      self.setUp()
+      self.engage_with_the_brake_held()
+      self.refusal()
+      kw = dict(enabled=True, long_active=True)
+      self.assertEqual({0}, self.alerts_5(20, **kw))
+      self.loop.cluster_values = dict(self.QUIET)
+      self.loop.lib.set_controls_allowed(False)
+      self.run_frames(10, **kw)  # copies without a prompt: accepted, each blocks the camera's next frame
+      self.refusal(**other)
+      sent = len(self.loop.cam_cluster)
+      stream = self.run_frames(20, **kw)
+      self.assertEqual([d[2] for d in self.loop.cam_cluster[sent:]], [d[2] for _, d in stream], other)
+      self.assertEqual({0}, {self.changed_bits(d) for _, d in stream}, other)
+      self.assertEqual([], self.loop.refused, other)
 
   def test_set_speeds_below_30(self):
     for kph in (8., 15., 29., 30., 145.):

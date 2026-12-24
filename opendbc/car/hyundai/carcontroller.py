@@ -94,8 +94,7 @@ class CarController(CarControllerBase):
     self.lat_active_sent = False  # angle cars: LFA_ALT requested steering (level 2) this frame
     self.cluster_cars_ts = 0
     self.lca_icon = False  # the lane change icons in the CCNC_0x161 copy: card turns them on with the panda's opt-in
-    self.brake_last = False
-    self.brake_exit_frame = -BRAKE_EXIT_FRAMES - 1  # the last frame with a brake press, or braking while moving: the panda exits controls
+    self.brake_exit_frame = -BRAKE_EXIT_FRAMES - 1  # the last frame with CarState's brake_exit
     self.cluster_copy_armed = False  # the last CCNC_0x161 copy went while the panda may allow controls: it may block the next
     self.lfahda_ts = 0     # the camera's last LFAHDA_CLUSTER seen, and the frame it was new on
     self.lfahda_frame = -LFAHDA_FRESH_FRAMES
@@ -265,9 +264,9 @@ class CarController(CarControllerBase):
     cruise_on = CS.out.cruiseState.enabled or not self.CP.pcmCruise
     engaged = CC.enabled and main_on and cruise_on and not CS.out.brakePressed
     steering = self.lat_active_sent and engaged
-    if CS.out.brakePressed and (not self.brake_last or not CS.out.standstill):
+    if CS.brake_exit:
+      CS.brake_exit = False
       self.brake_exit_frame = self.frame
-    self.brake_last = CS.out.brakePressed
     hide_scc_refused = (op_long and CC.enabled and main_on and cruise_on and
                         self.frame - self.brake_exit_frame > BRAKE_EXIT_FRAMES)
     hide_hands_off = engaged and hud_control.visualAlert != VisualAlert.steerRequired

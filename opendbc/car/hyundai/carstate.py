@@ -78,6 +78,10 @@ class CarState(CarStateBase):
     self.cluster_dat = b""
     self.cluster_ts = 0
     self.cluster_pending = False
+    # the driver's brake made the panda exit controls: a press, or braking while moving, in any frame since the last apply, not
+    # only the newest one. Set here, cleared by the controller, like cluster_pending
+    self.brake_exit = False
+    self.brake_last = False
     self.cluster_cars_dat = b""
     self.cluster_cars_ts = 0
     self.lfahda_dat = b""  # openpilot longitudinal: the camera's latest LFAHDA_CLUSTER (0x1E0), which the panda keeps from the car
@@ -265,6 +269,13 @@ class CarState(CarStateBase):
     )
     ret.standstill = cp.vl["WHEEL_SPEEDS"]["WHL_SpdFLVal"] <= STANDSTILL_THRESHOLD and cp.vl["WHEEL_SPEEDS"]["WHL_SpdFRVal"] <= STANDSTILL_THRESHOLD and \
                      cp.vl["WHEEL_SPEEDS"]["WHL_SpdRLVal"] <= STANDSTILL_THRESHOLD and cp.vl["WHEEL_SPEEDS"]["WHL_SpdRRVal"] <= STANDSTILL_THRESHOLD
+
+    braking = [self.brake_last, *(b == 1 for b in cp.vl_all["TCS"]["DriverBraking"])]
+    moving = not ret.standstill or any(v > STANDSTILL_THRESHOLD for w in ("FL", "FR", "RL", "RR")
+                                       for v in cp.vl_all["WHEEL_SPEEDS"][f"WHL_Spd{w}Val"])
+    pressed = any(now and not before for before, now in zip(braking, braking[1:], strict=False))
+    self.brake_exit = self.brake_exit or pressed or (any(braking) and moving)
+    self.brake_last = braking[-1]
 
     ret.steeringRateDeg = cp.vl["STEERING_SENSORS"]["STEERING_RATE"]
     if self.CP.flags & HyundaiFlags.ANGLE_CONTROL:

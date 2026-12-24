@@ -122,16 +122,23 @@ def _set_field(dat: bytearray, field: tuple[int, int], value: int) -> None:
   dat[:] = v.to_bytes(len(dat), "little")
 
 
+def _other_warning(cluster_dat) -> bool:
+  """CCNC_0x161 carries a warning, chime or message outside ALERTS_5, other than the hands-off prompt"""
+  return _field(cluster_dat, CLUSTER_ALERTS_2) not in (0, *CLUSTER_HANDS_OFF) or any(_field(cluster_dat, f) for f in CLUSTER_WARNING_FIELDS)
+
+
 def hide_cluster_prompts(dat: bytearray, hands_off: bool, scc_hold: bool, scc_refused: bool = False) -> None:
   """In place, the camera's prompts about the LFA and SCC openpilot replaces, as the panda allows (hyundai_canfd.h):
     - hands_off: ALERTS_2 1/2 (keep hands on the steering wheel) and the double chime SOUNDS_4 2, the chime only in a frame
       with no other alert (ALERTS_1, 3, 4, 5 0, ALERTS_2 0/1/2) so a collision or any other warning keeps its sound;
       The red prompt ALERTS_2=2 also hides SOUNDS_2=3 when FCA/BCA/LCA warning fields are clear.
     - scc_hold: ALERTS_5 5 (use the switch or pedal to accelerate), the camera's stalled SCC under openpilot longitudinal.
-    - scc_refused: ALERTS_5 4 (smart cruise conditions not met), the camera's SCC refusing the press openpilot took. The
-      hands-off chimes beside it stay.
+    - scc_refused: ALERTS_5 4 (smart cruise conditions not met), the camera's SCC refusing the press openpilot took. Only in a
+      frame with no warning but the hands-off prompt, any chime included: should the panda have exited controls unseen, it
+      refuses the copy and the cluster loses the frame, which must then never be one with a warning.
   Every other alert and sound stays the camera's."""
   alerts_2 = _field(dat, CLUSTER_ALERTS_2)
+  warning = _other_warning(dat)
   only_hands_off = alerts_2 in (0, *CLUSTER_HANDS_OFF) and \
     all(_field(dat, f) == 0 for f in (CLUSTER_ALERTS_1, CLUSTER_ALERTS_3, CLUSTER_ALERTS_4, CLUSTER_ALERTS_5))
   if hands_off:
@@ -149,7 +156,7 @@ def hide_cluster_prompts(dat: bytearray, hands_off: bool, scc_hold: bool, scc_re
     if alerts_2 in CLUSTER_HANDS_OFF:
       _set_field(dat, CLUSTER_ALERTS_2, 0)
   alerts_5 = _field(dat, CLUSTER_ALERTS_5)
-  if (scc_hold and alerts_5 == CLUSTER_SCC_HOLD_PROMPT) or (scc_refused and alerts_5 == CLUSTER_SCC_REFUSED_PROMPT):
+  if (scc_hold and alerts_5 == CLUSTER_SCC_HOLD_PROMPT) or (scc_refused and alerts_5 == CLUSTER_SCC_REFUSED_PROMPT and not warning):
     _set_field(dat, CLUSTER_ALERTS_5, 0)
 
 
