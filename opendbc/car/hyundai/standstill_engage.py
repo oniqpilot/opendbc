@@ -5,7 +5,9 @@ The panda decides, and openpilot asks it: a release with the camera's MAIN off i
 controls_allowed after it (pandaStates, 10 Hz, so about 0.1 s at most). Allowed: cruise reads available and the release goes out in
 the same carState, which engages. Not allowed: the release goes out with cruise off, the ordinary refusal, and the next press asks
 again. Following the panda from the frames alone is not enough: it also exits where no frame shows it, such as its heartbeat check
-2-3 s after a press openpilot refused, and the frames of one update have no known order between messages.
+2-3 s after a press openpilot refused, and the frames of one update have no known order between messages. What the frames do show
+still counts: the brake, CANCEL or MAIN with the release or after it refuses the press, and so does an open door, an open belt or
+another gear seen meanwhile (selfdrived refuses one that is still there, and says which).
 
 While engaged the same reports tell whether the panda is still on (panda_off); pandad publishes the frames it has read before it
 asks for that state, so an exit that is in the frames, such as the brake's, is always seen there first.
@@ -30,8 +32,9 @@ class StandstillEngage:
     self._waiting = 0     # updates since a release whose answer is not here yet, 0: none
     self._release = None  # its button event
     self._release_ns = 0
+    self._blocked = False  # a door, the belt or the gear was in the way since the release
     self._newest = Buttons.NONE  # the button carState last saw
-    self._ns = 0  # the newest button frame
+    self._ns = 0  # the newest CAN batch
     self._panda_allowed = False
     self._panda_ns = 0
     self._camera_main = False
@@ -49,18 +52,19 @@ class StandstillEngage:
     """Active, but the panda is off, for a reason that is in none of the frames it had by then."""
     return self.active and not self._panda_allowed and self._ns > self._panda_ns
 
-  def update_can(self, cp, cp_cam) -> bool:
+  def update_can(self, cp, cp_cam, blocked: bool) -> bool:
     """update() from the parsers: every frame since the last carState, not only the newest of each"""
     wheels = cp.vl_all["WHEEL_SPEEDS"]
     moving = [any(v > STANDSTILL_KPH for v in frame) for frame in zip(*(wheels[f"WHL_Spd{w}Val"] for w in ("FL", "FR", "RL", "RR")), strict=True)]
     braking = [b == 1 for b in cp.vl_all["TCS"]["DriverBraking"]]
     buttons = cp.vl_all["CRUISE_BUTTONS"]
     return self.update(cp_cam.vl["SCC_CONTROL"]["MainMode_ACC"] == 1 or 1 in cp_cam.vl_all["SCC_CONTROL"]["MainMode_ACC"], moving, braking,
-                       buttons["CRUISE_BUTTONS"], buttons["ADAPTIVE_CRUISE_MAIN_BTN"], next(reversed(cp.message_states[0x1cf].timestamps), 0))
+                       buttons["CRUISE_BUTTONS"], buttons["ADAPTIVE_CRUISE_MAIN_BTN"], max(cp.last_nonempty_nanos, cp_cam.last_nonempty_nanos), blocked)
 
-  def update(self, camera_main: bool, moving: list, braking: list, buttons: list, main_buttons: list, now_ns: int) -> bool:
-    """One carState update: the wheel, brake and button frames since the last one, oldest first, the newest button frame at
-    now_ns. True while active."""
+  def update(self, camera_main: bool, moving: list, braking: list, buttons: list, main_buttons: list, now_ns: int,
+             blocked: bool = False) -> bool:
+    """One carState update: the wheel, brake and button frames since the last one, oldest first, and the time of its newest CAN
+    batch. blocked: a door or the belt is open, or not in drive. True while active."""
     self.started = self.refused = False
     if not self.enabled:
       return False
@@ -72,17 +76,21 @@ class StandstillEngage:
     if camera_main or exits:
       self.active = False  # the camera's MAIN is the gate again, or the panda has exited
 
+    self._blocked = blocked or (self._blocked and self._waiting > 0)
     if self._waiting:
       if exits or any(b != Buttons.NONE for b in buttons) or self._waiting >= MAX_WAIT_FRAMES:
         self._answer(False, camera_main)
       elif self._panda_ns > self._release_ns:
-        self._answer(self._panda_allowed, camera_main)
+        self._answer(self._panda_allowed and (blocked or not self._blocked), camera_main)
       else:
         self._waiting += 1
     # with openpilot on, a release changes the set speed; with the camera's MAIN on before and after it, it engages by itself
     elif len(buttons) and buttons[-1] == Buttons.NONE and self._newest in ENGAGE_BUTTONS and \
          not (self.active and self._engaged) and not (camera_main and self._camera_main):
-      self._waiting, self._release_ns = 1, now_ns
+      if exits:  # before or after the release, whatever the panda reports: this press does not engage
+        self.refused = True
+      else:
+        self._waiting, self._release_ns = 1, now_ns
 
     if len(buttons):
       self._newest = buttons[-1]

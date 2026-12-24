@@ -373,7 +373,8 @@ class CarState(CarStateBase):
                               cluster_warning(self.cluster_dat, self.cluster_cars_dat), self.cluster_ts)
     if self.standstill_engage.enabled:
       # SET / RES: the panda enters controls with the camera's MAIN off, so cruise is available with it
-      if self.standstill_engage.update_can(cp, cp_cam):
+      blocked = ret.doorOpen or ret.seatbeltUnlatched or ret.gearShifter != structs.CarState.GearShifter.drive
+      if self.standstill_engage.update_can(cp, cp_cam, blocked):
         ret.cruiseState.available = cp.vl["TCS"]["ACCEnable"] == 0
       elif self.standstill_engage.refused:
         ret.cruiseState.available = False

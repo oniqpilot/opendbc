@@ -185,6 +185,27 @@ class TestFrameOrder(unittest.TestCase):
           loop.run(1)
           self.assertFalse(loop.on or loop.panda or loop.cs.cruiseState.available, (speed, held))
 
+  def test_an_exit_after_the_release_in_the_same_update(self):
+    # the release in one CAN batch, the exit in the next, and the panda's report, still allowed, stamped between them
+    exits = {"brake": lambda x: x.brake(True), "cancel": lambda x: x.buttons(CANCEL), "main": lambda x: x.buttons(main=1)}
+    for name, leave in exits.items():
+      for speed in (0., 3.):
+        for phase in range(20):
+          loop = RawLoop(lambda f: 0)
+          loop.set_speed(speed)
+          loop.run(20 + phase)
+          loop.buttons(SET)
+          loop.run(10)
+          loop.run_late(loop.buttons, lambda leave=leave, loop=loop: leave(loop))
+          seen = list(loop.cs.buttonEvents)
+          for _ in range(20):
+            self.assertTrue(loop.agree, (name, speed, phase))
+            if name == "brake":
+              self.assertFalse(loop.on or loop.cs.cruiseState.available, (speed, phase))
+            loop.run(1)
+            seen += loop.cs.buttonEvents
+          self.assertTrue(any(not b.pressed for b in seen), "refused, not silent")
+
   def test_random_orders_and_late_updates(self):
     rng = random.Random(4)
     engaged = 0
@@ -527,6 +548,36 @@ class TestPandaExitsUnseen(unittest.TestCase):
       self.assertTrue(loop.on and loop.panda)
     self.assertGreater(alone, 0)
 
+  def test_a_door_or_belt_opened_while_the_panda_is_asked(self):
+    for signals in (dict(DRIVER_DOOR=1), dict(DRIVER_SEATBELT=0)):
+      loop = StopLoop()
+      while loop.bench.counter % 10 != 1:
+        loop.run(1)
+      loop.buttons(SET)
+      loop.run(9)
+      loop.buttons()
+      loop.run(1)  # the next report is 9 frames away
+      self.assertFalse(loop.cs.buttonEvents)
+      before = dict(loop.bench.values["DOORS_SEATBELTS"])
+      loop.bench.values["DOORS_SEATBELTS"].update(signals)
+      loop.run(2)
+      self.assertTrue(loop.cs.doorOpen or loop.cs.seatbeltUnlatched)
+      loop.bench.values["DOORS_SEATBELTS"].update(before)
+      loop.run(20)
+      self.assertFalse(loop.on, signals)
+      loop.press()
+      self.assertTrue(loop.on and loop.panda)
+
+  def test_the_panda_off_while_the_button_frames_are_missing(self):
+    loop = StopLoop().press()
+    self.assertTrue(loop.on and loop.panda)
+    frames = loop.bench.frames
+    loop.bench.frames = lambda: [f for f in frames() if (f.address, f.src) != (0x1CF, 0)]
+    loop.run(5)
+    loop.lib.set_controls_allowed(False)
+    loop.run(12)
+    self.assertFalse(loop.on)
+
   def test_an_exit_after_the_answer(self):
     # openpilot is on, and the panda turns off for a reason of its own: seen in its next report
     loop = self.refused(18.)
@@ -564,10 +615,10 @@ class TestStandstillEngageLogic(unittest.TestCase):
     self.s = StandstillEngage(True)
     self.ns = 0
 
-  def update(self, *buttons, main=0, camera=False, stopped=True, brake=False):
+  def update(self, *buttons, main=0, camera=False, stopped=True, brake=False, blocked=False):
     self.ns += 10_000_000
     braking = brake if isinstance(brake, list) else [brake]
-    self.s.update(camera, [not stopped], braking, list(buttons), [main] * len(buttons), self.ns)
+    self.s.update(camera, [not stopped], braking, list(buttons), [main] * len(buttons), self.ns, blocked)
     return self.s.active
 
   def released(self):
@@ -618,6 +669,34 @@ class TestStandstillEngageLogic(unittest.TestCase):
       self.assertFalse(self.update(*buttons, **kw), (buttons, kw))
       self.assertTrue(self.s.refused)
       self.assertEqual([self.RELEASE, pressed], self.s.button_events([pressed]), "in the order they happened")
+
+  def test_an_exit_with_the_release_refuses(self):
+    for buttons, kw in (((NONE,), dict(brake=[False, True])), ((NONE,), dict(brake=[True, False])), ((NONE,), dict(main=1)), ((CANCEL, NONE), {})):
+      self.setUp()
+      for b in (NONE, SET):
+        self.update(b)
+      self.assertFalse(self.update(*buttons, **kw))
+      self.assertTrue(self.s.refused)
+      self.assertEqual([self.RELEASE], self.s.button_events([self.RELEASE]))
+      self.s.panda_state(True, self.ns + 1)
+      for _ in range(40):
+        self.assertFalse(self.update(NONE, brake=self.s._braking), (buttons, kw))
+      self.assertEqual([], self.s.button_events([]))
+
+  def test_something_in_the_way_before_the_answer(self):
+    # gone again: refused here. Still there: selfdrived refuses and says why, as for any press
+    for still in (False, True):
+      self.setUp()
+      self.released()
+      self.update(NONE, blocked=True)
+      self.s.panda_state(True, self.ns + 1)
+      self.assertEqual(still, self.update(NONE, blocked=still))
+      self.assertEqual(not still, self.s.refused)
+    self.setUp()
+    self.update(NONE, blocked=True)  # before the press: over
+    self.released()
+    self.s.panda_state(True, self.ns + 1)
+    self.assertTrue(self.update(NONE))
 
   def test_the_cameras_main_before_the_answer(self):
     for allowed in (True, False):
