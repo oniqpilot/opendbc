@@ -463,6 +463,7 @@ class TestIoniq9ClusterCopy(unittest.TestCase):
   def pulse(self, name, moved, still):
     """the next step's update holds two frames of a message: moved, then still"""
     bench, frames = self.loop.bench, self.loop.bench.frames
+
     def two():
       bench.frames = frames
       first = CanData(*bench.pt.make_can_msg(name, E, bench.values[name] | moved))

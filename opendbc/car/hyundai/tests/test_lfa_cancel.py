@@ -21,8 +21,8 @@ CAMERA_FRAMES = 5  # one camera frame
 
 class CancelLoop(Loop):
   """Loop with the camera's CCNC_0x162 beside its 0x161, and an openpilot LFA_ALT the panda never gets (lost) or refuses"""
-  def __init__(self):
-    super().__init__(alpha_long=True)
+  def __init__(self, alpha_long=True):
+    super().__init__(alpha_long=alpha_long)
     self.cars: dict | None = {}
     self.lost = False
     frames = self.bench.frames
@@ -44,8 +44,8 @@ class CancelLoop(Loop):
 class TestLfaCancel(unittest.TestCase):
   DISPLAY_BITS = controller.TestIoniq9ClusterCopy.DISPLAY_BITS
 
-  def setUp(self):
-    self.loop = CancelLoop()
+  def setUp(self, alpha_long=True):
+    self.loop = CancelLoop(alpha_long)
     self.loop.cluster_values = dict(QUIET)
     self.speed(15.)
     for _ in range(10):
@@ -85,10 +85,10 @@ class TestLfaCancel(unittest.TestCase):
     self.assertEqual({3}, {cluster_prompts(d)['alerts_2'] for _, d in stream})
     self.assertEqual([], self.loop.refused)
 
-  def first_shown(self, stream):
+  def first_shown(self, stream, bits=CANCEL_BITS):
     """the frame the message is first on the cluster; it stays from there on, in whole or not at all"""
     self.assertEqual([], self.loop.refused)
-    self.assertLessEqual({self.changed(d) for _, d in stream}, {0, CANCEL_BITS})
+    self.assertLessEqual({self.changed(d) for _, d in stream}, {0, bits})
     shown = [cluster_prompts(d)['alerts_2'] == 3 for _, d in stream]
     self.assertEqual(sorted(shown), shown)
     return next((i for (i, _), s in zip(stream, shown, strict=True) if s), None)
@@ -274,6 +274,31 @@ class TestLfaCancel(unittest.TestCase):
           # a cancel seen before CC has it: one copy on the panda's one-frame grace, so a camera frame comes with its copy
           self.assertEqual({(d[2], 3) for d in self.loop.cam_cluster[sent:]}, {(d[2], cluster_prompts(d)['alerts_2']) for _, d in stream}, case)
           self.assertEqual({0}, {self.changed(d) for _, d in stream}, case)
+
+  def test_stock_cruise(self):
+    # the stock cruise drives (no openpilot longitudinal): the same rule beside its real SCC display, whose hold prompt keeps the
+    # message. The stock cruise going off exits the panda's controls: back on the next camera frame, none lost
+    kw = dict(long_active=False)
+    for phase in range(CAMERA_FRAMES):
+      self.setUp(alpha_long=False)
+      self.assertTrue(self.loop.CP.pcmCruise)
+      self.cancel(SOUNDS_4=2)
+      self.assert_hidden(self.run_frames(30 + phase, **kw), CANCEL_BITS | CHIME_BITS)
+      at = self.first_shown(self.run_frames(60, steer=False, **kw), CANCEL_BITS | CHIME_BITS)
+      self.assertTrue(HOST_FRAMES - 2 <= at <= HOST_FRAMES + CAMERA_FRAMES, at)
+      self.setUp(alpha_long=False)
+      self.cancel(ALERTS_5=5)
+      self.assert_shown(self.run_frames(20, **kw))
+      for lag in (0, 1, 3):
+        self.setUp(alpha_long=False)
+        self.cancel()
+        self.assert_hidden(self.run_frames(30 + phase, **kw))
+        sent = len(self.loop.cam_cluster)
+        self.loop.bench.cam_values['SCC_CONTROL']['ACCMode'] = 0
+        stream = self.run_frames(lag, **kw) + self.run_frames(30, enabled=False, steer=False, **kw)
+        self.assertFalse(self.loop.lib.get_controls_allowed())
+        self.assertEqual({d[2] for d in self.loop.cam_cluster[sent:]}, {d[2] for _, d in stream}, (phase, lag))
+        self.assert_shown(stream)
 
   def test_brake_held_at_a_stop(self):
     # still engaged, but the hands-off prompts show then too
