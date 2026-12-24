@@ -10,6 +10,7 @@ from opendbc.car.hyundai.angle_echo import AngleEcho
 from opendbc.car.hyundai.hyundaicanfd import CanBus
 from opendbc.car.hyundai.smooth_stop import SmoothStop
 from opendbc.car.hyundai.standstill_steer_test import StandstillSteerTest
+from opendbc.car.hyundai.steady_hand import SteadyHand
 from opendbc.car.hyundai.steer_watch import SteerWatch
 from opendbc.car.hyundai.values import HyundaiFlags, HyundaiSafetyFlags, Buttons, CarControllerParams, CAR
 from opendbc.car.interfaces import CarControllerBase
@@ -114,6 +115,7 @@ class CarController(CarControllerBase):
       self.restarted = False  # since the last command the panda took
       self.echo = AngleEcho()  # which commands the panda took
       self.standstill_steer = StandstillSteerTest(self.params)  # off unless card arms it from the driver's setting
+      self.steady_hand = SteadyHand(self.params.STEER_THRESHOLD)  # oniq: a hand told from the wheel's shaking
       self.steer_watch = SteerWatch()  # whether to tell the driver to steer; read by card, never here
       self.measured_last = 0.  # the previous frame's measured angle
       self.unbroken_angle = 0.  # the last command; since a restart, what it would be without one
@@ -442,6 +444,8 @@ class CarController(CarControllerBase):
                  not self.standstill_steer.armed
     panda_limit = min(get_max_angle_vm(max(CS.out.vEgoRaw - 1, 1), self.VM, self.params), self.params.ANGLE_LIMITS.STEER_ANGLE_MAX)
     self.steer_watch.update(CS.lfa_alt_echoes, lat_active, abs(CS.out.steeringAngleDeg) > panda_limit, CS.out.steeringPressed)
+    steady_hand = self.steady_hand.update(CS.out.steeringTorque)
+    driver = steady_hand if self.steady_hand.enabled else CS.out.steeringPressed
     restart = self.echo.update(CS.lfa_alt_echoes)
     CS.lfa_alt_echoes = []
     # a wheel held against the command hands it back (CarControllerParams.TRACK_HOLD_*), then the start check below
@@ -503,7 +507,7 @@ class CarController(CarControllerBase):
     elif self.angle_gain == 0:
       self.angle_gain = self.params.ANGLE_GAIN_MIN
     else:
-      target = self.params.ANGLE_GAIN_MIN if CS.out.steeringPressed else self.params.ANGLE_GAIN_MAX
+      target = self.params.ANGLE_GAIN_MIN if driver else self.params.ANGLE_GAIN_MAX
       self.angle_gain = min(max(target, self.angle_gain - self.params.ANGLE_GAIN_STEP_DOWN),
                             self.angle_gain + self.params.ANGLE_GAIN_STEP_UP)
 
