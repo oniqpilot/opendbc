@@ -1,10 +1,13 @@
 """When the driver is told to steer (steer_watch.py), in the closed loop of test_angle_echo.py: the real car port and panda safety."""
+import math
 import unittest
 
-from opendbc.car.hyundai.steer_watch import HANDS_FRAMES, HANDS_FRAMES_PAST_LIMIT, STEER_WATCH_FRAMES, SteerWatch
+from opendbc.car.hyundai.steer_watch import (HANDS_FRAMES, HANDS_FRAMES_PAST_LIMIT, LET_GO_FRAMES, LET_GO_TORQUE_FRAMES,
+                                             STEER_WATCH_FRAMES, LetGo, SteerWatch)
 from opendbc.car.hyundai.tests.test_angle_echo import MDPS_TIMEOUT_FRAMES, LossyLoop, turn
 
 DRIVER_TORQUE = 400.
+LIGHT_HAND = 200.  # under the threshold of steeringPressed
 
 
 class TestSteerWatch(unittest.TestCase):
@@ -13,12 +16,13 @@ class TestSteerWatch(unittest.TestCase):
     loop.log.clear()
     return loop
 
-  def run_frames(self, loop, n, request=0., **kw):
-    """the frames, counted from 0, on which the alert was on"""
+  def run_frames(self, loop, n, request=0., let_go=True, **kw):
+    """the frames, counted from 0, on which the alert was on; let_go=False: for a loss, not for a let-go"""
     on = []
     for i in range(n):
       loop.frame(request(i) if callable(request) else request, **{k: v(i) if callable(v) else v for k, v in kw.items()})
-      if loop.CI.CC.steer_watch.alert:
+      watch = loop.CI.CC.steer_watch
+      if watch.alert and (let_go or not watch.let_go.alert):
         on.append(i)
     return on
 
@@ -37,7 +41,7 @@ class TestSteerWatch(unittest.TestCase):
           loop.log.clear()
           start = loop.now
           loop.refuse = lambda level, loop=loop, start=start, burst=burst: level == 2 and loop.now - start <= burst
-          self.assertEqual(self.run_frames(loop, 500, request), [])
+          self.assertEqual(self.run_frames(loop, 500, request, let_go=False), [])
           refused = [i for i, r in enumerate(loop.log) if r[1:3] == (2, 0)]
           held = [i for i, r in enumerate(loop.log) if r[1:3] == (1, 1)]
           self.assertGreaterEqual(len(refused), min(burst, 5))
@@ -52,6 +56,7 @@ class TestSteerWatch(unittest.TestCase):
     # the driver holds the wheel 40 deg from the request: the tracking hold, then the start check, sending accepted level 1
     loop = self.loop(20)
     loop.driver_wheel = 0.
+    loop.torque = -LIGHT_HAND  # with no hand at all it is a let-go to tell the driver of
     self.assertEqual(self.run_frames(loop, 300, 40.), [])
     self.assertIn(1, [level for _, level, *_ in loop.log])
 
@@ -134,6 +139,91 @@ class TestSteerWatch(unittest.TestCase):
     loop = self.loop(46)
     self.assertEqual(self.run_frames(loop, 100, steer=False, lose=True), [])
     self.assertLessEqual(self.run_frames(loop, 60, lose=True)[0], STEER_WATCH_FRAMES)  # counted from engaging
+
+  def let_go(self, kph=25, request=80.):
+    """openpilot steers a turn and the wheel stays 45 deg short of it: the tracking hold lets go. Gives the loop at that frame."""
+    loop = self.loop(kph)
+    for i in range(300):
+      loop.frame(math.copysign(min(i * .5, abs(request)), request))
+    self.assertEqual(loop.log[-1][1], 2)
+    loop.driver_wheel = request - math.copysign(45., request)
+    for _ in range(100):
+      if loop.frame(request)[1] == 1:
+        return loop
+    self.fail('never let go')
+
+  def test_let_go_with_no_hand_is_told_once(self):
+    for kph in (8, 25, 35):
+      for sign in (1, -1):
+        with self.subTest(kph=kph, sign=sign):
+          loop = self.let_go(kph, 80. * sign)
+          on = self.run_frames(loop, 150, 80. * sign)
+          self.assertEqual(on[0], LET_GO_FRAMES - 1)
+          self.assertEqual(on, list(range(on[0], on[-1] + 1)))  # until it steers again or the frames are over, one time
+          on = self.run_frames(loop, 200, loop.wheel)  # the request comes back to the wheel: it steers, and says nothing more
+          self.assertLess(len(on), 40)
+          self.assertEqual(loop.log[-1][1], 2)
+
+  def test_let_go_ends_when_a_hand_comes(self):
+    loop = self.let_go()
+    self.assertTrue(self.run_frames(loop, 40, 80.))
+    loop.torque = DRIVER_TORQUE
+    on = self.run_frames(loop, 60, 80.)
+    self.assertLess(on[-1], LET_GO_TORQUE_FRAMES)
+    loop.torque = 0.
+    self.assertEqual(self.run_frames(loop, 60, 80.), [])  # the hand leaves again: the same let-go
+
+  def test_let_go_to_the_driver_is_quiet(self):
+    # the driver pushes against the request when it lets go, and is light on the wheel a moment later
+    loop = self.loop(25)
+    for i in range(300):
+      loop.frame(min(i * .5, 80.))
+    loop.driver_wheel, loop.torque = 35., -LIGHT_HAND
+    while loop.frame(80.)[1] == 2:
+      pass
+    loop.torque = 0.
+    self.assertEqual(self.run_frames(loop, 200, 80.), [])
+
+  def test_let_go_when_not_asked_to_steer_is_quiet(self):
+    for how in ('brake', 'standstill', 'disengaged'):
+      with self.subTest(how=how):
+        loop = self.let_go()
+        if how == 'brake':
+          loop.bench.values['TCS']['DriverBraking'] = 1
+        elif how == 'standstill':
+          loop.set_speed(0.)
+        self.assertEqual(self.run_frames(loop, 60, 80., steer=how != 'disengaged'), [])
+
+  def test_a_held_start_is_quiet(self):
+    # nothing was let go: the wheel is 60 deg from the request when openpilot is engaged
+    loop = self.loop(25)
+    self.run_frames(loop, 30, steer=False)
+    loop.driver_wheel = 0.
+    self.assertEqual(self.run_frames(loop, 200, 60.), [])
+    self.assertEqual({level for _, level, *_ in loop.log}, {1})
+
+  def test_a_start_whose_time_was_up_is_quiet(self):
+    # the driver turned the wheel far from the request: 3 s later it steers all the same, and lets go again. Never agreed
+    loop = self.loop(20)
+    self.run_frames(loop, 30, steer=False)
+    loop.driver_wheel = 120.
+    self.assertEqual(self.run_frames(loop, 900, 40.), [])
+    levels = [level for _, level, *_ in loop.log]
+    let_go = next(i for i in range(1, len(levels)) if levels[i - 1:i + 1] == [2, 1])
+    self.assertLess(let_go + LET_GO_FRAMES, len(levels) - 50)
+
+  def test_let_go_told_through_the_shaking(self):
+    # the wheel's shaking (12-24 11:25:50: over 250 counts both ways) reads as steeringPressed, and must not keep it quiet
+    watch = LetGo()
+    shaking = [600. if i // 6 % 2 else -600. for i in range(200)]
+    for i, torque in enumerate(shaking[:60]):
+      watch.update(True, True, 5. if i < 30 else 40., torque)
+    on = []
+    for torque in shaking[60:120]:
+      watch.update(True, False, 40., torque)
+      on.append(watch.alert)
+    self.assertEqual(on.index(True), LET_GO_FRAMES - 1)
+    self.assertTrue(all(on[LET_GO_FRAMES - 1:]))
 
   def test_no_command_depends_on_it(self):
     class Mute(SteerWatch):
