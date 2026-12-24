@@ -88,7 +88,7 @@ class CarState(CarStateBase):
     self.lfahda_ts = 0
 
     self.cruise_info = {}
-    self.camera_main = False  # the camera's own MAIN, also while cruise is available on a standstill press
+    self.camera_main = False  # the camera's own MAIN, also while cruise is available on a SET / RES press
 
     # On some cars, CLU15->CF_Clu_VehicleSpeed can oscillate faster than the dash updates. Sample at 5 Hz
     self.cluster_speed = 0
@@ -372,7 +372,7 @@ class CarState(CarStateBase):
                               ret.vEgoRaw, len(cp_cam.vl_all["CCNC_0x161"]["COUNTER"]) > 1 or
                               cluster_warning(self.cluster_dat, self.cluster_cars_dat), self.cluster_ts)
     if self.standstill_engage.enabled:
-      # SET / RES at a full stop: the panda enters controls with the camera's MAIN off, so cruise is available with it
+      # SET / RES: the panda enters controls with the camera's MAIN off, so cruise is available with it
       if self.standstill_engage.update_can(cp, cp_cam, ret.brakePressed):
         ret.cruiseState.available = cp.vl["TCS"]["ACCEnable"] == 0
     ret.accFaulted = cp.vl["TCS"]["ACCEnable"] != 0  # 0 ACC CONTROL ENABLED, 1-3 ACC CONTROL DISABLED

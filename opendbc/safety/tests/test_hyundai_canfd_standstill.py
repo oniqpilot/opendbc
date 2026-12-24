@@ -1,4 +1,6 @@
-"""Standstill engage (hyundai_canfd.h): one physical SET / RES press at a full stop enters controls with the camera's MAIN off."""
+"""Standstill engage (hyundai_canfd.h): one physical SET / RES press enters controls with the camera's MAIN off, at a
+full stop or at any speed."""
+import random
 import unittest
 
 from opendbc.car.hyundai.values import HyundaiSafetyFlags
@@ -13,6 +15,7 @@ MODE = CarParams.SafetyModel.hyundaiCanfd
 PARAM = HyundaiSafetyFlags.EV_GAS | HyundaiSafetyFlags.CAMERA_SCC | HyundaiSafetyFlags.LONG | HyundaiSafetyFlags.CANFD_ANGLE_STEERING
 STANDSTILL = ALTERNATIVE_EXPERIENCE.HYUNDAI_CANFD_STANDSTILL_ENGAGE
 MOVING_RAW = 13  # one above HYUNDAI_STANDSTILL_THRSLD, 0.03125 kph
+SPEEDS = (0, MOVING_RAW, 192, 320, 1472, 4160)  # 0, 0.4, 6, 10, 46, 130 km/h
 
 
 class Bench:
@@ -102,34 +105,6 @@ class TestStandstillEngage(unittest.TestCase):
   def tearDown(self):
     self.assertFalse(libsafety_py.libsafety.safety_redundancy_fault)
 
-  def test_wheels_stop_and_return_during_the_press(self):
-    # last wheel frame at 0 ms, SET at 80 and 98 ms while it is still fresh, the next wheel frame at back ms, the release at 117 ms
-    for back, on in ((99, True), (100, False), (110, False)):
-      for turn in (False, True):  # the saved tick two older, as after a whole turn of the timer: at 99 ms only it tells
-        with self.subTest(back=back, turn=turn):
-          b = self.bench()
-          t0 = b.now
-
-          def at(ms, b=b, t0=t0):
-            b.now = t0 + ms * 1000
-            b.lib.set_timer(b.now)
-          b.wheels()
-          for ms, button in ((20, Buttons.NONE), (40, Buttons.NONE), (60, Buttons.NONE), (80, Buttons.SET), (98, Buttons.SET)):
-            at(ms)
-            b.scc()
-            b.button = button
-            b.buttons()
-          if turn:
-            for side in (b.lib.safety_a, b.lib.safety_b):
-              side.state.hyundai_standstill_wheel_tick = (side.state.hyundai_standstill_wheel_tick - 2) % 2**32
-          at(back)
-          b.wheels()
-          at(117)
-          b.scc()
-          b.button = Buttons.NONE
-          b.buttons()
-          self.assertEqual(on and not turn, b.on)
-
   def test_press_over_any_counter(self):
     for phase in range(15):  # held 160 ms to 400 ms, over the wrap from 14 to 0 or not
       for ticks in (16, 40):
@@ -140,18 +115,22 @@ class TestStandstillEngage(unittest.TestCase):
 
   def test_one_press_engages(self):
     for button in (Buttons.SET, Buttons.RESUME):
-      b = self.bench()
-      b.button = button
-      b.step(8)
-      self.assertFalse(b.on, "held, not released")
-      b.button = Buttons.NONE
-      b.step(2)
-      self.assertTrue(b.on, button)
-      self.assertTrue(b.driver_main)
-      self.assertFalse(b.lib.get_acc_main_on(), "the camera's MAIN stays what the camera says")
-      b.speed = 400  # it drives off and stays on, the camera's MAIN still off
-      b.step(500)
-      self.assertTrue(b.on)
+      for speed in SPEEDS:
+        with self.subTest(button=button, speed=speed):
+          b = self.bench()
+          b.speed = speed
+          b.step(20)
+          b.button = button
+          b.step(8)
+          self.assertFalse(b.on, "held, not released")
+          b.button = Buttons.NONE
+          b.step(2)
+          self.assertTrue(b.on)
+          self.assertTrue(b.driver_main)
+          self.assertFalse(b.lib.get_acc_main_on(), "the camera's MAIN stays what the camera says")
+          b.speed = 400  # it drives on and stays on, the camera's MAIN still off
+          b.step(500)
+          self.assertTrue(b.on)
 
   def test_brake_held_at_the_stop(self):
     # as with the camera's MAIN: a brake held since before the press does not refuse, its next press exits
@@ -185,55 +164,72 @@ class TestStandstillEngage(unittest.TestCase):
     # stock longitudinal: controls follow the camera's cruise only
     self.assertFalse(self.bench(param=PARAM & ~H.LONG).press().on)
 
-  def test_moving_refuses(self):
-    # one wheel over the threshold at the press, while held, or at the release
-    for wheel in range(4):
-      rolling = tuple(MOVING_RAW if i == wheel else 0 for i in range(4))
-      b = self.bench()
-      b.speed = rolling
-      b.step(2).press()
-      self.assertFalse(b.on, "moving throughout")
-      b = self.bench()
-      b.speed = rolling
-      b.step(2)
-      b.button = Buttons.SET
-      b.step(4)
-      b.speed = 0
-      b.step(4)
-      b.button = Buttons.NONE
-      b.step(2)
-      self.assertFalse(b.on, "pressed while moving, released at the stop")
-      b = self.bench()
-      b.button = Buttons.SET
-      b.step(4)
-      b.speed = rolling
-      b.step(2)
-      b.button = Buttons.NONE
-      b.step(2)
-      self.assertFalse(b.on, "released while moving")
-      b = self.bench()
-      b.button = Buttons.SET
-      b.step(4)
-      b.speed = rolling
-      b.step(2)
-      b.speed = 0
-      b.step(2)
-      b.button = Buttons.NONE
-      b.step(2)
-      self.assertFalse(b.on, "moved while held")
-      b.press()
-      self.assertTrue(b.on, "a new press at the stop")
+  def test_speed_changes_during_the_press(self):
+    # one wheel or all, to or from a stop, at the press or while held: no speed drops it
+    for rolling in (*(tuple(MOVING_RAW if i == wheel else 0 for i in range(4)) for wheel in range(4)), 400):
+      for speeds in ((rolling, 0, 0), (0, rolling, 0), (0, 0, rolling), (rolling, 0, rolling)):
+        with self.subTest(speeds=speeds):
+          b = self.bench()
+          for speed, button in zip(speeds, (Buttons.NONE, Buttons.SET, Buttons.NONE), strict=True):
+            b.speed, b.button = speed, button
+            b.step(4)
+          self.assertTrue(b.on)
+
+  def test_brake_while_moving_refuses(self):
+    # held throughout, only at the press, or only at the release: no controls; the next press without it enters
+    for speed in SPEEDS[1:]:
+      for brakes in ((1, 1, 1), (0, 1, 0), (0, 0, 1), (0, 1, 1)):
+        with self.subTest(speed=speed, brakes=brakes):
+          b = self.bench()
+          b.speed = speed
+          b.step(4)
+          for brake, button in zip(brakes, (Buttons.NONE, Buttons.SET, Buttons.NONE), strict=True):
+            b.brake, b.button = brake, button
+            b.step(4)
+          self.assert_off(b)
+          b.brake = 0
+          self.assertTrue(b.step(4).press().on)
+
+  def test_rolling_with_the_brake_held_exits(self):
+    # engaged at the stop with the brake held, then the car rolls before it is let go
     b = self.bench()
-    b.speed = MOVING_RAW - 1
-    self.assertTrue(b.step(2).press().on, "at the standstill threshold")
+    b.brake = 1
+    b.step(20).press()
+    self.assertTrue(b.on)
+    b.speed = (0, 0, 0, MOVING_RAW)
+    b.step(1)
+    self.assert_off(b)
+
+  def test_same_as_with_the_cameras_main(self):
+    # random driving without the MAIN button: with MAIN off, controls are what the same drive gives with MAIN on. The brake tells them
+    # apart one way only: pressed while the button is held it drops the press here, and does not with MAIN on
+    rng, entered, exited = random.Random(5), 0, 0
+    for drive in range(60):
+      seed, traces = rng.getrandbits(32), []
+      for camera_main in (0, 1):
+        r, b = random.Random(seed), Bench()
+        b.camera_main = camera_main
+        b.step(20)
+        trace = []
+        for _ in range(60):
+          b.speed = r.choice((b.speed, b.speed, *SPEEDS))
+          b.brake = int(drive % 2 and r.random() < .2)
+          button = r.choice((Buttons.SET, Buttons.RESUME, Buttons.CANCEL)) if r.random() < .5 else Buttons.NONE
+          for held in (button, Buttons.NONE):
+            b.button = held
+            for _ in range(2 * r.randint(1, 6)):
+              b.step(1)
+              trace.append(b.on)
+        traces.append(trace)
+      if drive % 2:
+        self.assertFalse(any(ours and not cameras for ours, cameras in zip(*traces, strict=True)), seed)
+      else:
+        self.assertTrue(traces[0] == traces[1], seed)
+      entered += sum(y and not x for x, y in zip(traces[0], traces[0][1:], strict=False))
+      exited += sum(x and not y for x, y in zip(traces[0], traces[0][1:], strict=False))
+    self.assertGreater(min(entered, exited), 200)
 
   def test_anything_between_two_button_frames_drops_the_press(self):
-    def moved(b):
-      b.speed = (0, 0, MOVING_RAW, 0)
-      b.wheels()
-      b.speed = 0
-      b.wheels()
-
     def main_blink(b):
       b.camera_main = 1
       b.scc()
@@ -263,7 +259,7 @@ class TestStandstillEngage(unittest.TestCase):
       b.wheels()
       b.scc()
 
-    for between in (nothing, moved, main_blink, bad_scc, bad_wheels, stale_mdps, brake, missing_frame):
+    for between in (nothing, main_blink, bad_scc, bad_wheels, stale_mdps, brake, missing_frame):
       for when in ("idle", "held"):
         with self.subTest(between=between.__name__, when=when):
           b = self.bench()
@@ -294,7 +290,7 @@ class TestStandstillEngage(unittest.TestCase):
     self.assertFalse(b.on or b.driver_main)
 
   def test_press_must_be_fresh(self):
-    # a button already held when the frames start, or since before the stop, is no press
+    # a button already held when the frames start is no press
     b = Bench()
     b.button = Buttons.SET
     b.step(20)
@@ -379,32 +375,13 @@ class TestStandstillEngage(unittest.TestCase):
     b.step(2)
     self.assertFalse(b.on)
 
-  def test_wheel_speeds_must_be_live_and_valid(self):
-    # the stop is only known from recent, valid wheel speeds
-    for age_us, granted in ((99999, True), (100000, False)):
-      b = self.bench()
-      b.step(1)
-      b.off = {"wheels", "buttons"}
-      b.wheels()
-      t = b.now
-      for us, button in ((0, Buttons.NONE), (50000, Buttons.SET), (age_us, Buttons.NONE)):
-        b.lib.set_timer(t + us)
-        b.scc()
-        b.button = button
-        b.buttons()
-      self.assertEqual(granted, b.on, age_us)
+  def test_invalid_wheel_speeds_drop_the_press(self):
     b = self.bench()
     b.button = Buttons.SET
     b.step(4)
     b.wheels(corrupt=True)
     b.button = Buttons.NONE
     b.buttons()
-    self.assertFalse(b.on, "invalid wheel speeds")
-    # never seen since the mode was set: vehicle_moving is false by default
-    b = Bench()
-    b.off = {"wheels"}
-    b.step(20).press()
-    self.assertFalse(b.lib.get_vehicle_moving())
     self.assertFalse(b.on)
 
   def test_camera_main_must_be_known_off(self):
@@ -501,13 +478,11 @@ class TestStandstillEngage(unittest.TestCase):
           self.assert_off(b, (name, speed))
           b.step(20)
           self.assertFalse(b.on, "it stays off")
-          if speed:
-            self.assertFalse(b.press().on, "moving: not without the camera's MAIN")
-          else:
-            self.assertTrue(b.press().on, "the next press at the stop")
+          self.assertTrue(b.press().on, "the next press")
 
   def test_exit_and_press_between_frames(self):
-    # controls end outside the RX hook (heartbeat) and nothing but a moving release follows: no way back in
+    # controls end outside the RX hook (heartbeat): the exit took the button state with it, so a press right after it, with no
+    # button frame before it, does not enter
     b = self.engaged()
     b.speed = 400
     b.step(4)

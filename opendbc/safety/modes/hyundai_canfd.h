@@ -111,17 +111,18 @@ static uint32_t hyundai_canfd_get_checksum(const CANPacket_t *msg) {
 #define HYUNDAI_CAMERA_MAIN_MAX_AGE_US 100000U      // the same ~100 ms by the clock, independent of the MDPS frames
 
 // Standstill engage (safety_setup.hyundai_canfd_standstill_engage, opt-in): the camera refuses its own MAIN at a standstill
-// without a lead, so there one physical SET or RES press and release enters controls without it (driver_main). Only while the
-// camera is known to say MAIN off (a fresh, valid SCC_CONTROL) and only when press and release are both on the car's own
-// button frames (0x1CF, bus 0) with fresh wheel speeds at a standstill the whole time: the press must follow a frame with no
-// button, and movement, a gap in the wheel frames, the camera's MAIN, another button or a missing button frame drops it. No
-// openpilot frame ever enters controls. exit_controls() clears driver_main and the press, so every exit (brake, cancel, heartbeat, RX checks, stale
-// camera) ends both, and so does an invalid frame of any checked message, even between two button frames. A MAIN press ends
-// it too, and the camera's own MAIN coming on, which is the gate again from then on.
+// without a lead, at a crawl and with the brake held, so one physical SET or RES press and release enters controls without it
+// (driver_main), at a standstill or at any speed, as SET / RES do with its MAIN on. Only while the camera is known to say MAIN
+// off (a fresh, valid SCC_CONTROL) and only when press and release are both on the car's own button frames (0x1CF, bus 0): the
+// press must follow a frame with no button, and the camera's MAIN, another button or a missing button frame drops it. No
+// openpilot frame ever enters controls. exit_controls() clears driver_main and the press, so every exit (brake, cancel,
+// heartbeat, RX checks, stale camera) ends both, and so does an invalid frame of any checked message, even between two button
+// frames. A brake held at a standstill does not exit, as with the camera's MAIN; held while moving it does, on the same frame.
+// A MAIN press ends it too, and the camera's own MAIN coming on, which is the gate again from then on.
 #define HYUNDAI_STANDSTILL_NOT_READY 0U
 #define HYUNDAI_STANDSTILL_MAX_COUNTER 14U
 #define HYUNDAI_STANDSTILL_IDLE 8U                  // the last button frame had no button; HYUNDAI_BTN_*: that button is held
-#define HYUNDAI_STANDSTILL_MAX_GAP_US 100000U       // between button frames (50 Hz), and the age of the wheel speeds (100 Hz)
+#define HYUNDAI_STANDSTILL_MAX_GAP_US 100000U       // between button frames (50 Hz)
 
 // The 1 Hz safety tick count covers a silence long enough for the microsecond timer to wrap (more than one tick apart is far
 // past any window used here)
@@ -129,7 +130,7 @@ static bool hyundai_canfd_spas_expired(uint32_t ts, uint32_t tick, uint32_t wind
   return (safety_get_ts_elapsed(safety_ts, ts) >= window_us) || ((safety.safety_mode_cnt - tick) > 1U);
 }
 
-// MAIN as the controls gate sees it: the camera's, or the driver's own press at a standstill while its controls last
+// MAIN as the controls gate sees it: the camera's, or the driver's own SET / RES press while its controls last
 static bool hyundai_canfd_main_on(void) {
   return safety.acc_main_on || safety.hyundai_driver_main;
 }
@@ -208,20 +209,6 @@ static void hyundai_canfd_camera_main_rx(const CANPacket_t *msg) {
   }
 }
 
-// at a standstill by wheel speeds that are valid and recent
-static bool hyundai_canfd_standing(void) {
-  bool recent = false;
-  const safety_config *cfg = &safety_setup.current_safety_config;
-  for (int i = 0; i < cfg->rx_checks_len; i++) {
-    if (cfg->rx_checks[i].msg[0].addr == 0xa0U) {
-      const RxStatus *status = &safety.rx_status[i];
-      recent = status->msg_seen && is_msg_valid(i) &&
-               (safety_get_ts_elapsed(safety_ts, status->last_timestamp) < HYUNDAI_STANDSTILL_MAX_GAP_US);
-    }
-  }
-  return recent && !safety.vehicle_moving;
-}
-
 // one button frame (0x1CF, bus 0) with the standstill engage on, after the common button check (which the camera's MAIN gates)
 static void hyundai_canfd_standstill_buttons(uint8_t cruise_button, bool main_button, uint8_t counter) {
   // the car's button counter runs 0-14 (never 15), so after 14 comes 0
@@ -230,7 +217,7 @@ static void hyundai_canfd_standstill_buttons(uint8_t cruise_button, bool main_bu
   const bool gap = !next || hyundai_canfd_spas_expired(safety.hyundai_standstill_ts, safety.hyundai_standstill_tick,
                                                        HYUNDAI_STANDSTILL_MAX_GAP_US);
   const uint8_t before = gap ? HYUNDAI_STANDSTILL_NOT_READY : safety.hyundai_standstill_button;
-  const bool ready = safety.hyundai_camera_main_known && !safety.acc_main_on && hyundai_canfd_standing();
+  const bool ready = safety.hyundai_camera_main_known && !safety.acc_main_on;
   const bool enable_button = (cruise_button == HYUNDAI_BTN_RESUME) || (cruise_button == HYUNDAI_BTN_SET);
 
   uint8_t now = HYUNDAI_STANDSTILL_NOT_READY;
@@ -368,14 +355,6 @@ static void hyundai_canfd_rx_hook(const CANPacket_t *msg) {
     uint32_t rr = (GET_BYTES_LE(msg, 14, 2)) & 0x3FFFU;
     safety.vehicle_moving = (fl > HYUNDAI_STANDSTILL_THRSLD) || (fr > HYUNDAI_STANDSTILL_THRSLD) ||
                      (rl > HYUNDAI_STANDSTILL_THRSLD) || (rr > HYUNDAI_STANDSTILL_THRSLD);
-    // a move, or a gap in these frames, between two button frames counts
-    if (safety.vehicle_moving || hyundai_canfd_spas_expired(safety.hyundai_standstill_wheel_ts, safety.hyundai_standstill_wheel_tick,
-                                                            HYUNDAI_STANDSTILL_MAX_GAP_US)) {
-      safety.hyundai_standstill_button = HYUNDAI_STANDSTILL_NOT_READY;
-    }
-    safety.hyundai_standstill_wheel_ts = safety_ts;
-    safety.hyundai_standstill_wheel_tick = safety.safety_mode_cnt;
-
     // the angle limits depend on speed: average wheel speed, 0.03125 kph
     if (safety_setup.hyundai_canfd_angle_steering) {
       const float wheel_speed_sum = (float)fl + (float)fr + (float)rl + (float)rr;
