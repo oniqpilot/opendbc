@@ -373,7 +373,7 @@ class CarState(CarStateBase):
                               cluster_warning(self.cluster_dat, self.cluster_cars_dat), self.cluster_ts)
     if self.standstill_engage.enabled:
       # SET / RES: the panda enters controls with the camera's MAIN off, so cruise is available with it
-      if self.standstill_engage.update_can(cp, cp_cam, ret.brakePressed):
+      if self.standstill_engage.update_can(cp, cp_cam):
         ret.cruiseState.available = cp.vl["TCS"]["ACCEnable"] == 0
     ret.accFaulted = cp.vl["TCS"]["ACCEnable"] != 0  # 0 ACC CONTROL ENABLED, 1-3 ACC CONTROL DISABLED
 
