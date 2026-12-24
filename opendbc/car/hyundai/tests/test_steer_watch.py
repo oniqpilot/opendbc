@@ -194,6 +194,50 @@ class TestSteerWatch(unittest.TestCase):
           loop.set_speed(0.)
         self.assertEqual(self.run_frames(loop, 60, 80., steer=how != 'disengaged'), [])
 
+  def test_let_go_ends_when_not_asked_to_steer(self):
+    # brake, standstill or disengaging a moment after the let-go, before the notice and while it is on
+    for sign in (1, -1):
+      for after, told in ((5, False), (40, True)):
+        for how in ('brake', 'standstill', 'disengaged'):
+          with self.subTest(sign=sign, after=after, how=how):
+            loop = self.let_go(request=80. * sign)
+            self.assertEqual(bool(self.run_frames(loop, after, 80. * sign)), told)
+            self.assertTrue(loop.CI.CC.steer_watch.let_go.waiting or told)
+            if how == 'brake':
+              loop.bench.values['TCS']['DriverBraking'] = 1
+            elif how == 'standstill':
+              loop.set_speed(0.)
+            self.assertEqual(self.run_frames(loop, 100, 80. * sign, steer=how != 'disengaged'), [])
+
+  def notice(self, until, after, behind=45.):
+    """Frames after the let-go on which the notice is on. until, after: the hand's torque before and after it"""
+    watch, on = LetGo(), []
+    for steering, off, torque, n in ((True, 5., 0., 60), (True, behind, until, 32), (False, behind, after, 100)):
+      for i in range(n):
+        watch.update(True, steering, off, torque)
+        if watch.alert:
+          self.assertFalse(steering)
+          on.append(i)
+    return on
+
+  def test_let_go_with_a_hand_on_the_wheel_is_quiet(self):
+    # a hand that was there before the let-go and stays, whichever way it pushes
+    for behind in (45., -45.):
+      for torque in (300., -300.):
+        with self.subTest(behind=behind, torque=torque):
+          self.assertEqual(self.notice(torque, torque, behind), [])
+
+  def test_which_way_the_hand_pushed_at_the_let_go(self):
+    for sign in (1, -1):
+      with self.subTest(sign=sign):
+        self.assertTrue(self.notice(200. * sign, 0., 45. * sign))  # it helped openpilot and then left: nobody steers
+        self.assertEqual(self.notice(-200. * sign, 0., 45. * sign), [])  # it took the wheel
+
+  def test_let_go_near_the_request_is_quiet(self):
+    for sign in (1, -1):
+      self.assertEqual(self.notice(0., 0., 28. * sign), [])
+      self.assertTrue(self.notice(0., 0., 32. * sign))
+
   def test_a_held_start_is_quiet(self):
     # nothing was let go: the wheel is 60 deg from the request when openpilot is engaged
     loop = self.loop(25)

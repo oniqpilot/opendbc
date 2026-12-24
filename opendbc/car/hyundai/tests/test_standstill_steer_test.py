@@ -99,6 +99,63 @@ def check_speed(angles):
     assert max(abs(b - a) for a, b in zip(angles, angles[frames:], strict=False)) <= RATE_DEG_S * frames * 0.01 + 0.11
 
 
+class TestWithTheSteeringHelpers(unittest.TestCase):
+  """The test together with steady_hand.py and the notices of steer_watch.py: neither changes it, nor speaks during it."""
+
+  def run_test(self, steady, torque=lambda i: 0., change=None, frames=900):
+    r = Rig()
+    r.CI.CC.steady_hand.enabled = steady
+    r.start()
+    alerts = 0
+    for i in range(frames):
+      r.bench.values["MDPS"]["MDPS_StrTqSnsrVal"] = torque(i)
+      if change is not None and i == 700:
+        assert r.test.running and abs(r.measured()) > 40  # far from openpilot's request, 0: a let-go there would be told on the road
+        change(r)
+      r.frame(1, all_allowed=False)
+      alerts += r.CI.CC.steer_watch.alert
+    return r, alerts
+
+  def test_the_same_run_and_no_notice(self):
+    for name, change in (("to the end", None), *STOPS.items()):
+      with self.subTest(name=name):
+        (a, quiet_a), (b, quiet_b) = (self.run_test(steady, change=change, frames=4500 if change is None else 900) for steady in (False, True))
+        assert a.sent == b.sent and a.logged == b.logged
+        assert (quiet_a, quiet_b) == (0, 0)
+        assert not a.test.running
+
+  def test_shaking_ends_it_as_before(self):
+    # both ways past the threshold: steeringPressed, which the test goes by, takes it for a driver. The steady hand does not
+    def torque(i):
+      return 0. if i < 500 else 400. if i // 4 % 2 else -400.
+    (a, _), (b, alerts) = (self.run_test(steady, torque, frames=700) for steady in (False, True))
+    assert a.sent == b.sent and alerts == 0
+    a.assert_ended("driver")
+    b.assert_ended("driver")
+
+  def test_both_work_on_the_road_after_it(self):
+    for steady in (False, True):
+      with self.subTest(steady=steady):
+        r, _ = self.run_test(steady, change=STOPS["setting_off"], frames=900)
+        r.enabled = False
+        r.bench.values["BLINKERS"].update(LEFT_LAMP_ALT=0)
+        r.bench.values["TCS"]["DriverBraking"] = 0
+        r.wheel(0.)
+        r.frame(200, all_allowed=False)
+        assert not r.test.armed
+        r.set_speed(8.)
+        r.frame(20)
+        r.engage()
+        r.enabled = r.follow_angle = True
+        r.frame(150, lat_active=True)
+        assert (r.sent[-1]["lvl2"], r.sent[-1]["gain"]) == (2, 250)
+        for i in range(60):
+          r.bench.values["MDPS"]["MDPS_StrTqSnsrVal"] = 400. if i // 5 % 2 else -400.  # 10 Hz, about the wheel's own
+          r.frame(1, lat_active=True)
+        least = min(f["gain"] for f in r.sent[-60:])
+        assert least == 250 if steady else least < 250
+
+
 class TestStops(unittest.TestCase):
   def check(self, reason, change, frames):
     r = Rig().start().frame(frames)

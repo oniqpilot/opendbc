@@ -100,6 +100,14 @@ class TestSteadyHand(unittest.TestCase):
         self.assertIn(True, flags[:20], (push, start))
         self.assertGreater(sum(flags), 25, (push, start))
 
+  def test_a_reading_the_other_way_empties_the_count(self):
+    # seven frames one way are a hand; one the other way, and it has to begin again, so the authority comes back in between
+    for side in (1, -1):
+      with self.subTest(side=side):
+        torques = ([300 * side] * 7 + [-300 * side]) * 30
+        self.assertFalse(any(all(by_steady_hand(torques)[i:i + 8]) for i in range(100, len(torques) - 8)))
+        self.assertGreaterEqual(max(drive(torques, on=True)[-24:]), LEAST + 5 * 4)
+
   def test_one_way_torque_is_todays_answer(self):
     rng = random.Random(1)
     for side in (1, -1):
