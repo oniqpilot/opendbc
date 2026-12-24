@@ -293,7 +293,7 @@ class TestIoniq9ClusterCopy(unittest.TestCase):
             p = cluster_prompts(stream[-1][1])
             case = (a1, a2, a5, s4)
             self.assertEqual(0 if a2 in (1, 2) else a2, p['alerts_2'], case)
-            self.assertEqual(0 if a5 == 5 else a5, p['alerts_5'], case)
+            self.assertEqual(0, p['alerts_5'], case)  # 4 and 5 both hidden
             self.assertEqual(0 if s4 == 2 and a1 == 0 and a5 == 0 and a2 in (0, 1, 2) else s4, p['sounds_4'], case)
             self.assertEqual(a1, p['alerts_1'], case)
     # ALERTS_3 or ALERTS_4 as the only other alert: the chime is theirs and stays, the hands-off text still goes
@@ -306,6 +306,110 @@ class TestIoniq9ClusterCopy(unittest.TestCase):
         self.assertEqual((0, 2), (p['alerts_2'], p['sounds_4']), (other, value, a2))
         self.assertEqual(value, v >> 139 & 0x1F if other == "ALERTS_3" else v >> 144 & 0xFF, (other, value, a2))
     self.assertEqual([], self.loop.refused)
+
+  def refusal(self, **other):
+    self.loop.cluster_values = CAMERA_CLUSTER | {"ALERTS_2": 0, "ALERTS_5": 4, "SOUNDS_2": 0} | other
+
+  def alerts_5(self, n=10, **kw):
+    """ALERTS_5 as the cluster gets it from the second frame on; no copy refused, every other bit the camera's"""
+    stream = self.run_frames(n, **kw)
+    self.assertEqual([], self.loop.refused)
+    self.assert_truthful(stream)
+    self.assertTrue(stream[1:])
+    return {cluster_prompts(d)['alerts_5'] for _, d in stream[1:]}
+
+  def test_scc_refusal_hidden_only_while_engaged(self):
+    # "smart cruise conditions not met": hidden while openpilot is engaged, steering or not, on the gas too (long not active);
+    # not engaged, or once disengaged, the camera's
+    self.loop.set_speed(0.)
+    self.refusal()
+    self.assertEqual({4}, self.alerts_5())
+    self.assertEqual({0}, self.alerts_5(enabled=True, long_active=True))
+    self.assertEqual({0}, self.alerts_5(enabled=True))
+    self.assertEqual({4}, self.alerts_5())
+
+  def test_scc_refusal_stays_when_engaging_fails(self):
+    # the driver's press did nothing: neither openpilot nor the panda is engaged
+    self.loop.lib.set_controls_allowed(False)
+    self.refusal()
+    self.assertEqual({4}, self.alerts_5(100))
+
+  def test_scc_refusal_every_other_field_the_cameras(self):
+    # beside it every warning, sound and icon passes bit for bit, the hands-off chimes too
+    kw = dict(enabled=True, long_active=True)
+    for other in ({"ALERTS_1": 11}, {"ALERTS_3": 26}, {"ALERTS_4": 145}, {"FCA_ICON": 2}, {"FCA_ALT_ICON": 3}, {"FCA_IMAGE": 2},
+                  {"BCA_LEFT": 2}, {"BCA_RIGHT": 2}, {"LCA_LEFT_ARROW": 1}, {"LCA_RIGHT_ARROW": 1}, {"DAW_ICON": 1},
+                  {"ALERTS_2": 9}, *({s: v} for s in ("SOUNDS_1", "SOUNDS_2", "SOUNDS_3", "SOUNDS_4") for v in range(1, 5))):
+      self.refusal(**other)
+      stream = self.run_frames(10, **kw)
+      cams = {d[2]: int.from_bytes(d, 'little') for d in self.loop.cam_cluster}
+      kind, dat = stream[-1]
+      self.assertEqual('copy', kind, other)
+      # openpilot's display (HUD, gap, speed, color, LFA icon), the checksum and ALERTS_5; nothing else
+      ours = 0xFFFF | 0x1F << 152 | 7 << 181 | 0xFFF << 200 | 7 << 224
+      self.assertEqual(0, (int.from_bytes(dat, 'little') ^ cams[dat[2]]) & ~ours, other)
+      self.assertEqual(0, cluster_prompts(dat)['alerts_5'], other)
+      self.assertEqual(hkg_can_fd_checksum(CCNC, None, bytearray(dat)), int.from_bytes(dat[:2], 'little'), other)
+    # with the red hands-on prompt only the prompt itself goes, as before: its constant chime stays
+    self.refusal(ALERTS_2=2, SOUNDS_2=3)
+    p = cluster_prompts(self.run_frames(10, **kw)[-1][1])
+    self.assertEqual((0, 0, 3), (p['alerts_2'], p['alerts_5'], p['sounds_2']))
+    self.assertEqual([], self.loop.refused)
+
+  def brake(self, pressed):
+    self.loop.bench.values['TCS']['DriverBraking'] = int(pressed)
+
+  def test_scc_refusal_with_the_brake_held_at_a_stop(self):
+    # SET with the brake held at a stop engages openpilot and the panda (recorded 12-19): hidden through the hold and the release
+    self.loop.set_speed(0.)
+    self.loop.lib.set_controls_allowed(False)
+    self.brake(True)
+    self.run_frames(40)
+    self.loop.engage()
+    self.refusal()
+    kw = dict(enabled=True, long_active=True)
+    self.assertEqual({0}, self.alerts_5(20, **kw))
+    self.assertTrue(self.loop.cs.brakePressed)
+    self.brake(False)
+    self.assertEqual({0}, self.alerts_5(20, **kw))
+
+  def test_scc_refusal_after_a_brake_press(self):
+    # a new brake press, a tap included, exits the panda's controls at once while CC still says enabled for a few loops: the
+    # prompt is back from the first copy, and never the reason a copy is refused
+    lag = 5
+    for speed in (0., 5.):
+      for held in (1, 3, 30):
+        for phase in range(5):
+          case = (speed, held, phase)
+          self.setUp()
+          self.loop.set_speed(speed)
+          self.refusal()
+          self.assertEqual({0}, self.alerts_5(30 + phase, enabled=True, long_active=True))
+          self.assertTrue(self.loop.lib.get_controls_allowed())
+          stream = []
+          for i in range(40):
+            self.brake(i < held)
+            stream += self.run_frames(1, enabled=i < lag, long_active=i < lag)
+          self.assertFalse(self.loop.lib.get_controls_allowed())
+          self.assertEqual({4}, {cluster_prompts(d)['alerts_5'] for _, d in stream}, case)
+          # after a tap shorter than the lag the set speed's color may be refused, as for any frame of the camera
+          self.assertEqual({4} if self.loop.refused else set(), {cluster_prompts(d)['alerts_5'] for d in self.loop.refused}, case)
+          if held > lag:
+            self.assertEqual([], self.loop.refused, case)
+
+  def test_scc_refusal_pulling_away_with_the_brake_held(self):
+    # the wheels turn under a held brake: the panda exits controls
+    self.loop.set_speed(0.)
+    self.loop.lib.set_controls_allowed(False)
+    self.brake(True)
+    self.run_frames(40)
+    self.loop.engage()
+    self.refusal()
+    self.assertEqual({0}, self.alerts_5(20, enabled=True, long_active=True))
+    self.loop.set_speed(3.)
+    self.run_frames(5, enabled=True, long_active=True)
+    self.assertFalse(self.loop.lib.get_controls_allowed())
+    self.assertEqual({4}, self.alerts_5(20))
 
   def test_set_speeds_below_30(self):
     for kph in (8., 15., 29., 30., 145.):

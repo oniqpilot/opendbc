@@ -41,6 +41,7 @@ CANCEL_BUTTON_DELAY_FRAMES = 10
 # angle steering with openpilot longitudinal: LFAHDA_CLUSTER is the camera's own frame when one arrived this recently (20 Hz),
 # else the zero frame
 LFAHDA_FRESH_FRAMES = 20
+BRAKE_EXIT_FRAMES = 20  # CC, a few loops old, shows the disengagement well before this after a brake press
 V_CRUISE_UNSET_KPH = 255  # openpilot's vCruiseCluster when no set speed is chosen
 
 
@@ -93,6 +94,8 @@ class CarController(CarControllerBase):
     self.lat_active_sent = False  # angle cars: LFA_ALT requested steering (level 2) this frame
     self.cluster_cars_ts = 0
     self.lca_icon = False  # the lane change icons in the CCNC_0x161 copy: card turns them on with the panda's opt-in
+    self.brake_last = False
+    self.brake_exit_frame = -BRAKE_EXIT_FRAMES - 1  # the last frame with a brake press, or braking while moving: the panda exits controls
     self.cluster_copy_armed = False  # the last CCNC_0x161 copy went while the panda may allow controls: it may block the next
     self.lfahda_ts = 0     # the camera's last LFAHDA_CLUSTER seen, and the frame it was new on
     self.lfahda_frame = -LFAHDA_FRESH_FRAMES
@@ -252,7 +255,9 @@ class CarController(CarControllerBase):
     # camera's MAIN), so the panda never refuses the color.
     # While openpilot is engaged (steering or not: standstill, low speed) and its own driver monitoring asks nothing (no
     # steerRequired alert), the copy hides the camera's hands-off prompt and chime about the LFA it believes it runs; while
-    # openpilot longitudinal holds, also the camera's stalled SCC prompt. Disengaged, the camera's prompts pass unchanged
+    # openpilot longitudinal holds, also the camera's stalled SCC prompt. Disengaged, the camera's prompts pass unchanged.
+    # The camera's SCC refuses a press openpilot takes ("conditions not met", ALERTS_5 4). At a stop the brake may be held
+    # since before the press: openpilot and the panda stay engaged then, so that prompt follows their brake rule, not `engaged`
     cluster_copy = self.CP.safetyConfigs[-1].safetyParam & HyundaiSafetyFlags.CANFD_ANGLE_STEERING
     op_long = self.CP.openpilotLongitudinalControl
     main_on = CS.out.cruiseState.available
@@ -260,6 +265,11 @@ class CarController(CarControllerBase):
     cruise_on = CS.out.cruiseState.enabled or not self.CP.pcmCruise
     engaged = CC.enabled and main_on and cruise_on and not CS.out.brakePressed
     steering = self.lat_active_sent and engaged
+    if CS.out.brakePressed and (not self.brake_last or not CS.out.standstill):
+      self.brake_exit_frame = self.frame
+    self.brake_last = CS.out.brakePressed
+    hide_scc_refused = (op_long and CC.enabled and main_on and cruise_on and
+                        self.frame - self.brake_exit_frame > BRAKE_EXIT_FRAMES)
     hide_hands_off = engaged and hud_control.visualAlert != VisualAlert.steerRequired
     if (self.CP.safetyConfigs[-1].safetyParam & HyundaiSafetyFlags.CANFD_CLUSTER_CARS and
         CS.cluster_cars_ts != self.cluster_cars_ts and len(CS.cluster_cars_dat) == hyundaicanfd.CLUSTER_LEN):
@@ -290,6 +300,7 @@ class CarController(CarControllerBase):
         copy = hyundaicanfd.create_ccnc_copy(self.CAN, CS.cluster_dat, engaged, main_on, set_speed, steering,
                                              scc_display=op_long, hide_hands_off=hide_hands_off,
                                              hide_scc_hold=op_long and engaged and CC.longActive,
+                                             hide_scc_refused=hide_scc_refused,
                                              # the camera's own MAIN: after a standstill press it is still off, its gap too
                                              gap_bars=hud_control.leadDistanceBars if op_long and CS.camera_main and
                                              self.CP.carFingerprint == CAR.HYUNDAI_IONIQ_9 else None,

@@ -617,7 +617,7 @@ class TestHyundaiCanfdAngleSteeringBase(hyundai_common.HyundaiButtonBase, common
     if field == "ALERTS_2":
       return value in (1, 2)
     if field == "ALERTS_5":
-      return value == 5 and self._longitudinal()
+      return value in (4, 5) and self._longitudinal()
     # SOUNDS_4: the hands-off chime only in a frame with no other alert
     return value == 2 and camera["ALERTS_2"] in (0, 1, 2) and all(camera[f] == 0 for f in ("ALERTS_1", "ALERTS_3", "ALERTS_4",
                                                                                            "ALERTS_5"))
@@ -648,7 +648,7 @@ class TestHyundaiCanfdAngleSteeringBase(hyundai_common.HyundaiButtonBase, common
 
   def test_cluster_prompts_every_value(self):
     # each prompt field, every camera value against every copy value: the copy shows the camera's value, or 0 where it may hide
-    # it (ALERTS_2 1/2 and SOUNDS_4 2 with controls; ALERTS_5 5 with controls and openpilot longitudinal); never another value
+    # it (ALERTS_2 1/2 and SOUNDS_4 2 with controls; ALERTS_5 4/5 with controls and openpilot longitudinal); never another value
     counter = 0
     for controls in (False, True):
       self._reset_safety_hooks()
@@ -716,6 +716,36 @@ class TestHyundaiCanfdAngleSteeringBase(hyundai_common.HyundaiButtonBase, common
       cam, _ = self._cluster(60, camera)
       self.assertFalse(self._tx(cluster_copy(cluster_frame(60, {**camera, field: 0}))), field)
       self.assertEqual(self._longitudinal(), self._tx(cluster_copy(cam)), field)
+
+  def test_cluster_scc_refusal_hidden_alone(self):
+    # ALERTS_5 4 (smart cruise conditions not met) may go with controls and openpilot longitudinal; not one other bit with it
+    base = {**CLUSTER_QUIET, "ALERTS_5": 4}
+    busy = {**base, "ALERTS_1": 11, "ALERTS_3": 26, "ALERTS_4": 145, "FCA_ICON": 2, "FCA_ALT_ICON": 3, "FCA_IMAGE": 2, "BCA_LEFT": 2,
+            "BCA_RIGHT": 2, "LCA_LEFT_ARROW": 1, "LCA_RIGHT_ARROW": 1, "SOUNDS_1": 1, "SOUNDS_2": 3, "SOUNDS_3": 1, "SOUNDS_4": 2}
+    for controls in (False, True):
+      self._reset_safety_hooks()
+      if controls:
+        self._engage()
+      ok = controls and self._longitudinal()
+      for camera in (base, busy, {**base, "SOUNDS_4": 2}, {**base, "SOUNDS_2": 3}):
+        hidden = {**camera, "ALERTS_5": 0}
+        self._cluster(70, camera)
+        self.assertEqual(ok, self._tx(cluster_copy(cluster_frame(70, hidden))), (controls, camera))
+        for field in camera:
+          if camera[field] and field != "ALERTS_5" and field in busy:
+            self._cluster(71, camera)
+            self.assertFalse(self._tx(cluster_copy(cluster_frame(71, {**hidden, field: 0}))), (controls, field))
+        self._cluster(72, camera)
+        frame = cluster_frame(72, hidden)
+        self.assertFalse(self._tx(cluster_copy(frame, counter=73)))
+        self.assertFalse(self._tx(cluster_copy(frame, checksum=False)))
+      # the red hands-on chime is hidden beside a hidden 5, never beside 4
+      for prompt in (4, 5):
+        camera = {**base, **dict.fromkeys(("FCA_ICON", "FCA_ALT_ICON", "FCA_IMAGE", "BCA_LEFT", "BCA_RIGHT", "LCA_LEFT_ARROW", "LCA_RIGHT_ARROW"), 0),
+                  "ALERTS_5": prompt, "ALERTS_2": 2, "SOUNDS_2": 3}
+        self._cluster(74, camera)
+        self.assertEqual(ok and prompt == 5, self._tx(cluster_copy(cluster_frame(74, {**camera, "ALERTS_5": 0, "ALERTS_2": 0, "SOUNDS_2": 0}))),
+                         (controls, prompt))
 
   def test_cluster_copy_counter_and_checksum(self):
     self._engage()

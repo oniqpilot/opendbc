@@ -507,7 +507,9 @@ static bool hyundai_canfd_spas_request_violation(const CANPacket_t *msg) {
 //   - ALERTS_2 1 / 2 (keep hands on the steering wheel, red): the camera judges the LFA it believes it runs;
 //   - SOUNDS_4 2 (double chime): the camera's hands-off chime, only in a frame with no other alert (ALERTS_1, 3, 4, 5 0 and
 //     ALERTS_2 0, 1 or 2), so a chime that belongs to a collision or any other warning always stays;
-//   - ALERTS_5 5 (use the switch or pedal to accelerate), openpilot longitudinal only: the camera's stalled SCC hold.
+//   - ALERTS_5 5 (use the switch or pedal to accelerate), openpilot longitudinal only: the camera's stalled SCC hold;
+//   - ALERTS_5 4 (smart cruise control conditions not met), openpilot longitudinal only: the camera's SCC refused the button
+//     press that openpilot took. No other field changes beside it: the hands-off chimes stay the camera's in that frame.
 // Collision warnings (ALERTS_1, FCA / BCA / LCA), every other ALERTS_2 value (take control immediately, ...) and SOUNDS_1-3
 // are always the camera's.
 // Every other bit is the camera's latest frame, which must be valid (32 bytes, checksum), recent and not yet copied, so a
@@ -533,6 +535,7 @@ static bool hyundai_canfd_spas_request_violation(const CANPacket_t *msg) {
 #define HYUNDAI_CLUSTER_HANDS_OFF 1U             // ALERTS_2 KEEP_HANDS_ON_STEERING_WHEEL
 #define HYUNDAI_CLUSTER_HANDS_OFF_RED 2U         // ALERTS_2 KEEP_HANDS_ON_STEERING_WHEEL_RED
 #define HYUNDAI_CLUSTER_HANDS_OFF_CHIME 2U       // SOUNDS_4 DOUBLE CHIME
+#define HYUNDAI_CLUSTER_SCC_REFUSED_PROMPT 4U    // ALERTS_5 SMART_CRUISE_CONTROL_CONDITIONS_NOT_MET
 #define HYUNDAI_CLUSTER_SCC_HOLD_PROMPT 5U       // ALERTS_5 USE_SWITCH_OR_PEDAL_TO_ACCELERATE
 
 static bool hyundai_canfd_cluster_blocked(void) {
@@ -600,15 +603,16 @@ static bool hyundai_canfd_cluster_prompts_violation(const uint8_t *dat, const ui
                                (hyundai_canfd_cluster_field(cam, 54U, 0x7U) == 0U) &&
                                (hyundai_canfd_cluster_field(cam, 57U, 0x7U) == 0U) &&
                                (hyundai_canfd_cluster_field(cam, 60U, 0x7U) == 0U);
-  const bool alerts_5_hidden = controls && safety_setup.hyundai_longitudinal &&
-                               (cam_alerts_5 == HYUNDAI_CLUSTER_SCC_HOLD_PROMPT) && (alerts_5 == 0U);
+  const bool alerts_5_cleared = controls && safety_setup.hyundai_longitudinal && (alerts_5 == 0U);
+  const bool scc_hold_hidden = alerts_5_cleared && (cam_alerts_5 == HYUNDAI_CLUSTER_SCC_HOLD_PROMPT);
+  const bool scc_refused_hidden = alerts_5_cleared && (cam_alerts_5 == HYUNDAI_CLUSTER_SCC_REFUSED_PROMPT);
   const bool red_chime_only = (alerts_1 == 0U) && (alerts_3 == 0U) && (alerts_4 == 0U) &&
-                             ((cam_alerts_5 == 0U) || alerts_5_hidden);
+                             ((cam_alerts_5 == 0U) || scc_hold_hidden);
   const bool sounds_2_hidden = alerts_2_hidden && (cam_alerts_2 == HYUNDAI_CLUSTER_HANDS_OFF_RED) &&
                                red_chime_only && collision_clear && (cam_sounds_2 == 3U) && (sounds_2 == 0U);
 
   return ((sounds_2 != cam_sounds_2) && !sounds_2_hidden) || ((alerts_2 != cam_alerts_2) && !alerts_2_hidden) || ((sounds_4 != cam_sounds_4) && !sounds_4_hidden) ||
-         ((alerts_5 != cam_alerts_5) && !alerts_5_hidden);
+         ((alerts_5 != cam_alerts_5) && !scc_hold_hidden && !scc_refused_hidden);
 }
 
 // Lead display smoothing (safety_setup.hyundai_canfd_lead_smooth, opt-in, with the 0x162 replacement below). The camera drops
