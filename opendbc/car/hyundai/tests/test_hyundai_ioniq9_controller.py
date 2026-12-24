@@ -339,7 +339,7 @@ class TestIoniq9ClusterCopy(unittest.TestCase):
 
   # openpilot's own display in a copy: checksum, HUD, gap, speed, color, LFA icon
   DISPLAY_BITS = 0xFFFF | 7 << 181 | 0xFFF << 200 | 7 << 224
-  WARNINGS = ({"ALERTS_1": 11}, {"ALERTS_3": 26}, {"ALERTS_3": 12}, {"ALERTS_4": 145}, {"FCA_ICON": 2}, {"FCA_ALT_ICON": 1}, {"FCA_IMAGE": 2},
+  WARNINGS = ({"ALERTS_1": 11}, {"ALERTS_3": 26}, {"ALERTS_3": 10}, {"ALERTS_3": 15}, {"ALERTS_4": 145}, {"FCA_ICON": 2}, {"FCA_ALT_ICON": 1}, {"FCA_IMAGE": 2},
               {"BCA_LEFT": 2}, {"BCA_RIGHT": 2}, {"LCA_LEFT_ARROW": 1}, {"LCA_RIGHT_ARROW": 1}, {"DAW_ICON": 1}, {"ALERTS_2": 9},
               *({s: v} for s in ("SOUNDS_1", "SOUNDS_2", "SOUNDS_3", "SOUNDS_4") for v in range(1, 5)))
 
@@ -361,6 +361,43 @@ class TestIoniq9ClusterCopy(unittest.TestCase):
       self.refusal(**other)
       kind, dat = self.run_frames(10, **kw)[-1]
       self.assertEqual(('copy', changed), (kind, self.changed_bits(dat)), other)
+    self.assertEqual([], self.loop.refused)
+
+  # the four recorded cases of the refusal beside the camera's gap pop-up (ALERTS_3 12 or 14, 12-19 to 12-22): the first frame with
+  # both. A second press was accepted: its SCC is on, the refusal of the first press is out of date
+  GAP_POPUP_FRAMES = {
+    "00000012--8a047c0e00/10": "3c64d2c0000000004c09f0c0030000400060000400004042231e030001000000",
+    "0000001d--06e159e188/24": "2ed541c0000000006c0df0c0030000400070000400004042431e030000000000",
+    "00000020--4b34908dda/31": "9ee9ddc0000000008c0af0c0030000400070000400004040431e030000000000",
+    "00000021--d7fbee059b/29": "790328c000000000cc05f0c0030000400070000400006041431e030000000000",
+  }
+
+  def test_scc_refusal_beside_the_gap_popup(self):
+    # only the refusal goes and the panda takes the copy; not engaged both stay
+    make = self.loop.bench.pt.make_can_msg
+    for case, frame in self.GAP_POPUP_FRAMES.items():
+      def recorded(name, bus, values, frame=frame):
+        if name != "CCNC_0x161":
+          return make(name, bus, values)
+        dat = bytearray.fromhex(frame)
+        self.assertEqual(hkg_can_fd_checksum(CCNC, None, dat), int.from_bytes(dat[:2], 'little'))
+        dat[2] = values["COUNTER"]
+        dat[:2] = hkg_can_fd_checksum(CCNC, None, dat).to_bytes(2, 'little')
+        return CCNC, bytes(dat), bus
+      self.loop.bench.pt.make_can_msg = recorded
+      for engaged, changed in ((True, 4 << 152), (False, 0)):
+        stream = self.run_frames(20, enabled=engaged, long_active=engaged)
+        self.assertEqual({('copy', changed)}, {(kind, self.changed_bits(d)) for kind, d in stream[1:]}, (case, engaged))
+      self.assertEqual([], self.loop.refused, case)
+
+  def test_scc_refusal_beside_every_alerts_3(self):
+    # 11-14 are the gap pop-up; beside a chime or a warning icon it is no longer alone
+    for value in range(32):
+      for other in ({}, {"SOUNDS_4": 2}, {"FCA_ALT_ICON": 1}):
+        self.refusal(ALERTS_3=value, **other)
+        kind, dat = self.run_frames(10, enabled=True, long_active=True)[-1]
+        hidden = value in (0, 11, 12, 13, 14) and not other
+        self.assertEqual(('copy', 4 << 152 if hidden else 0), (kind, self.changed_bits(dat)), (value, other))
     self.assertEqual([], self.loop.refused)
 
   def brake(self, pressed):

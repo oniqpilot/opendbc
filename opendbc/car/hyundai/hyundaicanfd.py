@@ -106,6 +106,7 @@ CLUSTER_DISTANCE_LEAD = (184, 5)
 CLUSTER_LCA_ICONS = ((228, 3), (232, 3))  # LCA_LEFT_ICON, LCA_RIGHT_ICON
 CLUSTER_LCA_GRAY, CLUSTER_LCA_GREEN = 1, 2
 CLUSTER_HANDS_OFF = (1, 2)  # ALERTS_2 KEEP_HANDS_ON_STEERING_WHEEL, red
+CLUSTER_GAP_POPUP = (11, 12, 13, 14)  # ALERTS_3: the camera's gap 1-4, for 4 s when its SCC comes on or the gap changes. Silent
 CLUSTER_HANDS_OFF_CHIME = 2  # SOUNDS_4 DOUBLE CHIME
 CLUSTER_SCC_REFUSED_PROMPT = 4  # ALERTS_5 SMART_CRUISE_CONTROL_CONDITIONS_NOT_MET
 CLUSTER_SCC_HOLD_PROMPT = 5  # ALERTS_5 USE_SWITCH_OR_PEDAL_TO_ACCELERATE
@@ -123,8 +124,10 @@ def _set_field(dat: bytearray, field: tuple[int, int], value: int) -> None:
 
 
 def _other_warning(cluster_dat) -> bool:
-  """CCNC_0x161 carries a warning, chime or message outside ALERTS_5, other than the hands-off prompt"""
-  return _field(cluster_dat, CLUSTER_ALERTS_2) not in (0, *CLUSTER_HANDS_OFF) or any(_field(cluster_dat, f) for f in CLUSTER_WARNING_FIELDS)
+  """CCNC_0x161 carries a warning, chime or message outside ALERTS_5, other than the hands-off prompt and the gap pop-up"""
+  return _field(cluster_dat, CLUSTER_ALERTS_2) not in (0, *CLUSTER_HANDS_OFF) or \
+    any(_field(cluster_dat, f) for f in CLUSTER_WARNING_FIELDS
+        if not (f == CLUSTER_ALERTS_3 and _field(cluster_dat, f) in CLUSTER_GAP_POPUP))
 
 
 def hide_cluster_prompts(dat: bytearray, hands_off: bool, scc_hold: bool, scc_refused: bool = False) -> None:
@@ -134,8 +137,8 @@ def hide_cluster_prompts(dat: bytearray, hands_off: bool, scc_hold: bool, scc_re
       The red prompt ALERTS_2=2 also hides SOUNDS_2=3 when FCA/BCA/LCA warning fields are clear.
     - scc_hold: ALERTS_5 5 (use the switch or pedal to accelerate), the camera's stalled SCC under openpilot longitudinal.
     - scc_refused: ALERTS_5 4 (smart cruise conditions not met), the camera's SCC refusing the press openpilot took. Only in a
-      frame with no warning but the hands-off prompt, any chime included: should the panda have exited controls unseen, it
-      refuses the copy and the cluster loses the frame, which must then never be one with a warning.
+      frame with no warning but the hands-off prompt and the gap pop-up, any chime included: should the panda have exited
+      controls unseen, it refuses the copy and the cluster loses the frame, which must then never be one with a warning.
   Every other alert and sound stays the camera's."""
   alerts_2 = _field(dat, CLUSTER_ALERTS_2)
   warning = _other_warning(dat)
