@@ -1,20 +1,22 @@
 """Host side of the panda's standstill engage (hyundai_canfd.h): one SET / RES press engages with the camera's MAIN off, at a full
-stop or at any speed. The panda decides; this follows the same frames so cruise reads available from the release the panda enters on.
+stop or at any speed.
 
-It asks a little more than the panda (a fresher camera frame, a release that carState reports as a button event). Frames of one
-update have no known order between messages, so a brake that may have exited controls anywhere in it, before or after its button
-frames, drops the press, and the next one must follow a no-button frame of a later update: the panda needs one after its exit.
-So openpilot does not engage where the panda did not. One case is left, as with the camera's MAIN on: a corrupt frame, which the
-parser drops without a word, exits controls in the panda only. The panda then blocks openpilot's commands and the controls
-mismatch check disengages.
+The panda decides, and openpilot asks it: a release with the camera's MAIN off is kept back until the panda has reported its
+controls_allowed after it (pandaStates, 10 Hz, so about 0.1 s at most). Allowed: cruise reads available and the release goes out in
+the same carState, which engages. Not allowed: the release goes out with cruise off, the ordinary refusal, and the next press asks
+again. Following the panda from the frames alone is not enough: it also exits where no frame shows it, such as its heartbeat check
+2-3 s after a press openpilot refused, and the frames of one update have no known order between messages.
+
+While engaged the same reports tell whether the panda is still on (panda_off); pandad publishes the frames it has read before it
+asks for that state, so an exit that is in the frames, such as the brake's, is always seen there first.
 """
-from itertools import islice
-
+from opendbc.car import structs
 from opendbc.car.hyundai.values import Buttons
 
-NOT_READY = -1
-MAX_GAP_NS = 90_000_000  # between button frames, and the age of the camera's MAIN; the panda's is 100 ms
-COUNTERS = 15            # the car's button counter runs 0-14, never 15
+ButtonType = structs.CarState.ButtonEvent.Type
+
+ENGAGE_BUTTONS = (Buttons.SET_DECEL, Buttons.RES_ACCEL)
+MAX_WAIT_FRAMES = 30     # carState frames for the panda's answer, three of its reports; then the press is refused
 ENGAGE_FRAMES = 50       # openpilot has this long to engage on the press
 STANDSTILL_KPH = 12 * 0.03125  # as in carState and the panda
 
@@ -24,62 +26,83 @@ class StandstillEngage:
     self.enabled = enabled
     self.active = False   # cruise is available on the driver's press, not the camera's MAIN
     self.started = False  # active began on this update
-    self._button = NOT_READY  # the button held since its press; NONE: the last frame had no button
-    self._button_ns = 0
-    self._counter = 0
-    self._newest = NOT_READY  # the button carState last saw
+    self.refused = False  # the panda said no on this update
+    self._waiting = 0     # updates since a release whose answer is not here yet, 0: none
+    self._release = None  # its button event
+    self._release_ns = 0
+    self._newest = Buttons.NONE  # the button carState last saw
+    self._ns = 0  # the newest button frame
+    self._panda_allowed = False
+    self._panda_ns = 0
+    self._camera_main = False
     self._braking = False  # the brake and the wheels at the last update's end
     self._moving = False
     self._age = 0
     self._engaged = False
 
+  def panda_state(self, controls_allowed: bool, now_ns: int) -> None:
+    """Each pandaStates, with its logMonoTime: the clock of the CAN batches."""
+    self._panda_allowed, self._panda_ns = controls_allowed, now_ns
+
+  @property
+  def panda_off(self) -> bool:
+    """Active, but the panda is off, for a reason that is in none of the frames it had by then."""
+    return self.active and not self._panda_allowed and self._ns > self._panda_ns
+
   def update_can(self, cp, cp_cam) -> bool:
     """update() from the parsers: every frame since the last carState, not only the newest of each"""
-    wheels, main = cp.vl_all["WHEEL_SPEEDS"], cp_cam.vl_all["SCC_CONTROL"]["MainMode_ACC"]
+    wheels = cp.vl_all["WHEEL_SPEEDS"]
     moving = [any(v > STANDSTILL_KPH for v in frame) for frame in zip(*(wheels[f"WHL_Spd{w}Val"] for w in ("FL", "FR", "RL", "RR")), strict=True)]
     braking = [b == 1 for b in cp.vl_all["TCS"]["DriverBraking"]]
-    now, buttons = next(reversed(cp.message_states[0x1cf].timestamps), 0), cp.vl_all["CRUISE_BUTTONS"]
-    # the camera's last frame up to the button's and the one before it: frames sent together share a time, so the last may be a later one
-    t = list(islice((t for t in reversed(cp_cam.message_states[0x1a0].timestamps) if t <= now), 2))
-    camera_known = len(t) == 2 and max(now - t[0], t[0] - t[1]) <= MAX_GAP_NS
-    return self.update(cp_cam.vl["SCC_CONTROL"]["MainMode_ACC"] == 1 or 1 in main, camera_known, moving, braking, buttons["CRUISE_BUTTONS"],
-                       buttons["ADAPTIVE_CRUISE_MAIN_BTN"], buttons["COUNTER"], now)
+    buttons = cp.vl_all["CRUISE_BUTTONS"]
+    return self.update(cp_cam.vl["SCC_CONTROL"]["MainMode_ACC"] == 1 or 1 in cp_cam.vl_all["SCC_CONTROL"]["MainMode_ACC"], moving, braking,
+                       buttons["CRUISE_BUTTONS"], buttons["ADAPTIVE_CRUISE_MAIN_BTN"], next(reversed(cp.message_states[0x1cf].timestamps), 0))
 
-  def update(self, camera_main: bool, camera_known: bool, moving: list, braking: list, buttons: list, main_buttons: list, counters: list,
-             now_ns: int) -> bool:
-    """One carState update: the button frames since the last one, the newest at now_ns, and the wheel and brake
-    frames, oldest first. True while active."""
-    self.started = False
+  def update(self, camera_main: bool, moving: list, braking: list, buttons: list, main_buttons: list, now_ns: int) -> bool:
+    """One carState update: the wheel, brake and button frames since the last one, oldest first, the newest button frame at
+    now_ns. True while active."""
+    self.started = self.refused = False
     if not self.enabled:
       return False
     # the panda exits on the brake's rising edge and on every frame with it held while moving
     braking, moving = [self._braking, *braking], [self._moving, *moving]
-    brake_exit = any(now and not before for before, now in zip(braking, braking[1:], strict=False)) or (any(braking) and any(moving))
-    self._braking, self._moving = braking[-1], moving[-1]
-    ready = camera_known and not camera_main and not brake_exit
-    if camera_main or brake_exit:
-      self.active = False  # the camera's MAIN is the gate again; the brake exits controls as in the panda
-    if not ready:
-      self._button = NOT_READY
+    exits = any(now and not before for before, now in zip(braking, braking[1:], strict=False)) or (any(braking) and any(moving))
+    exits = exits or any(main_buttons) or Buttons.CANCEL in buttons
+    self._braking, self._moving, self._ns = braking[-1], moving[-1], now_ns
+    if camera_main or exits:
+      self.active = False  # the camera's MAIN is the gate again, or the panda has exited
 
-    released = False
-    for button, main, counter in zip(buttons, main_buttons, counters, strict=True):
-      held = self._button if now_ns - self._button_ns <= MAX_GAP_NS and counter == (self._counter + 1) % COUNTERS else NOT_READY
-      self._button, self._counter, released = NOT_READY, counter, False
-      if main or button == Buttons.CANCEL:
-        self.active = False
-      elif button == Buttons.NONE:
-        self._button = NOT_READY if brake_exit else Buttons.NONE
-        released = ready and held in (Buttons.SET_DECEL, Buttons.RES_ACCEL)
-      elif button in (Buttons.SET_DECEL, Buttons.RES_ACCEL) and ready and held in (Buttons.NONE, button):
-        self._button = button
-    # a press and its release in one late update make no button event, so openpilot would not engage: neither does this
-    if released and self._newest in (Buttons.SET_DECEL, Buttons.RES_ACCEL) and not self.active:
-      self.active = self.started = True
-      self._age, self._engaged = 0, False
+    if self._waiting:
+      if exits or any(b != Buttons.NONE for b in buttons) or self._waiting >= MAX_WAIT_FRAMES:
+        self._answer(False, camera_main)
+      elif self._panda_ns > self._release_ns:
+        self._answer(self._panda_allowed, camera_main)
+      else:
+        self._waiting += 1
+    # with openpilot on, a release changes the set speed; with the camera's MAIN on before and after it, it engages by itself
+    elif len(buttons) and buttons[-1] == Buttons.NONE and self._newest in ENGAGE_BUTTONS and \
+         not (self.active and self._engaged) and not (camera_main and self._camera_main):
+      self._waiting, self._release_ns = 1, now_ns
+
     if len(buttons):
-      self._button_ns, self._newest = now_ns, buttons[-1]
+      self._newest = buttons[-1]
+    self._camera_main = camera_main
     return self.active
+
+  def _answer(self, allowed: bool, camera_main: bool) -> None:
+    self._waiting = 0
+    self.refused = not allowed
+    self.active = self.started = allowed and not camera_main
+    self._age, self._engaged = 0, False
+
+  def button_events(self, events: list) -> list:
+    """carState's button events of this update, without a release that waits, and with the one that was answered"""
+    if self._waiting == 1:
+      self._release = next((b for b in events if not b.pressed and b.type in (ButtonType.accelCruise, ButtonType.decelCruise)), None)
+      return [b for b in events if b is not self._release]
+    if self._release is not None and not self._waiting:
+      events, self._release = [self._release, *events], None
+    return events
 
   def openpilot(self, enabled: bool) -> None:
     """Once per carState: openpilot disengaged, or refused the press, so the press is spent."""

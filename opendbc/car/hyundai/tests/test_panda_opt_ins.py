@@ -49,6 +49,7 @@ class BundleLoop(LossyLoop, CarsLoop):
     self.lead = 0 if self.now % 100 < 20 else 2  # the camera loses the lead for 0.2 s every second
     out = super().frame(request, lose, steer)
     self.CI.CS.standstill_engage.openpilot(steer)
+    self.CI.CS.standstill_engage.panda_state(self.lib.get_controls_allowed(), self.bench.t + 1)
     return out
 
   def engage(self):

@@ -375,15 +375,18 @@ class CarState(CarStateBase):
       # SET / RES: the panda enters controls with the camera's MAIN off, so cruise is available with it
       if self.standstill_engage.update_can(cp, cp_cam):
         ret.cruiseState.available = cp.vl["TCS"]["ACCEnable"] == 0
+      elif self.standstill_engage.refused:
+        ret.cruiseState.available = False
     ret.accFaulted = cp.vl["TCS"]["ACCEnable"] != 0  # 0 ACC CONTROL ENABLED, 1-3 ACC CONTROL DISABLED
 
     if self.CP.flags & HyundaiFlags.CANFD_LKA_STEER_MSG:
       self.lfa_block_msg = copy.copy(cp_cam.vl["CAM_0x362"] if self.CP.flags & HyundaiFlags.CANFD_LKA_STEER_MSG_ALT
                                           else cp_cam.vl["CAM_0x2a4"])
 
-    ret.buttonEvents = [*create_button_events(self.cruise_buttons[-1], prev_cruise_buttons, BUTTONS_DICT),
-                        *create_button_events(self.main_buttons[-1], prev_main_buttons, {1: ButtonType.mainCruise}),
-                        *create_button_events(self.lda_button, prev_lda_button, {1: ButtonType.lkas})]
+    button_events = [*create_button_events(self.cruise_buttons[-1], prev_cruise_buttons, BUTTONS_DICT),
+                     *create_button_events(self.main_buttons[-1], prev_main_buttons, {1: ButtonType.mainCruise}),
+                     *create_button_events(self.lda_button, prev_lda_button, {1: ButtonType.lkas})]
+    ret.buttonEvents = self.standstill_engage.button_events(button_events) if self.standstill_engage.enabled else button_events
 
     ret.blockPcmEnable = not self.recent_button_interaction()
 
