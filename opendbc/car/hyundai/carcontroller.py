@@ -8,6 +8,7 @@ from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.hyundai import hyundaicanfd, hyundaican
 from opendbc.car.hyundai.angle_echo import AngleEcho
 from opendbc.car.hyundai.hyundaicanfd import CanBus
+from opendbc.car.hyundai.lfa_cancel import STOPPED_SPEED, LfaCancel
 from opendbc.car.hyundai.smooth_stop import SmoothStop
 from opendbc.car.hyundai.standstill_steer_test import StandstillSteerTest
 from opendbc.car.hyundai.steady_hand import SteadyHand
@@ -116,6 +117,7 @@ class CarController(CarControllerBase):
       self.echo = AngleEcho()  # which commands the panda took
       self.standstill_steer = StandstillSteerTest(self.params)  # off unless card arms it from the driver's setting
       self.steady_hand = SteadyHand(self.params.STEER_THRESHOLD)  # oniq: a hand told from the wheel's shaking
+      self.lfa_cancel = LfaCancel()  # whether the cluster copy hides the camera's LFA cancel message
       self.steer_watch = SteerWatch()  # whether to tell the driver to steer; read by card, never here
       self.measured_last = 0.  # the previous frame's measured angle
       self.unbroken_angle = 0.  # the last command; since a restart, what it would be without one
@@ -286,6 +288,11 @@ class CarController(CarControllerBase):
       # openpilot longitudinal: the panda allows controls whatever the stock cruise, a copy for every frame.
       may_block = not self.CP.pcmCruise or CS.out.cruiseState.enabled
       send = may_block or self.cluster_copy_armed
+      hide_scc_hold = op_long and engaged and CC.longActive
+      # the driver's CANCEL exits the panda's controls at once, CC a few loops later
+      hide_lfa_cancel = self.lfa_cancel.hide(hyundaicanfd.lfa_cancelled(CS.cluster_dat),
+                                             send and hide_hands_off and Buttons.CANCEL not in CS.cruise_buttons and
+                                             hyundaicanfd.lfa_cancel_alone(CS.cluster_dat, CS.cluster_cars_dat, hide_scc_hold))
       self.cluster_copy_armed = False
       if send and len(CS.cluster_dat) == hyundaicanfd.CLUSTER_LEN:
         # unset (vCruiseCluster 255 km/h) is decided in km/h: in mph the sentinel would read as a 158 set speed
@@ -298,8 +305,8 @@ class CarController(CarControllerBase):
         # green only beside engaged: the steering this frame's LFA_ALT asked for under the state this frame's CAN shows
         copy = hyundaicanfd.create_ccnc_copy(self.CAN, CS.cluster_dat, engaged, main_on, set_speed, steering,
                                              scc_display=op_long, hide_hands_off=hide_hands_off,
-                                             hide_scc_hold=op_long and engaged and CC.longActive,
-                                             hide_scc_refused=hide_scc_refused,
+                                             hide_scc_hold=hide_scc_hold,
+                                             hide_scc_refused=hide_scc_refused, hide_lfa_cancel=hide_lfa_cancel,
                                              # the camera's own MAIN: after a standstill press it is still off, its gap too
                                              gap_bars=hud_control.leadDistanceBars if op_long and CS.camera_main and
                                              self.CP.carFingerprint == CAR.HYUNDAI_IONIQ_9 else None,
@@ -453,6 +460,7 @@ class CarController(CarControllerBase):
                             CC.actuators.steeringAngleDeg - CS.out.steeringAngleDeg, CS.out.steeringTorque)
     steady_hand = self.steady_hand.update(CS.out.steeringTorque)
     driver = steady_hand if self.steady_hand.enabled else CS.out.steeringPressed
+    self.lfa_cancel.update(CS.lfa_alt_echoes, CC.enabled and (CS.out.standstill or abs(CS.out.vEgoRaw) <= STOPPED_SPEED))
     restart = self.echo.update(CS.lfa_alt_echoes)
     CS.lfa_alt_echoes = []
     # a wheel held against the command hands it back (CarControllerParams.TRACK_HOLD_*), then the start check below
@@ -530,6 +538,7 @@ class CarController(CarControllerBase):
     ]
     self.echo.on_sent(msgs[0][1][2], lat_active, near(self.apply_angle_last))  # byte 2: its counter
     self.steer_watch.on_sent(msgs[0][1][2], lat_active)
+    self.lfa_cancel.on_sent(msgs[0][1][2], lat_active)
 
     # Mirror each new real MDPS frame to the camera once, with only the Lv2 nibble set to the camera's own (latest) LFA_ALT
     # request; the copy keeps the real frame's counter. CarState sets CS.mdps_pending when a new real frame arrives and only

@@ -92,6 +92,12 @@ static uint32_t hyundai_canfd_get_checksum(const CANPacket_t *msg) {
 #define HYUNDAI_CAMERA_LV2_FRESH_FRAMES 10U    // ~100 ms without the camera's LFA_ALT: its request is unknown
 #define HYUNDAI_MDPS_FWD_UNBLOCK_FRAMES 5U     // real frames with no accepted copy before the real MDPS may be forwarded
 #define HYUNDAI_OP_LFA_ACTIVE_FRAMES 5U        // real frames openpilot's last steer request (lvl2==2) keeps the real blocked
+// the cluster copy may hide the camera's LFA cancel message for so long after a steer request or a stop (see the cluster copy)
+#define HYUNDAI_LFA_CANCEL_STEER_FRAMES 50U      // real MDPS frames (100 Hz) after a steer request
+#define HYUNDAI_LFA_CANCEL_STOP_FRAMES 60U       // and after a stop
+// vehicle_speed.max, mm/s. openpilot counts as stopped from 0.3 m/s on the newest wheel speeds; the maximum of the last 6 samples
+// (60 ms) then still reads up to 0.48 m/s in a 3 m/s^2 stop, and a copy refused there would cost the cluster its frame
+#define HYUNDAI_LFA_CANCEL_STOPPED 500
 #define HYUNDAI_MDPS_LV2_ACTIVE 2U             // MDPS_ADASAciActvSta_Lv2 "ACTIVE": the fault value, never forwarded
 
 // Angle steering with openpilot longitudinal: the camera keeps its own SCC and its MAIN (SCC_CONTROL MainMode_ACC on bus 2,
@@ -153,6 +159,9 @@ static void hyundai_canfd_mdps_rx(const CANPacket_t *msg) {
   safety.hyundai_mdps_last_lv2 = msg->data[18] & 0xFU;  // ADASAciActvSta_Lv2: gates the fallback (never forward ACTIVE)
   if (safety.hyundai_camera_lv2_fresh > 0U) {
     safety.hyundai_camera_lv2_fresh--;
+  }
+  if (safety.hyundai_lfa_cancel_fresh > 0U) {
+    safety.hyundai_lfa_cancel_fresh--;
   }
   if (safety.hyundai_op_lfa_active > 0U) {
     safety.hyundai_op_lfa_active--;  // openpilot's steer request ages out in real MDPS frames (a crash cannot hold the block)
@@ -372,6 +381,9 @@ static void hyundai_canfd_rx_hook(const CANPacket_t *msg) {
       const float wheel_speed_sum = (float)fl + (float)fr + (float)rl + (float)rr;
       UPDATE_VEHICLE_SPEED((wheel_speed_sum / 4.0f) * 0.03125f * KPH_TO_MS);
       safety.hyundai_canfd_speed_samples = safety_min_uint8(safety.hyundai_canfd_speed_samples + 1U, (uint8_t)MAX_SAMPLE_VALS);
+      if (safety.vehicle_speed.max <= HYUNDAI_LFA_CANCEL_STOPPED) {
+        safety.hyundai_lfa_cancel_fresh = HYUNDAI_LFA_CANCEL_STOP_FRAMES;
+      }
     }
   }
 
@@ -509,9 +521,15 @@ static bool hyundai_canfd_spas_request_violation(const CANPacket_t *msg) {
 //     ALERTS_2 0, 1 or 2), so a chime that belongs to a collision or any other warning always stays;
 //   - ALERTS_5 5 (use the switch or pedal to accelerate), openpilot longitudinal only: the camera's stalled SCC hold;
 //   - ALERTS_5 4 (smart cruise control conditions not met), openpilot longitudinal only: the camera's SCC refused the button
-//     press that openpilot took. No other field changes beside it: the hands-off chimes stay the camera's in that frame.
-// Collision warnings (ALERTS_1, FCA / BCA / LCA), every other ALERTS_2 value (take control immediately, ...) and SOUNDS_1-3
-// are always the camera's.
+//     press that openpilot took. No other field changes beside it: the hands-off chimes stay the camera's in that frame;
+//   - ALERTS_2 3 (lane following assist deactivated) with its fast beep SOUNDS_2 6, and SOUNDS_4 2 if it is there: the camera
+//     cancelled its own LFA because it saw no hands, while openpilot goes on steering. All together or none, only in a frame
+//     with no other alert, sound or collision icon, and only while hyundai_lfa_cancel_fresh runs: real MDPS frames, 50 from the
+//     last accepted steer request (LFA_ALT lvl2==2), 60 from the last wheel speeds at or below HYUNDAI_LFA_CANCEL_STOPPED
+//     (openpilot does not steer at a stop, nor in the first 0.2 s after it). Wider than openpilot's own rule (25, 40 frames,
+//     0.3 m/s), so that a copy is not refused for it: the cluster would lose the frame.
+// Collision warnings (ALERTS_1, FCA / BCA / LCA), every other ALERTS_2 value (take control immediately, ...), SOUNDS_1 and
+// SOUNDS_3 are always the camera's, SOUNDS_2 but for the red hands-off chime and the beep above.
 // Every other bit is the camera's latest frame, which must be valid (32 bytes, checksum), recent and not yet copied, so a
 // warning, chime or fault reaches the cluster in the copy as in the camera's own frame. The camera's own 0x161 is kept from
 // the car (hyundai_canfd_fwd_hook) only for HYUNDAI_CLUSTER_UNBLOCK_FRAMES camera frame after an accepted copy: when the
@@ -534,6 +552,8 @@ static bool hyundai_canfd_spas_request_violation(const CANPacket_t *msg) {
 #define HYUNDAI_CLUSTER_LCA_GREEN 2U             // LCA_LEFT_ICON / LCA_RIGHT_ICON GREEN
 #define HYUNDAI_CLUSTER_HANDS_OFF 1U             // ALERTS_2 KEEP_HANDS_ON_STEERING_WHEEL
 #define HYUNDAI_CLUSTER_HANDS_OFF_RED 2U         // ALERTS_2 KEEP_HANDS_ON_STEERING_WHEEL_RED
+#define HYUNDAI_CLUSTER_LFA_CANCEL 3U            // ALERTS_2 LANE_FOLLOWING_ASSIST_DEACTIVATED
+#define HYUNDAI_CLUSTER_LFA_CANCEL_BEEP 6U       // SOUNDS_2 FAST BEEP
 #define HYUNDAI_CLUSTER_HANDS_OFF_CHIME 2U       // SOUNDS_4 DOUBLE CHIME
 #define HYUNDAI_CLUSTER_SCC_REFUSED_PROMPT 4U    // ALERTS_5 SMART_CRUISE_CONTROL_CONDITIONS_NOT_MET
 #define HYUNDAI_CLUSTER_SCC_HOLD_PROMPT 5U       // ALERTS_5 USE_SWITCH_OR_PEDAL_TO_ACCELERATE
@@ -596,6 +616,8 @@ static bool hyundai_canfd_cluster_prompts_violation(const uint8_t *dat, const ui
                               ((cam_alerts_2 == 0U) || hands_off);
   const bool sounds_4_hidden = controls && only_hands_off && (cam_sounds_4 == HYUNDAI_CLUSTER_HANDS_OFF_CHIME) &&
                                (sounds_4 == 0U);
+  const uint8_t sounds_1 = hyundai_canfd_cluster_field(cam, 160U, 0xFU);
+  const uint8_t sounds_3 = hyundai_canfd_cluster_field(cam, 168U, 0xFU);
   const bool collision_clear = (hyundai_canfd_cluster_field(cam, 24U, 0x7U) == 0U) &&
                                (hyundai_canfd_cluster_field(cam, 27U, 0x7U) == 0U) &&
                                (hyundai_canfd_cluster_field(cam, 42U, 0x7U) == 0U) &&
@@ -611,7 +633,16 @@ static bool hyundai_canfd_cluster_prompts_violation(const uint8_t *dat, const ui
   const bool sounds_2_hidden = alerts_2_hidden && (cam_alerts_2 == HYUNDAI_CLUSTER_HANDS_OFF_RED) &&
                                red_chime_only && collision_clear && (cam_sounds_2 == 3U) && (sounds_2 == 0U);
 
-  return ((sounds_2 != cam_sounds_2) && !sounds_2_hidden) || ((alerts_2 != cam_alerts_2) && !alerts_2_hidden) || ((sounds_4 != cam_sounds_4) && !sounds_4_hidden) ||
+  // the camera's LFA cancel: its text, beep and chime are all gone from the copy, and the frame says nothing else
+  const bool lfa_cancel = (cam_alerts_2 == HYUNDAI_CLUSTER_LFA_CANCEL) && (cam_sounds_2 == HYUNDAI_CLUSTER_LFA_CANCEL_BEEP) &&
+                          ((cam_sounds_4 == 0U) || (cam_sounds_4 == HYUNDAI_CLUSTER_HANDS_OFF_CHIME)) &&
+                          (sounds_1 == 0U) && (sounds_3 == 0U) && red_chime_only && collision_clear;
+  const bool lfa_cancel_hidden = controls && lfa_cancel && (safety.hyundai_lfa_cancel_fresh > 0U) &&
+                                 (alerts_2 == 0U) && (sounds_2 == 0U) && (sounds_4 == 0U);
+
+  return ((sounds_2 != cam_sounds_2) && !sounds_2_hidden && !lfa_cancel_hidden) ||
+         ((alerts_2 != cam_alerts_2) && !alerts_2_hidden && !lfa_cancel_hidden) ||
+         ((sounds_4 != cam_sounds_4) && !sounds_4_hidden && !lfa_cancel_hidden) ||
          ((alerts_5 != cam_alerts_5) && !scc_hold_hidden && !scc_refused_hidden);
 }
 
@@ -941,6 +972,9 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *msg) {
       tx = false;
     } else if ((msg->data[3] >> 4) == HYUNDAI_MDPS_LV2_ACTIVE) {
       // openpilot is steering: the real MDPS is about to report ACTIVE, so keep it from the camera even if copies lapse
+      if (safety.hyundai_lfa_cancel_fresh < HYUNDAI_LFA_CANCEL_STEER_FRAMES) {
+        safety.hyundai_lfa_cancel_fresh = HYUNDAI_LFA_CANCEL_STEER_FRAMES;  // never shortens a stop's window
+      }
       safety.hyundai_op_lfa_active = HYUNDAI_OP_LFA_ACTIVE_FRAMES;  // aged out by real MDPS frames only, never cleared here
     } else {
       // not steering: the guard ages out by itself

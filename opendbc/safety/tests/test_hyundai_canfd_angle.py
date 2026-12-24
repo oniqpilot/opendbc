@@ -747,6 +747,76 @@ class TestHyundaiCanfdAngleSteeringBase(hyundai_common.HyundaiButtonBase, common
         self.assertEqual(ok and prompt == 5, self._tx(cluster_copy(cluster_frame(74, {**camera, "ALERTS_5": 0, "ALERTS_2": 0, "SOUNDS_2": 0}))),
                          (controls, prompt))
 
+  LFA_CANCEL = {**CLUSTER_QUIET, **dict.fromkeys(("FCA_ICON", "FCA_ALT_ICON", "FCA_IMAGE", "BCA_LEFT", "BCA_RIGHT", "LCA_LEFT_ARROW",
+                                                  "LCA_RIGHT_ARROW"), 0), "ALERTS_2": 3, "SOUNDS_2": 6}
+  LFA_CANCEL_HIDDEN = {"ALERTS_2": 0, "SOUNDS_2": 0, "SOUNDS_4": 0}
+
+  def _lfa_cancel_hidden(self, counter=90, **other):
+    """may a copy hide the camera's LFA cancel in this frame, whole"""
+    camera = {**self.LFA_CANCEL, **other}
+    self._cluster(counter, camera)
+    return bool(self._tx(cluster_copy(cluster_frame(counter, {**camera, **self.LFA_CANCEL_HIDDEN}))))
+
+  def _wheels(self, speed):
+    for _ in range(common.MAX_SAMPLE_VALS):
+      self.assertTrue(self._rx(self._speed_msg(speed)))
+
+  def test_cluster_lfa_cancel_whole_and_alone(self):
+    # ALERTS_2 3 with its beep and chime: all or none, with controls, and beside nothing else
+    self._wheels(0)
+    for controls in (False, True):
+      if controls:
+        self._engage()
+      for chime in (0, 2):
+        self.assertEqual(controls, self._lfa_cancel_hidden(SOUNDS_4=chime), (controls, chime))
+        camera = {**self.LFA_CANCEL, "SOUNDS_4": chime}
+        for kept in ("ALERTS_2", "SOUNDS_2", "SOUNDS_4"):
+          if camera[kept]:
+            cam, _ = self._cluster(91, camera)
+            self.assertFalse(self._tx(cluster_copy(cluster_frame(91, {**camera, **self.LFA_CANCEL_HIDDEN, kept: camera[kept]}))), kept)
+            if controls:
+              self.assertTrue(self._tx(cluster_copy(cam)))
+    for field, value in (("ALERTS_1", 11), ("ALERTS_3", 12), ("ALERTS_3", 26), ("ALERTS_4", 145), ("ALERTS_5", 1), ("ALERTS_5", 4),
+                         ("ALERTS_5", 5), ("FCA_ICON", 1), ("FCA_ALT_ICON", 1), ("FCA_IMAGE", 2), ("BCA_LEFT", 2), ("BCA_RIGHT", 2),
+                         ("LCA_LEFT_ARROW", 1), ("LCA_RIGHT_ARROW", 1), ("SOUNDS_1", 1), ("SOUNDS_3", 1),
+                         *(("SOUNDS_2", v) for v in range(16) if v != 6), *(("SOUNDS_4", v) for v in range(8) if v not in (0, 2)),
+                         *(("ALERTS_2", v) for v in range(4, 32))):
+      self.assertFalse(self._lfa_cancel_hidden(**{field: value}), (field, value))
+    # beside a hold prompt that is hidden too, which only openpilot longitudinal may
+    self.assertEqual(self._longitudinal(), self._hidden_beside_hold())
+
+  def _hidden_beside_hold(self):
+    camera = {**self.LFA_CANCEL, "ALERTS_5": 5}
+    self._cluster(92, camera)
+    return bool(self._tx(cluster_copy(cluster_frame(92, {**camera, **self.LFA_CANCEL_HIDDEN, "ALERTS_5": 0}))))
+
+  def test_cluster_lfa_cancel_window(self):
+    # 50 real MDPS frames from the last accepted steer request, 60 from the last wheel speeds of a stop, whichever ends later.
+    # A stop: 0.5 m/s, between two steps of the wheel speeds (0.03125 km/h)
+    self._engage()
+    self._wheels(10)
+    for _ in range(50):
+      self._real_mdps(lv2=1, angle=0)
+    self.assertFalse(self._lfa_cancel_hidden())
+    for refresh, window in (("steer", 50), ("level 1", 0), ("refused", 0), ("stop", 60), ("0.495 m/s", 60), ("0.504 m/s", 0), ("stop, steer", 60)):
+      for frames in (1, 49, 50, 59, 60):
+        self._wheels(10)
+        for _ in range(60):
+          self._real_mdps(lv2=1, angle=0)
+        self._reset_angle_measurement(0)
+        self.safety.set_controls_allowed(True)
+        if refresh == "refused":
+          self.assertFalse(self._tx(self._angle_cmd_msg(80, True, increment_timer=False)))
+        elif refresh[0].isdigit() or refresh.startswith("stop"):
+          self._wheels(0 if refresh.startswith("stop") else float(refresh.split()[0]))
+          self._rx(self._speed_msg(10))
+        if refresh in ("steer", "level 1", "stop, steer"):
+          self.safety.set_desired_angle_last(0)
+          self.assertTrue(self._tx(self._angle_cmd_msg(0, refresh != "level 1", increment_timer=False)), refresh)
+        for _ in range(frames):
+          self._real_mdps(lv2=1, angle=0)
+        self.assertEqual(frames < window, self._lfa_cancel_hidden(), (refresh, frames))
+
   def test_cluster_copy_counter_and_checksum(self):
     self._engage()
     cam, _ = self._cluster(77)
