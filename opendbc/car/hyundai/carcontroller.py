@@ -9,6 +9,7 @@ from opendbc.car.hyundai import hyundaicanfd, hyundaican
 from opendbc.car.hyundai.angle_echo import AngleEcho
 from opendbc.car.hyundai.hyundaicanfd import CanBus
 from opendbc.car.hyundai.smooth_stop import SmoothStop
+from opendbc.car.hyundai.standstill_steer_test import StandstillSteerTest
 from opendbc.car.hyundai.steer_watch import SteerWatch
 from opendbc.car.hyundai.values import HyundaiFlags, HyundaiSafetyFlags, Buttons, CarControllerParams, CAR
 from opendbc.car.interfaces import CarControllerBase
@@ -112,6 +113,7 @@ class CarController(CarControllerBase):
       self.restart_newest = False  # which of the last two measured angles a restart begins at
       self.restarted = False  # since the last command the panda took
       self.echo = AngleEcho()  # which commands the panda took
+      self.standstill_steer = StandstillSteerTest(self.params)  # off unless card arms it from the driver's setting
       self.steer_watch = SteerWatch()  # whether to tell the driver to steer; read by card, never here
       self.measured_last = 0.  # the previous frame's measured angle
       self.unbroken_angle = 0.  # the last command; since a restart, what it would be without one
@@ -162,7 +164,7 @@ class CarController(CarControllerBase):
     # *** CAN/CAN FD specific ***
     if self.CP.flags & HyundaiFlags.CANFD:
       can_sends.extend(self.create_canfd_msgs(apply_steer_req, apply_torque, set_speed_in_units, accel,
-                                              stopping, hud_control, CS, CC))
+                                              stopping, hud_control, CS, CC, now_nanos))
     else:
       # Hold torque with induced temporary fault when cutting the actuation bit
       # FIXME: we don't use this with CAN FD?
@@ -227,7 +229,7 @@ class CarController(CarControllerBase):
 
     return can_sends
 
-  def create_canfd_msgs(self, apply_steer_req, apply_torque, set_speed_in_units, accel, stopping, hud_control, CS, CC):
+  def create_canfd_msgs(self, apply_steer_req, apply_torque, set_speed_in_units, accel, stopping, hud_control, CS, CC, now_nanos):
     can_sends = []
 
     lka_steering = self.CP.flags & HyundaiFlags.CANFD_LKA_STEER_MSG
@@ -235,7 +237,7 @@ class CarController(CarControllerBase):
 
     # steering control
     if self.angle_control:
-      can_sends.extend(self.create_angle_steering_msgs(CC, CS))
+      can_sends.extend(self.create_angle_steering_msgs(CC, CS, now_nanos))
     else:
       can_sends.extend(hyundaicanfd.create_steering_messages(self.packer, self.CP, self.CAN, CC.enabled, apply_steer_req, apply_torque))
 
@@ -338,7 +340,8 @@ class CarController(CarControllerBase):
         long_enabled, gas_override = CC.enabled, CC.cruiseControl.override
         if self.angle_control:
           # this frame's CAN, as for steering: exactly 0 on the frame the panda stops allowing accel (brake, gas)
-          long_enabled = long_enabled and not CS.out.brakePressed
+          # never while the standstill steering test is armed: the car must not set off when its brake is released
+          long_enabled = long_enabled and not CS.out.brakePressed and not self.standstill_steer.armed
           gas_override = gas_override or CS.out.gasPressed
         # Pass the calibrated vehicle pitch on the Ioniq 9, where the uphill handoff has recorded evidence.
         pitch = CC.orientationNED[1] if self.CP.carFingerprint == CAR.HYUNDAI_IONIQ_9 and len(CC.orientationNED) == 3 else 0.0
@@ -428,14 +431,15 @@ class CarController(CarControllerBase):
       self.track_frames = 0
       self.start_held, self.start_frames, self.start_agree_frames, self.start_window, self.start_slow = True, 0, 0, 0, False
 
-  def create_angle_steering_msgs(self, CC, CS):
+  def create_angle_steering_msgs(self, CC, CS, now_nanos):
     # steer only while the panda allows it: openpilot engaged and, this frame, no brake (the panda exits on it) and the
     # stock cruise on (the panda exits when it goes off); and moving: never at standstill, on this frame's wheel speeds
     # (controlsd stops lateral at 0.3 m/s, a loop late). CC comes from the previous loop, CS is this frame's CAN.
     # These exits are immediate (level 1, gain 0 on this frame): the panda exits controls on the first two, and a stop is
     # where every pull-away begins as a start.
     cruise_on = CS.out.cruiseState.enabled or not self.CP.pcmCruise
-    lat_active = CC.latActive and CC.enabled and cruise_on and not CS.out.brakePressed and not CS.out.standstill
+    lat_active = CC.latActive and CC.enabled and cruise_on and not CS.out.brakePressed and not CS.out.standstill and \
+                 not self.standstill_steer.armed
     panda_limit = min(get_max_angle_vm(max(CS.out.vEgoRaw - 1, 1), self.VM, self.params), self.params.ANGLE_LIMITS.STEER_ANGLE_MAX)
     self.steer_watch.update(CS.lfa_alt_echoes, lat_active, abs(CS.out.steeringAngleDeg) > panda_limit, CS.out.steeringPressed)
     restart = self.echo.update(CS.lfa_alt_echoes)
@@ -504,6 +508,10 @@ class CarController(CarControllerBase):
                             self.angle_gain + self.params.ANGLE_GAIN_STEP_UP)
 
     self.lat_active_sent = lat_active
+    # the standstill steering test, instead of the not-steering frame above; the displays keep saying not steering
+    test = self.standstill_steer.update(CC, CS, self.echo.refused, now_nanos)
+    if test is not None:
+      lat_active, (self.apply_angle_last, self.angle_gain) = True, test
     msgs = [
       hyundaicanfd.create_angle_steering(self.packer, self.CAN, lat_active, self.apply_angle_last,
                                          self.angle_gain * self.params.ANGLE_GAIN_SCALE),
