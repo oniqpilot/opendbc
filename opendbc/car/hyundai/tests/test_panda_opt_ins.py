@@ -3,7 +3,6 @@
 lost and refused commands every command and verdict is the one without them."""
 import unittest
 
-from opendbc.car.hyundai.standstill_engage import STOPPED_FRAMES
 from opendbc.car.hyundai.hyundaicanfd import _field
 from opendbc.car.hyundai.tests.test_angle_echo import LossyLoop, lane_change, longest_without_steering, turn
 from opendbc.car.hyundai.tests.test_hyundai_ioniq9_controller import CCNC
@@ -17,8 +16,8 @@ OPT_INS = (ALTERNATIVE_EXPERIENCE.HYUNDAI_CANFD_STANDSTILL_ENGAGE | ALTERNATIVE_
 
 
 class BundleLoop(LossyLoop, CarsLoop):
-  def __init__(self, kph, seed=0, on=True, at_a_stop=False):
-    self.on, self.at_a_stop = on, at_a_stop
+  def __init__(self, kph, seed=0, on=True, press_kph=None):
+    self.on, self.press_kph = on, press_kph  # SET at that speed with the camera's MAIN off
     self.copies: list[bytes] = []  # openpilot's 0x161 copies the panda let through
     super().__init__(kph, seed)
 
@@ -57,14 +56,14 @@ class BundleLoop(LossyLoop, CarsLoop):
     self.start_cars(OPT_INS if self.on else 0)
     for _ in range(100):
       self.frame(0., steer=False)
-    if not self.at_a_stop:
+    if self.press_kph is None:
       super().engage()
       return
-    # the camera's MAIN off, stopped: one SET press, then pull away
+    # the camera's MAIN off: one SET press, then on to the drive's speed
     speed = self.cs.vEgoRaw
     self.bench.cam_values['SCC_CONTROL']['MainMode_ACC'] = 0
-    self.set_speed(0.)
-    for button in (Buttons.NONE,) * (2 * STOPPED_FRAMES) + (Buttons.SET_DECEL,) * 20 + (Buttons.NONE,) * 2:
+    self.set_speed(self.press_kph / 3.6)
+    for button in (Buttons.NONE,) * 20 + (Buttons.SET_DECEL,) * 20 + (Buttons.NONE,) * 2:
       self.bench.values['CRUISE_BUTTONS']['CRUISE_BUTTONS'] = button
       self.frame(0., steer=False)
     self.set_speed(speed)
@@ -99,11 +98,11 @@ class TestPandaOptIns(unittest.TestCase):
             self.assertEqual(({2}, {0, 2}), tuple({_field(d, (184, 5)) for d in x.copies} for x in (on, off)))
             self.assertEqual(({(2, 2)}, {(0, 0)}), tuple({(_field(d, (228, 3)), _field(d, (232, 3))) for d in x.copies} for x in (on, off)))
 
-  def test_restart_after_a_standstill_press(self):
-    for kph in (5, 20, 46, 80):
+  def test_restart_after_a_main_off_press(self):
+    for kph, press_kph in ((5, 0), (20, 0), (46, 0), (80, 0), (5, 5), (46, 46), (80, 80)):
       for burst in (0, 1, 3, 8):
-        with self.subTest(kph=kph, burst=burst):
-          loop = self.drive(kph, turn, range(60, 60 + burst), at_a_stop=True)
+        with self.subTest(kph=kph, press_kph=press_kph, burst=burst):
+          loop = self.drive(kph, turn, range(60, 60 + burst), press_kph=press_kph)
           self.assertTrue(loop.lib.get_controls_allowed())
           self.assertFalse(loop.lib.get_acc_main_on())
           self.assertTrue(loop.cs.cruiseState.available)
