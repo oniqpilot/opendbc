@@ -267,6 +267,19 @@ class TestIoniq9ClusterCopy(unittest.TestCase):
     self.assertEqual([], self.loop.refused)
     self.assert_truthful(stream)
 
+  def test_hands_off_stays_while_nothing_watches_the_driver(self):
+    # openpilot's driver monitoring does not run: every prompt about the hands is the camera's; the stalled SCC prompt is not one
+    self.loop.CI.CC.driver_watched = False
+    self.loop.start_steering(set_speed_kph=40.)
+    kw = dict(enabled=True, lat_active=True, angle=self.loop.measured(), long_active=True, set_speed_kph=40.)
+    stream = self.run_frames(20, **kw)
+    self.assertEqual({(1, 0)}, {(p['alerts_2'], p['alerts_5']) for p in map(cluster_prompts, (d for _, d in stream[1:]))})
+    self.loop.CI.CC.driver_watched = True
+    stream += self.run_frames(20, **kw)
+    self.assertEqual({(0, 0)}, {(p['alerts_2'], p['alerts_5']) for p in map(cluster_prompts, (d for _, d in stream[-3:]))})
+    self.assertEqual([], self.loop.refused)
+    self.assert_truthful(stream)
+
   def test_hands_off_hidden_at_standstill(self):
     # engaged and stopped (openpilot does not steer at a standstill): the hands-off text and chime hidden, the LFA icon the
     # camera's (not green)
@@ -956,6 +969,12 @@ class TestIoniq9LfahdaCopy(unittest.TestCase):
       out = self.sent(10, visual_alert=VisualAlert.steerRequired if dm else None, **kw)
       dat = out[-1][2]
       self.assertEqual(expect, (dat[4] & 0x7, (dat[6] >> 1) & 0x3), (popup, sound, dm))
+    self.loop.CI.CC.driver_watched = False  # openpilot's driver monitoring does not run: the camera's stay
+    self.cam[4], self.cam[6] = 5, (self.cam[6] & 0xF9) | (1 << 1)
+    self.camera_frame()
+    dat = self.sent(10, **kw)[-1][2]
+    self.assertEqual((5, 1), (dat[4] & 0x7, (dat[6] >> 1) & 0x3))
+    self.loop.CI.CC.driver_watched = True
     # a secondary pop-up (HDA_InfoPUDis1, bits 51-53) beside the hands-off one: only the hands-off pop-up goes, the secondary
     # pop-up and the warning sound stay
     for popup1 in (1, 3, 7):

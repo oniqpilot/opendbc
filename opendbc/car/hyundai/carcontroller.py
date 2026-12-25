@@ -95,6 +95,7 @@ class CarController(CarControllerBase):
     self.spas_blink_last = 0
     self.lat_active_sent = False  # angle cars: LFA_ALT requested steering (level 2) this frame
     self.cluster_cars_ts = 0
+    self.driver_watched = True  # openpilot's own driver monitoring runs: card clears it while it does not, and the car's own prompts show
     self.lca_icon = False  # the lane change icons in the CCNC_0x161 copy: card turns them on with the panda's opt-in
     self.brake_exit_frame = -BRAKE_EXIT_FRAMES - 1  # the last frame with CarState's brake_exit
     self.cruise_icon = CruiseIcon()  # the cruise icon in the CCNC_0x161 copy while the camera's MAIN is off
@@ -257,7 +258,7 @@ class CarController(CarControllerBase):
     # copy: CarState sets cluster_pending, cleared here. Engaged and steering as the panda sees them this frame (brake, the
     # camera's MAIN), so the panda never refuses the color.
     # While openpilot is engaged (steering or not: standstill, low speed) and its own driver monitoring asks nothing (no
-    # steerRequired alert), the copy hides the camera's hands-off prompt and chime about the LFA it believes it runs; while
+    # steerRequired alert, and it runs: driver_watched), the copy hides the camera's hands-off prompt and chime about the LFA it believes it runs; while
     # openpilot longitudinal holds, also the camera's stalled SCC prompt. Disengaged, the camera's prompts pass unchanged.
     # The camera's SCC refuses a press openpilot takes ("conditions not met", ALERTS_5 4). At a stop the brake may be held
     # since before the press: openpilot and the panda stay engaged then, so that prompt follows their brake rule, not `engaged`
@@ -277,7 +278,7 @@ class CarController(CarControllerBase):
     cruise_icon = self.cruise_icon.update(hide_scc_refused and CS.standstill_engage.active and
                                           self.CP.carFingerprint == CAR.HYUNDAI_IONIQ_9, engaged,
                                           CC.cruiseControl.override or CS.out.gasPressed, hud_control.leadVisible)
-    hide_hands_off = engaged and hud_control.visualAlert != VisualAlert.steerRequired
+    hide_hands_off = engaged and self.driver_watched and hud_control.visualAlert != VisualAlert.steerRequired
     if (self.CP.safetyConfigs[-1].safetyParam & HyundaiSafetyFlags.CANFD_CLUSTER_CARS and
         CS.cluster_cars_ts != self.cluster_cars_ts and len(CS.cluster_cars_dat) == hyundaicanfd.CLUSTER_LEN):
       can_sends.append(hyundaicanfd.create_cluster_cars(self.CAN, CS.cluster_cars_dat))
