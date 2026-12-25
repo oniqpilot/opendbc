@@ -149,8 +149,50 @@ class TestShaper(unittest.TestCase):
         self.assertLessEqual(abs(edge - self.handoff(steady)), 2)
         # The request never eases by more than the glide itself may, and never by a step.
         for (_, before), (_, after) in zip(rows, rows[1:], strict=False):
-          self.assertLessEqual(after - before, 0.055)
+          self.assertLessEqual(after - before, ss.RELEASE_JERK * ss.DT + 1e-9)
           self.assertLessEqual(before - after, ss.HOLD_JERK * ss.DT + 1e-9)
+
+  def test_falling_pitch_lets_go_no_faster_than_the_glide(self):
+    for high, low in ((0.059, 0.031), (0.045, 0.031), (0.08, 0.031)):
+      with self.subTest(high=high):
+        s, last = SmoothStop(), -0.20
+        for i in range(80):
+          before = last
+          pitch = math.atan(high if i < 40 else low)
+          _, last = s.update(True, True, -0.22 - i * 0.02, last, 0.3, 0.3, -0.15, False, False, pitch=pitch)
+          self.assertLessEqual(last - before, ss.RELEASE_JERK * ss.DT + 1e-9)
+
+  def test_stall_on_a_partial_grade_ramps_on_from_what_was_sent(self):
+    s, last = SmoothStop(), -0.20
+    for i in range(100):
+      before = last
+      stop_req, last = s.update(True, True, -0.22 - i * 0.02, last, 0.15, 0.15, -0.15 if i < 40 else 0.0, False, False,
+                                pitch=math.atan(0.045))
+      if stop_req:
+        break
+    self.assertEqual(s.reason, "fallback_not_slowing")
+    self.assertAlmostEqual(last, before - ss.HOLD_JERK * ss.DT)
+
+  def test_partial_uphill_share_keeps_building_after_an_early_handoff(self):
+    s = SmoothStop()
+    _, last = s.update(True, True, -0.5, -0.20, 0.12, 0.12, -0.15, False, False, pitch=math.atan(0.045))
+    held = []
+    for i in range(round(ss.HOLD_DELAY / ss.DT) - 2):
+      stop_req, last = s.update(True, True, -0.52 - i * 0.02, last, 0.04, 0.04, -0.15, True, False, pitch=math.atan(0.045))
+      self.assertTrue(stop_req)
+      held.append(last)
+    self.assertLess(held[-1], held[0] - 0.1)
+    self.assertAlmostEqual(held[-1], s.level + 0.5 * (s.uphill_request - s.level), delta=0.01)
+
+  def test_uphill_share_never_asks_for_more_than_stock(self):
+    s, last = SmoothStop(), -0.20
+    for _ in range(40):  # stock stays light here: no more than that, whatever the grade
+      _, last = s.update(True, True, -0.25, last, 0.3, 0.3, -0.15, False, False, pitch=math.atan(0.055))
+    self.assertGreaterEqual(last, min(-0.25, s.level) - 1e-9)
+    for _ in range(round(ss.HOLD_DELAY / ss.DT) - 2):  # nor after the hand-over
+      stop_req, last = s.update(True, True, -0.25, last, 0.04, 0.04, -0.15, True, False, pitch=math.atan(0.055))
+      self.assertTrue(stop_req)
+      self.assertGreaterEqual(last, min(-0.25, s.level) - 1e-9)
 
   def test_partial_uphill_hold_then_firms_up(self):
     rows, _ = self.uphill_stop(math.atan(0.045))

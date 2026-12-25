@@ -222,10 +222,12 @@ class SmoothStop:
     if self.phase == Phase.glide:
       self.glide_offset = self.offset()  # followed during the glide (observe); latched once the settle window opens
       raw = glide_target(speed, self.gain) - self.glide_offset
+      released = self.value + RELEASE_JERK * DT  # the least braking this frame may send after the last one
       self.level = self.value = min(0.0, max(self.level - APPLY_JERK * DT, min(raw, self.level + RELEASE_JERK * DT)))
       if self.uphill_request:
         # Rate-limit from the last value actually sent, including the first shaped frame.
-        self.value = min(self.level, max(accel, self._uphill_target(), accel_last - HOLD_JERK * DT))
+        # The pitch may fall in one frame: the uphill share is let go no faster than the glide itself.
+        self.value = min(self.level, released, max(accel, self._uphill_target(), accel_last - HOLD_JERK * DT))
         if self.uphill_weight >= 1.0:
           self.level = self.value  # the whole request: the ramp goes on from what was sent
       return False, self.value
