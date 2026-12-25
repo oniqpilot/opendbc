@@ -17,20 +17,20 @@ class TestCruiseIcon(unittest.TestCase):
   def test_the_car_ahead_does_not_blink(self):
     icon = CruiseIcon()
 
-    def leads(lead, n):
+    def icon_after(lead, n):
       return [icon.update(True, True, False, lead)[1] for _ in range(n)]
-    self.assertEqual([0], leads(False, 1))
-    self.assertEqual([0] * (SHOW_FRAMES - 1), leads(True, SHOW_FRAMES - 1))
-    self.assertEqual([0], leads(False, 1))  # gone for a frame: the time starts over
-    self.assertEqual([0] * (SHOW_FRAMES - 1) + [2], leads(True, SHOW_FRAMES))
-    self.assertEqual([2] * (HOLD_FRAMES - 1), leads(False, HOLD_FRAMES - 1))
-    self.assertEqual([2], leads(True, 1))
-    self.assertEqual([2] * (HOLD_FRAMES - 1) + [0], leads(False, HOLD_FRAMES))
+    self.assertEqual([0], icon_after(False, 1))
+    self.assertEqual([0] * (SHOW_FRAMES - 1), icon_after(True, SHOW_FRAMES - 1))
+    self.assertEqual([0], icon_after(False, 1))  # gone for a frame: the time starts over
+    self.assertEqual([0] * (SHOW_FRAMES - 1) + [2], icon_after(True, SHOW_FRAMES))
+    self.assertEqual([2] * (HOLD_FRAMES - 1), icon_after(False, HOLD_FRAMES - 1))
+    self.assertEqual([2], icon_after(True, 1))
+    self.assertEqual([2] * (HOLD_FRAMES - 1) + [0], icon_after(False, HOLD_FRAMES))
     # a new engagement starts from what is there now
     icon.update(False, True, False, True)
-    self.assertEqual([2], leads(True, 1))
+    self.assertEqual([2], icon_after(True, 1))
     icon.update(False, True, False, False)
-    self.assertEqual([0], leads(False, 1))
+    self.assertEqual([0], icon_after(False, 1))
 
   def test_only_in_place_of_the_cameras_zero(self):
     for car in range(8):
