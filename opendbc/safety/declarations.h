@@ -378,6 +378,7 @@ typedef struct {
   bool hyundai_cluster_cam_blocked;        // that frame was kept from the car (its copy is then the cluster's only version)
   bool hyundai_cluster_prev_main;          // acc_main_on when the last copy was accepted
   bool hyundai_cluster_prev_controls;      // controls_allowed then
+  bool hyundai_cluster_prev_driver_main;   // hyundai_driver_main then
   uint32_t hyundai_cluster_cam_ts;         // safety_ts of the camera's latest 0x161
   uint32_t hyundai_cluster_cam_tick;       // safety_mode_cnt then (the microsecond timer wraps)
 

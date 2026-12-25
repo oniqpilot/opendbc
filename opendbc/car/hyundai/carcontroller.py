@@ -7,6 +7,7 @@ from opendbc.car.lateral import apply_driver_steer_torque_limits, apply_steer_an
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.hyundai import hyundaicanfd, hyundaican
 from opendbc.car.hyundai.angle_echo import AngleEcho
+from opendbc.car.hyundai.cruise_icon import CruiseIcon
 from opendbc.car.hyundai.hyundaicanfd import CanBus
 from opendbc.car.hyundai.lfa_cancel import STOPPED_SPEED, LfaCancel
 from opendbc.car.hyundai.smooth_stop import SmoothStop
@@ -96,6 +97,7 @@ class CarController(CarControllerBase):
     self.cluster_cars_ts = 0
     self.lca_icon = False  # the lane change icons in the CCNC_0x161 copy: card turns them on with the panda's opt-in
     self.brake_exit_frame = -BRAKE_EXIT_FRAMES - 1  # the last frame with CarState's brake_exit
+    self.cruise_icon = CruiseIcon()  # the cruise icon in the CCNC_0x161 copy while the camera's MAIN is off
     self.cluster_copy_armed = False  # the last CCNC_0x161 copy went while the panda may allow controls: it may block the next
     self.lfahda_ts = 0     # the camera's last LFAHDA_CLUSTER seen, and the frame it was new on
     self.lfahda_frame = -LFAHDA_FRESH_FRAMES
@@ -271,6 +273,10 @@ class CarController(CarControllerBase):
       self.brake_exit_frame = self.frame
     hide_scc_refused = (op_long and CC.enabled and main_on and cruise_on and
                         self.frame - self.brake_exit_frame > BRAKE_EXIT_FRAMES)
+    # engaged on a SET / RES press, the camera's MAIN still off: it hides the cruise icon (car, gap, car ahead), openpilot shows it
+    cruise_icon = self.cruise_icon.update(hide_scc_refused and CS.standstill_engage.active and
+                                          self.CP.carFingerprint == CAR.HYUNDAI_IONIQ_9, engaged,
+                                          CC.cruiseControl.override or CS.out.gasPressed, hud_control.leadVisible)
     hide_hands_off = engaged and hud_control.visualAlert != VisualAlert.steerRequired
     if (self.CP.safetyConfigs[-1].safetyParam & HyundaiSafetyFlags.CANFD_CLUSTER_CARS and
         CS.cluster_cars_ts != self.cluster_cars_ts and len(CS.cluster_cars_dat) == hyundaicanfd.CLUSTER_LEN):
@@ -307,10 +313,10 @@ class CarController(CarControllerBase):
                                              scc_display=op_long, hide_hands_off=hide_hands_off,
                                              hide_scc_hold=hide_scc_hold,
                                              hide_scc_refused=hide_scc_refused, hide_lfa_cancel=hide_lfa_cancel,
-                                             # the camera's own MAIN: after a standstill press it is still off, its gap too
-                                             gap_bars=hud_control.leadDistanceBars if op_long and CS.camera_main and
+                                             # never bars without the car: with its MAIN off the camera shows neither
+                                             gap_bars=hud_control.leadDistanceBars if op_long and (CS.camera_main or cruise_icon) and
                                              self.CP.carFingerprint == CAR.HYUNDAI_IONIQ_9 else None,
-                                             lead_code=CS.lead_smooth.code,
+                                             lead_code=CS.lead_smooth.code, cruise_icon=cruise_icon,
                                              blindspots=(CS.out.leftBlindspot, CS.out.rightBlindspot) if lca_icon else None)
         can_sends.append(copy)
         self.cluster_copy_armed = may_block

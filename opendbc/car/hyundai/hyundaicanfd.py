@@ -105,6 +105,7 @@ CLUSTER_WARNING_FIELDS = (*CLUSTER_COLLISION_FIELDS, CLUSTER_ALERTS_1, CLUSTER_A
                           CLUSTER_SOUNDS_3, CLUSTER_SOUNDS_4, (240, 3))  # FCA, BCA, the LCA arrows, the alerts, every sound, DAW
 CLUSTER_CARS_FAULTS = ((52, 3), (213, 39))  # CCNC_0x162 VIBRATE, FAULT_FSS - FAULT_ESS
 CLUSTER_DISTANCE_LEAD = (184, 5)
+CLUSTER_DISTANCE_CAR = (189, 3)
 CLUSTER_LCA_ICONS = ((228, 3), (232, 3))  # LCA_LEFT_ICON, LCA_RIGHT_ICON
 CLUSTER_LCA_GRAY, CLUSTER_LCA_GREEN = 1, 2
 CLUSTER_HANDS_OFF = (1, 2)  # ALERTS_2 KEEP_HANDS_ON_STEERING_WHEEL, red
@@ -210,19 +211,23 @@ def create_corner_radar_activation(CAN, frame: int, cam_dat: bytes, fresh: bool)
 def create_ccnc_copy(CAN, cam_dat: bytes, engaged: bool, main_on: bool, set_speed: float | None, lat_active: bool, *,
                      scc_display: bool = True, hide_hands_off: bool = False, hide_scc_hold: bool = False, hide_scc_refused: bool = False,
                      hide_lfa_cancel: bool = False, gap_bars: int | None = None,
-                     lead_code: int | None = None, blindspots: tuple[bool, bool] | None = None) -> CanData:
+                     lead_code: int | None = None, cruise_icon: tuple[int, int] | None = None,
+                     blindspots: tuple[bool, bool] | None = None) -> CanData:
   """The camera's CCNC_0x161 (bus 2) to the cluster (bus 0) with openpilot's set speed, its color and the LFA icon.
 
   The ccNC cluster draws them from this frame, which the camera fills from its own SCC and LFA: under openpilot
   longitudinal it showed the camera's set speed (never below 30) and LFA state, and with stock longitudinal no LFA icon
   while openpilot steers (the camera's own LFA is idle). Only SETSPEED_SPEED (byte 25), SETSPEED (byte 26 bits 0-3),
-  SETSPEED_HUD (byte 22 bits 5-7), optional gap (byte 24), LFA_ICON (byte 28 bits 0-2) and the prompts hide_cluster_prompts may hide change; every
-  other warning, pop-up and chime, the counter and bit 227 stay the camera's (the panda refuses anything else, hyundai_canfd.h).
+  SETSPEED_HUD (byte 22 bits 5-7), optional gap (byte 24), the cruise icon (byte 23), LFA_ICON (byte 28 bits 0-2) and the prompts
+  hide_cluster_prompts may hide change; every other warning, pop-up and chime, the counter and bit 227 stay the camera's (the
+  panda refuses anything else, hyundai_canfd.h).
     - scc_display (openpilot longitudinal): engaged: white, openpilot's set speed; MAIN on, not engaged: gray, openpilot's
       set speed; MAIN off: the camera's, the gap too. No set speed (None, unset) or one outside 1..254 keeps the camera's byte. No 30
       floor. Without it (stock longitudinal, the camera's SCC is real) set speed and colors stay the camera's;
     - LFA: green while openpilot steers; with scc_display gray while it does not and the camera claims an active LFA (MAIN
       on); else the camera's;
+    - cruise_icon (own car, car ahead; CruiseIcon, None: the camera's): the cruise icon after a SET / RES press with the camera's
+      MAIN off, where the camera hides both, in place of its 0 only. The panda allows it only while that press's controls last;
     - blindspots (left, right; None: the camera's icons): the lane change icons, as carrotpilot draws them: green, gray on
       the side whose blind spot is occupied; the camera's while it sets the bit above the icon. They say that this mode
       changes lanes, not that the lane is free now. The panda allows them only with its opt-in (ALTERNATIVE_EXPERIENCE.HYUNDAI_CANFD_LCA_ICON).
@@ -247,6 +252,10 @@ def create_ccnc_copy(CAN, cam_dat: bytes, engaged: bool, main_on: bool, set_spee
   dat[28] = (dat[28] & 0xF8) | lfa
   if lead_code is not None:  # the smoothed lead beside the gap (LeadSmooth); the camera's otherwise
     _set_field(dat, CLUSTER_DISTANCE_LEAD, lead_code)
+  if cruise_icon is not None:
+    for field, value in zip((CLUSTER_DISTANCE_CAR, CLUSTER_DISTANCE_LEAD), cruise_icon, strict=True):
+      if _field(cam_dat, field) == 0:
+        _set_field(dat, field, value)
   if blindspots is not None:
     for icon, occupied in zip(CLUSTER_LCA_ICONS, blindspots, strict=True):
       if _field(dat, (icon[0] + 3, 1)) == 0:  # the DBC's field is 4 bits wide: no 9 or 10

@@ -357,26 +357,89 @@ class TestStandstillEngageLoop(unittest.TestCase):
     loop.run(3)
     self.assertFalse(loop.on or loop.panda)
 
-  def test_gap_stays_the_cameras_until_its_main(self):
+  @staticmethod
+  def icon(loop, n, skip=0, **kw):
+    """what the cluster gets in n frames: set speed color, gap byte, own car, car ahead"""
+    loop.run(skip, **{"set_speed_kph": 40., "gap_bars": 3, **kw})
+    start = len(loop.cluster)
+    loop.run(n, **{"set_speed_kph": 40., "gap_bars": 3, **kw})
+    return {(cluster_fields(d)['setspeed'], d[24], d[23] >> 5, d[23] & 0x1F) for _, d in loop.cluster[start:]}
+
+  def test_cruise_icon_with_the_cameras_main_off(self):
+    for button in (SET, RES):
+      for speed in (0., 10.):
+        loop = StopLoop()
+        loop.cluster_values = {}
+        loop.set_speed(speed)
+        self.assertEqual({(0, 0, 0, 0)}, self.icon(loop, 20))
+        loop.buttons(button)
+        self.assertEqual({(0, 0, 0, 0)}, self.icon(loop, 20))
+        loop.buttons()
+        self.assertEqual({(3, 0x33, 2, 0)}, self.icon(loop, 40, loop.ANSWER + 6))
+        self.assertEqual({(3, 0x33, 2, 2)}, self.icon(loop, 40, 56, lead=True))
+        self.assertEqual({(3, 0x33, 2, 1)}, self.icon(loop, 40, 6, lead=True, override=True))  # the driver's gas
+        self.assertEqual({(3, 0x33, 2, 2)}, self.icon(loop, 90, 6, lead=False))  # held for a second
+        self.assertEqual({(3, 0x33, 2, 0)}, self.icon(loop, 40, 10, lead=False))
+        # the camera's MAIN comes on: its own icon at once, openpilot's gap
+        loop.camera_main(1)
+        loop.cluster_values = {"DISTANCE_CAR": 1, "DISTANCE_LEAD": 1, "DISTANCE": 4}
+        self.assertEqual({(3, 0x33, 1, 1)}, self.icon(loop, 40, 6))
+        self.assertEqual([], loop.refused)
+
+  def test_cruise_icon_with_the_brake_held_at_a_stop(self):
     loop = StopLoop()
     loop.cluster_values = {}
-
-    def gaps(n):
-      start = len(loop.cluster)
-      loop.run(n, set_speed_kph=40., gap_bars=3)
-      return {(cluster_fields(d)['setspeed'], d[24]) for _, d in loop.cluster[start:]}
-    for button in (NONE, SET):
-      loop.buttons(button)
-      self.assertEqual({(0, 0)}, gaps(20))
-    loop.buttons()
-    gaps(loop.ANSWER)
-    self.assertEqual({(3, 0)}, gaps(40))  # engaged on the press: openpilot's set speed, no bars
-    loop.set_speed(5.)
-    self.assertEqual({(3, 0)}, gaps(100))
-    loop.camera_main(1)
-    gaps(5)
-    self.assertEqual({(3, 0x33)}, gaps(40))
+    loop.bench.values['TCS']['DriverBraking'] = 1
+    loop.run(20)
+    loop.press(set_speed_kph=40., gap_bars=3, lead=True)
+    self.assertEqual({(1, 0x33, 1, 1)}, self.icon(loop, 40, 6, lead=True))  # standby gray, as the set speed
+    loop.bench.values['TCS']['DriverBraking'] = 0
+    self.assertEqual({(3, 0x33, 2, 2)}, self.icon(loop, 40, 6, lead=True))
     self.assertEqual([], loop.refused)
+
+  def test_cruise_icon_goes_with_every_exit(self):
+    # at each phase of the camera's 5 frame period; no copy is refused for the icon, so no warning is lost with one
+    def brake(loop):
+      loop.bench.values['TCS']['DriverBraking'] = 1
+
+    def cancel(loop):
+      loop.buttons(CANCEL)
+
+    def main(loop):
+      loop.buttons(main=1)
+
+    for end in (brake, cancel, main):
+      for phase in range(5):
+        loop = StopLoop()
+        loop.cluster_values = {"ALERTS_1": 11}
+        loop.press()
+        loop.set_speed(10.)
+        self.assertEqual({(3, 0x33, 2, 2)}, self.icon(loop, 40, 60 + phase, lead=True))
+        end(loop)
+        self.icon(loop, 6, lead=True)
+        self.assertFalse(loop.on, end.__name__)
+        self.assertEqual({(0, 0, 0, 0)}, self.icon(loop, 40, lead=True), end.__name__)
+        self.assertEqual([], loop.refused, end.__name__)
+
+  def test_cruise_icon_random_drive(self):
+    # openpilot shows it exactly while the panda would take it: nothing refused while engaged, whatever the camera, driver and lead do
+    rng, shown = random.Random(4), 0
+    for _ in range(8):
+      loop = StopLoop()
+      for _ in range(60):
+        loop.cluster_values = {"ALERTS_2": rng.choice((0, 0, 1, 2, 9)), "ALERTS_5": rng.choice((0, 0, 4, 5)), "ALERTS_1": rng.choice((0, 0, 11)),
+                               "DISTANCE_CAR": rng.choice((0, 0, 0, 1, 2)), "DISTANCE_LEAD": rng.choice((0, 0, 0, 1, 2))}
+        loop.buttons(rng.choice((NONE, NONE, SET, RES)))
+        loop.camera_main(int(rng.random() < .15))
+        loop.set_speed(rng.choice((0., 3., 10.)))
+        for _ in range(rng.randrange(1, 40)):
+          on, start = loop.on, len(loop.refused)
+          loop.run(1, set_speed_kph=40., gap_bars=2, lead=rng.random() < .5, override=rng.random() < .1)
+          if on and loop.on and loop.panda:
+            self.assertEqual(start, len(loop.refused))
+        shown += sum(d[23] >> 5 in (1, 2) and d[24] == 0x23 for kind, d in loop.cluster if kind == 'copy')
+        loop.cluster.clear()
+    self.assertGreater(shown, 200)
 
   def test_gap_while_openpilot_disengages(self):
     # the update that ends the press still says cruise available; at each phase of the camera's 5 frame period
@@ -393,7 +456,7 @@ class TestStandstillEngageLoop(unittest.TestCase):
       self.assertTrue(loop.cs.cruiseState.available and not loop.engage_state.active)
       seen += any(kind == 'copy' for kind, _ in loop.cluster[start:])
       loop.run(20, set_speed_kph=40., gap_bars=3)
-      self.assertEqual({0}, {d[24] for _, d in loop.cluster[start:]})
+      self.assertEqual({(0, 0)}, {(d[23], d[24]) for _, d in loop.cluster[start:]})
     self.assertEqual(1, seen)
 
   def test_no_frame_is_refused(self):

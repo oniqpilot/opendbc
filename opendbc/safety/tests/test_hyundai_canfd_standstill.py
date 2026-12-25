@@ -9,7 +9,8 @@ from opendbc.safety import ALTERNATIVE_EXPERIENCE
 import opendbc.safety.tests.common as common
 from opendbc.safety.tests.hyundai_common import Buttons
 from opendbc.safety.tests.libsafety import libsafety_py
-from opendbc.safety.tests.test_hyundai_canfd_angle import TestHyundaiCanfdAngleSteeringLong, cluster_copy, cluster_frame
+from opendbc.safety.tests.test_hyundai_canfd_angle import CLUSTER_COPY_BITS, CLUSTER_PROMPT_BITS, CLUSTER_QUIET, \
+  TestHyundaiCanfdAngleSteeringLong, cluster_copy, cluster_frame
 
 MODE = CarParams.SafetyModel.hyundaiCanfd
 PARAM = HyundaiSafetyFlags.EV_GAS | HyundaiSafetyFlags.CAMERA_SCC | HyundaiSafetyFlags.LONG | HyundaiSafetyFlags.CANFD_ANGLE_STEERING
@@ -596,6 +597,149 @@ class TestStandstillEngage(unittest.TestCase):
     self.assertTrue(copy(b, 3, 3), "the blocked frame's copy")
     self.assertFalse(copy(b, 4, 3))
     self.assertFalse(copy(b, 5, 1))
+
+  # the cruise icon: DISTANCE_CAR (189-191) and DISTANCE_LEAD (184-188), which the camera hides (0) while its MAIN is off
+  @staticmethod
+  def camera_cluster(b, counter, values=None):
+    """the camera's next 0x161, 50 ms after the one before: its bytes, and whether the car got it"""
+    b.step(5)
+    cam = cluster_frame(counter, values)
+    forwarded = b.lib.safety_fwd_hook(2, 0x161) == 0
+    b.lib.safety_rx_tx_hook(libsafety_py.make_CANPacket(0x161, 2, cam), libsafety_py.ffi.new("CANPacket_t *"))
+    return cam, forwarded
+
+  @staticmethod
+  def icon(b, cam, car=None, lead=None, **kw):
+    dat = bytearray(cam)
+    if car is not None:
+      dat[23] = (dat[23] & 0x1F) | (car << 5)
+    if lead is not None:
+      dat[23] = (dat[23] & 0xE0) | lead
+    return bool(b.lib.safety_tx_hook(cluster_copy(bytes(dat), **kw)))
+
+  def icon_states(self):
+    """(name, bench, whether the icon is openpilot's to show)"""
+    yield "disengaged", self.bench().step(20), False
+    yield "engaged at a stop on the press", self.engaged(), True
+    b = self.engaged()
+    b.speed = 1472
+    yield "engaged on the press, moving", b.step(20), True
+    b = self.bench()
+    b.brake = 1
+    yield "the press with the brake held", b.step(20).press(), True
+    b = self.bench()
+    b.camera_main = 1
+    yield "the camera's MAIN, not engaged", b.step(20), False
+    yield "the camera's MAIN, engaged", b.press(), False
+    b = self.engaged()
+    b.camera_main = 1
+    yield "the camera's MAIN took over", b.step(20), False
+    b = self.engaged()
+    b.speed = 320
+    b.step(10)
+    b.brake = 1
+    yield "after a brake press", b.step(20), False
+
+  def test_cruise_icon_every_value(self):
+    seen = {True: 0, False: 0}
+    for name, b, shows in self.icon_states():
+      self.assertEqual(shows, b.driver_main, name)
+      counter = 0
+      for field, size in (("car", 8), ("lead", 32)):
+        signal = {"car": "DISTANCE_CAR", "lead": "DISTANCE_LEAD"}[field]
+        for camera in (0, 1, 2, 3, size - 1):
+          for value in range(size):
+            counter = (counter + 1) % 256
+            cam, _ = self.camera_cluster(b, counter, {signal: camera})
+            expected = value == camera or (shows and camera == 0 and value in (1, 2))
+            self.assertEqual(expected, self.icon(b, cam, **{field: value}), (name, field, camera, value))
+            seen[expected] += 1
+            if not expected:
+              self.assertTrue(self.icon(b, cam), (name, field, camera, value))  # the camera's own is taken
+    self.assertEqual(8 * 10 + 3 * 4, seen[True])  # the camera's own value, and 1 and 2 of both fields in three states
+
+  def test_cruise_icon_every_other_bit(self):
+    # with the icon shown every bit but the display fields and the hideable prompts is still the camera's
+    b = self.engaged()
+    ours = {*range(184, 192), *CLUSTER_COPY_BITS, *CLUSTER_PROMPT_BITS, 196, 197, 198, 199, 192, 193, 194, 195}
+    counter = 0
+    for bit in range(16, 256):
+      if bit in ours:
+        continue
+      counter = (counter + 1) % 256
+      cam, _ = self.camera_cluster(b, counter)
+      self.assertFalse(self.icon(b, cam, car=2, lead=2, setspeed=3, flip_bit=bit), bit)
+      self.assertTrue(self.icon(b, cam, car=2, lead=2, setspeed=3), bit)
+    # the gap: the camera's or 1-3 bars, nothing else
+    for gap in range(256):
+      counter = (counter + 1) % 256
+      cam, _ = self.camera_cluster(b, counter, {"DISTANCE": 0, "DISTANCE_SPACING": 0})
+      dat = bytearray(cam)
+      dat[24] = gap
+      self.assertEqual(gap in (0, 0x13, 0x23, 0x33), self.icon(b, bytes(dat), car=2, setspeed=3), gap)
+
+  def test_cruise_icon_beside_a_warning(self):
+    # the icon never costs the cluster a warning: the copy is taken, and only with the warning in it
+    b = self.engaged()
+    counter = 0
+    for field, value in (("ALERTS_1", 11), ("ALERTS_2", 9), ("ALERTS_3", 26), ("ALERTS_4", 145), ("SOUNDS_1", 3), ("SOUNDS_3", 5),
+                         ("FCA_ICON", 2), ("BCA_LEFT", 2), ("LCA_LEFT_ARROW", 1), ("DAW_ICON", 1)):
+      counter += 1
+      base = {**CLUSTER_QUIET, "FCA_ICON": 0, "BCA_LEFT": 0, "DAW_ICON": 0}
+      cam, _ = self.camera_cluster(b, counter, {**base, field: value})
+      without = cluster_frame(counter, base)
+      self.assertFalse(self.icon(b, without, car=2, lead=2, setspeed=3), field)
+      self.assertTrue(self.icon(b, cam, car=2, lead=2, setspeed=3), field)
+
+  def test_cruise_icon_grace(self):
+    # the copy of a blocked frame was built before openpilot saw the exit: it is taken once, blocks nothing, and no icon after it
+    def brake(b):
+      b.brake = 1
+
+    def cancel(b):
+      b.button = Buttons.CANCEL
+
+    def main_button(b):
+      b.main = 1
+
+    def camera_main(b):
+      b.camera_main = 1
+
+    for end in (brake, cancel, main_button, camera_main):
+      for car, lead in ((2, None), (None, 2)):
+        name = (end.__name__, car, lead)
+        b = self.engaged()
+        b.speed = 320
+        b.step(10)
+        for counter in (1, 2):
+          cam, forwarded = self.camera_cluster(b, counter)
+          self.assertTrue(self.icon(b, cam, car, lead, setspeed=3), name)
+        self.assertFalse(forwarded, name)
+        end(b)
+        cam, forwarded = self.camera_cluster(b, 3)  # the panda sees the end first
+        self.assertFalse(b.driver_main, name)
+        self.assertFalse(forwarded, name)
+        self.assertFalse(self.icon(b, cam, car and 3, lead and 3, setspeed=3), name)
+        self.assertTrue(self.icon(b, cam, car, lead, setspeed=3), name)
+        for counter in (4, 5, 6):
+          cam, forwarded = self.camera_cluster(b, counter)
+          self.assertTrue(forwarded or counter > 4, name)  # the grace copy kept nothing from the car
+          self.assertFalse(self.icon(b, cam, car, lead), (*name, counter))
+          self.assertTrue(self.icon(b, cam), (*name, counter))
+
+  def test_cruise_icon_no_grace_for_a_frame_the_cluster_has(self):
+    b = self.engaged()
+    b.speed = 320
+    b.step(10)
+    cam, _ = self.camera_cluster(b, 1)
+    self.assertTrue(self.icon(b, cam, 2, 2, setspeed=3))
+    self.camera_cluster(b, 2)  # blocked, its copy never came
+    b.camera_main = 1
+    cam, forwarded = self.camera_cluster(b, 3)
+    self.assertTrue(forwarded and b.on and not b.driver_main)
+    self.assertFalse(self.icon(b, cam, 2, None, setspeed=3))
+    self.assertFalse(self.icon(b, cam, None, 2, setspeed=3))
+    self.assertTrue(self.icon(b, cam, setspeed=3))
 
   def test_reset_by_init(self):
     b = self.engaged()

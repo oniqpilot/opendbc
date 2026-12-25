@@ -484,6 +484,9 @@ static bool hyundai_canfd_spas_request_violation(const CANPacket_t *msg) {
 //     controls are allowed;
 //   - LCA_LEFT_ICON (byte 28 bits 4-6) and LCA_RIGHT_ICON (byte 29 bits 0-2), with the opt-in hyundai_canfd_lca_icon only:
 //     the camera's value, or 1 GRAY / 2 GREEN while controls are allowed and the camera's bit above the icon (231, 235) is 0;
+//   - DISTANCE_CAR (byte 23 bits 5-7) and DISTANCE_LEAD (byte 23 bits 0-4), the car of the cruise icon and the car ahead beside
+//     the gap: the camera hides both while its own MAIN is off, so 1 GRAY or 2 WHITE in place of its 0, and only while
+//     controls last on the driver's SET / RES press (hyundai_driver_main). DISTANCE_LEAD also has the smoothing below;
 //   - its checksum. The counter is the camera frame's own.
 // Without openpilot longitudinal the camera's SCC is real: its set speed and colors stay the camera's, and LFA_ICON may only
 // be the camera's or 2 GREEN while controls are allowed (the camera's own LFA is idle while openpilot steers, LFA_ICON 0).
@@ -527,6 +530,8 @@ static bool hyundai_canfd_spas_request_violation(const CANPacket_t *msg) {
 #define HYUNDAI_CLUSTER_STANDBY 1U               // SETSPEED / SETSPEED_HUD / LFA_ICON GRAY
 #define HYUNDAI_CLUSTER_ENGAGED 3U               // SETSPEED / SETSPEED_HUD WHITE
 #define HYUNDAI_CLUSTER_LFA_ACTIVE 2U            // LFA_ICON GREEN
+#define HYUNDAI_CLUSTER_ICON_GRAY 1U             // DISTANCE_CAR / DISTANCE_LEAD GRAY
+#define HYUNDAI_CLUSTER_ICON_WHITE 2U            // DISTANCE_CAR / DISTANCE_LEAD WHITE
 #define HYUNDAI_CLUSTER_LCA_GRAY 1U              // LCA_LEFT_ICON / LCA_RIGHT_ICON GRAY
 #define HYUNDAI_CLUSTER_LCA_GREEN 2U             // LCA_LEFT_ICON / LCA_RIGHT_ICON GREEN
 #define HYUNDAI_CLUSTER_HANDS_OFF 1U             // ALERTS_2 KEEP_HANDS_ON_STEERING_WHEEL
@@ -738,7 +743,14 @@ static bool hyundai_canfd_lca_icon_ok(uint8_t value, uint8_t camera, bool contro
                                ((value == HYUNDAI_CLUSTER_LCA_GRAY) || (value == HYUNDAI_CLUSTER_LCA_GREEN)));
 }
 
-static bool hyundai_canfd_cluster_copy_violation(const CANPacket_t *msg, bool main_on, bool controls) {
+// DISTANCE_CAR / DISTANCE_LEAD of a 0x161 copy, which the camera hides while its MAIN is off: shown in place of its 0 only
+static bool hyundai_canfd_cruise_icon_ok(uint8_t value, uint8_t camera, bool driver_main) {
+  return (value == camera) || (driver_main && (camera == 0U) &&
+                               ((value == HYUNDAI_CLUSTER_ICON_GRAY) || (value == HYUNDAI_CLUSTER_ICON_WHITE)));
+}
+
+// main_on, controls and driver_main: the state the copy is checked under
+static bool hyundai_canfd_cluster_copy_violation(const CANPacket_t *msg, bool main_on, bool controls, bool driver_main) {
   const uint8_t *cam = safety.hyundai_cluster_cam;
   bool violation = !safety.hyundai_cluster_cam_valid || safety.hyundai_cluster_cam_copied ||
                    hyundai_canfd_spas_expired(safety.hyundai_cluster_cam_ts, safety.hyundai_cluster_cam_tick,
@@ -748,11 +760,11 @@ static bool hyundai_canfd_cluster_copy_violation(const CANPacket_t *msg, bool ma
   // bits that stay the camera's, by byte: all but the checksum (bytes 0-1), the prompts checked below (ALERTS_2: byte 16 bits
   // 6-7 and byte 17 bits 0-2; ALERTS_5: byte 19 bits 0-4; SOUNDS_2: byte 20 bits 4-7; SOUNDS_4: byte 21 bits 4-6), LFA_ICON (byte 28 bits 0-2; bit 3,
   // 227, stays the camera's), LCA_LEFT_ICON (byte 28 bits 4-6), LCA_RIGHT_ICON (byte 29 bits 0-2), DISTANCE_LEAD (byte 23
-  // bits 0-4) and, with openpilot longitudinal only, SETSPEED_HUD (byte 22 bits 5-7), SETSPEED_SPEED (byte
+  // bits 0-4) and, with openpilot longitudinal only, DISTANCE_CAR (byte 23 bits 5-7), SETSPEED_HUD (byte 22 bits 5-7), SETSPEED_SPEED (byte
   // 25), DISTANCE and DISTANCE_SPACING (byte 24, constrained below) and SETSPEED (byte 26 bits 0-3)
   static const uint8_t keep_long[HYUNDAI_CLUSTER_LEN] = {
     0x00U, 0x00U, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU,
-    0x3FU, 0xF8U, 0xFFU, 0xE0U, 0x0FU, 0x8FU, 0x1FU, 0xE0U, 0x00U, 0x00U, 0xF0U, 0xFFU, 0x88U, 0xF8U, 0xFFU, 0xFFU,
+    0x3FU, 0xF8U, 0xFFU, 0xE0U, 0x0FU, 0x8FU, 0x1FU, 0x00U, 0x00U, 0x00U, 0xF0U, 0xFFU, 0x88U, 0xF8U, 0xFFU, 0xFFU,
   };
   static const uint8_t keep_stock_long[HYUNDAI_CLUSTER_LEN] = {
     0x00U, 0x00U, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU,
@@ -766,7 +778,10 @@ static bool hyundai_canfd_cluster_copy_violation(const CANPacket_t *msg, bool ma
   const uint8_t gap = msg->data[24];
   violation = violation || ((gap != cam[24]) && (gap != 0x13U) && (gap != 0x23U) && (gap != 0x33U));
   violation = violation || hyundai_canfd_cluster_prompts_violation(msg->data, cam, controls);
-  violation = violation || !hyundai_canfd_lead_code_ok(msg->data[23] & 0x1FU, cam[23] & 0x1FU);
+  const uint8_t lead = msg->data[23] & 0x1FU;
+  const uint8_t cam_lead = cam[23] & 0x1FU;
+  violation = violation || !(hyundai_canfd_lead_code_ok(lead, cam_lead) || hyundai_canfd_cruise_icon_ok(lead, cam_lead, driver_main));
+  violation = violation || !hyundai_canfd_cruise_icon_ok(msg->data[23] >> 5, cam[23] >> 5, driver_main);
   violation = violation || !hyundai_canfd_lca_icon_ok(msg->data[28] >> 4, cam[28] >> 4, controls);
   violation = violation || !hyundai_canfd_lca_icon_ok(msg->data[29] & 0xFU, cam[29] & 0xFU, controls);
   // stock longitudinal: only while controls are allowed (see the cluster copy above)
@@ -984,16 +999,18 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *msg) {
   // the cluster display copy (allowed on bus 0 with angle steering only)
   if (msg->addr == HYUNDAI_CLUSTER_ADDR) {
     const bool main_on = hyundai_canfd_main_on();
-    const bool now_ok = !hyundai_canfd_cluster_copy_violation(msg, main_on, safety.controls_allowed);
+    const bool now_ok = !hyundai_canfd_cluster_copy_violation(msg, main_on, safety.controls_allowed, safety.hyundai_driver_main);
     // a blocked frame's copy may show the state the last accepted copy was checked under (see the cluster copy above)
     const bool grace_ok = !now_ok && safety.hyundai_cluster_cam_blocked &&
                           !hyundai_canfd_cluster_copy_violation(msg, safety.hyundai_cluster_prev_main || main_on,
-                                                                safety.hyundai_cluster_prev_controls || safety.controls_allowed);
+                                                                safety.hyundai_cluster_prev_controls || safety.controls_allowed,
+                                                                safety.hyundai_cluster_prev_driver_main);
     if (now_ok || grace_ok) {
       safety.hyundai_cluster_cam_copied = true;
       safety.hyundai_cluster_copy_fresh = now_ok ? HYUNDAI_CLUSTER_UNBLOCK_FRAMES : 0U;
       safety.hyundai_cluster_prev_main = main_on;
       safety.hyundai_cluster_prev_controls = safety.controls_allowed;
+      safety.hyundai_cluster_prev_driver_main = safety.hyundai_driver_main;
     } else {
       tx = false;
     }
