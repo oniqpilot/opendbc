@@ -19,6 +19,7 @@ class LcaLoop(Loop):
     assert self.lib.set_safety_hooks(CarParams.SafetyModel.hyundaiCanfd, self.CP.safetyConfigs[-1].safetyParam) == 0
     self.lib.init_tests()
     self.CI.CC.lca_icon = on
+    self.CI.CC.lca_gray = (False, False)
     self.cluster_values = {}
     self.set_speed(10.)
     for _ in range(10):
@@ -52,7 +53,7 @@ class TestLcaIcon(unittest.TestCase):
     for blind in itertools.product((False, True), repeat=2):
       for engaged, steering in ((True, True), (True, False)):
         base = create_ccnc_copy(CAN, cam, engaged, True, 40, steering).dat
-        dat = create_ccnc_copy(CAN, cam, engaged, True, 40, steering, blindspots=blind).dat
+        dat = create_ccnc_copy(CAN, cam, engaged, True, 40, steering, lca_gray=blind).dat
         diff = int.from_bytes(base[2:], "little") ^ int.from_bytes(dat[2:], "little")
         self.assertEqual(0, diff & ~((7 << 212) | (7 << 216)))
         self.assertEqual(tuple(1 if b else 2 for b in blind), (_field(dat, LEFT), _field(dat, RIGHT)))
@@ -82,6 +83,17 @@ class TestLcaIcon(unittest.TestCase):
       # engaged but not steering for another reason than a stop: off
       self.assertEqual({(0, 0)}, set(loop.icons(40, enabled=True, long_active=True)[3:]))
       self.assertEqual([], loop.refused)
+
+  def test_gray_as_card_says(self):
+    self.assertEqual((True, True), Loop().CI.CC.lca_gray)  # until card has said anything
+    self.loop = loop = LcaLoop()
+    loop.drive()
+    for gray in ((True, False), (False, True), (True, True), (False, False)):
+      loop.CI.CC.lca_gray = gray
+      self.assertEqual({tuple(1 if g else 2 for g in gray)}, set(loop.icons(**STEER)))
+    loop.blindspot(1, 0)  # seen here before card hears of it from modeld
+    self.assertEqual({(1, 2)}, set(loop.icons(**STEER)))
+    self.assertEqual([], loop.refused)
 
   def test_off_through_a_stop(self):
     # as the LFA icon: the user asked for both marks to go together

@@ -97,6 +97,7 @@ class CarController(CarControllerBase):
     self.cluster_cars_ts = 0
     self.driver_watched = True  # openpilot's own driver monitoring runs: card clears it while it does not, and the car's own prompts show
     self.lca_icon = False  # the lane change icons in the CCNC_0x161 copy: card turns them on with the panda's opt-in
+    self.lca_gray = (True, True)  # left, right: card says where no lane change would start now
     self.brake_exit_frame = -BRAKE_EXIT_FRAMES - 1  # the last frame with CarState's brake_exit
     self.cruise_icon = CruiseIcon()  # the cruise icon in the CCNC_0x161 copy while the camera's MAIN is off
     self.cluster_copy_armed = False  # the last CCNC_0x161 copy went while the panda may allow controls: it may block the next
@@ -318,7 +319,9 @@ class CarController(CarControllerBase):
                                              gap_bars=hud_control.leadDistanceBars if op_long and (CS.camera_main or cruise_icon) and
                                              self.CP.carFingerprint == CAR.HYUNDAI_IONIQ_9 else None,
                                              lead_code=CS.lead_smooth.code, cruise_icon=cruise_icon,
-                                             blindspots=(CS.out.leftBlindspot, CS.out.rightBlindspot) if lca_icon else None)
+                                             # the blind-spot bit of this carState: sooner than the answer card passes on
+                                             lca_gray=(self.lca_gray[0] or CS.out.leftBlindspot,
+                                                       self.lca_gray[1] or CS.out.rightBlindspot) if lca_icon else None)
         can_sends.append(copy)
         self.cluster_copy_armed = may_block
 

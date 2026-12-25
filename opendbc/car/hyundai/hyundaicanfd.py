@@ -212,7 +212,7 @@ def create_ccnc_copy(CAN, cam_dat: bytes, engaged: bool, main_on: bool, set_spee
                      scc_display: bool = True, hide_hands_off: bool = False, hide_scc_hold: bool = False, hide_scc_refused: bool = False,
                      hide_lfa_cancel: bool = False, gap_bars: int | None = None,
                      lead_code: int | None = None, cruise_icon: tuple[int, int] | None = None,
-                     blindspots: tuple[bool, bool] | None = None) -> CanData:
+                     lca_gray: tuple[bool, bool] | None = None) -> CanData:
   """The camera's CCNC_0x161 (bus 2) to the cluster (bus 0) with openpilot's set speed, its color and the LFA icon.
 
   The ccNC cluster draws them from this frame, which the camera fills from its own SCC and LFA: under openpilot
@@ -228,9 +228,8 @@ def create_ccnc_copy(CAN, cam_dat: bytes, engaged: bool, main_on: bool, set_spee
       on); else the camera's;
     - cruise_icon (own car, car ahead; CruiseIcon, None: the camera's): the cruise icon after a SET / RES press with the camera's
       MAIN off, where the camera hides both, in place of its 0 only. The panda allows it only while that press's controls last;
-    - blindspots (left, right; None: the camera's icons): the lane change icons, as carrotpilot draws them: green, gray on
-      the side whose blind spot is occupied; the camera's while it sets the bit above the icon. They say that this mode
-      changes lanes, not that the lane is free now. The panda allows them only with its opt-in (ALTERNATIVE_EXPERIENCE.HYUNDAI_CANFD_LCA_ICON).
+    - lca_gray (left, right; None: the camera's icons): the lane change icons: gray where a lane change would not start now,
+      else green; the camera's while it sets the bit above the icon. The panda allows them only with its opt-in (ALTERNATIVE_EXPERIENCE.HYUNDAI_CANFD_LCA_ICON).
   """
   dat = bytearray(cam_dat)
   # Carrotpilot writes leadDistanceBars directly. The existing three personality levels use spacing style 3. With MAIN off the
@@ -256,10 +255,10 @@ def create_ccnc_copy(CAN, cam_dat: bytes, engaged: bool, main_on: bool, set_spee
     for field, value in zip((CLUSTER_DISTANCE_CAR, CLUSTER_DISTANCE_LEAD), cruise_icon, strict=True):
       if _field(cam_dat, field) == 0:
         _set_field(dat, field, value)
-  if blindspots is not None:
-    for icon, occupied in zip(CLUSTER_LCA_ICONS, blindspots, strict=True):
+  if lca_gray is not None:
+    for icon, gray in zip(CLUSTER_LCA_ICONS, lca_gray, strict=True):
       if _field(dat, (icon[0] + 3, 1)) == 0:  # the DBC's field is 4 bits wide: no 9 or 10
-        _set_field(dat, icon, CLUSTER_LCA_GRAY if occupied else CLUSTER_LCA_GREEN)
+        _set_field(dat, icon, CLUSTER_LCA_GRAY if gray else CLUSTER_LCA_GREEN)
   hide_cluster_prompts(dat, hide_hands_off, hide_scc_hold, hide_scc_refused, hide_lfa_cancel)
   dat[0:2] = hkg_can_fd_checksum(0x161, None, dat).to_bytes(2, "little")
   return CanData(0x161, bytes(dat), CAN.ECAN)
