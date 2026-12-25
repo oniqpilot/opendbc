@@ -24,6 +24,7 @@ class BundleLoop(LossyLoop, CarsLoop):
   def rx(self, dt=10_000_000, cam_delay=None):
     if self.cs is None and self.on:  # before the first frame, as card
       self.CI.CS.standstill_engage.enabled = self.CI.CS.lead_smooth.enabled = self.CI.CC.lca_icon = True
+      self.CI.CC.lca_gray = (False, False)  # card says that both sides may be green
     if self.bench.pt.counters.get(0x1CF) == 15:
       self.bench.pt.counters[0x1CF] = 0  # the car's button counter runs 0-14
     return super().rx(dt, cam_delay)
