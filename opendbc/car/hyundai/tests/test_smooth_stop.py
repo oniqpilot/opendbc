@@ -88,6 +88,84 @@ class TestShaper(unittest.TestCase):
     self.assertEqual(s.update(True, False, 0.1, held, 0.0, 0.0, 0.0, True, False, pitch=0.08), (False, 0.1))
     self.assertEqual(s.uphill_request, 0.0)
 
+  def uphill_stop(self, pitch):
+    """One stop from 0.3 m/s against the simple car; pitch a value or a function of the frame. (StopReq, request) rows."""
+    s, car = SmoothStop(), Car(v=0.30, a=-0.25)
+    stock, last, rows = -0.25, -0.25, []
+    for i in range(150):
+      stock = max(STOP_ACCEL, stock - STOCK_RATE * ss.DT)
+      p = pitch(i) if callable(pitch) else pitch
+      row = s.update(True, True, stock, last, car.v, car.v, car.a, car.v <= 0.104, False, pitch=p)
+      rows.append(row)
+      last = row[1]
+      car.step(last)
+    return rows, s
+
+  @staticmethod
+  def handoff(rows):
+    return next(i for i, (stop_req, _) in enumerate(rows) if stop_req)
+
+  def test_uphill_share_grows_with_the_grade(self):
+    for grade, share in ((0.029, 0.0), (0.03, 0.0), (0.045, 0.5), (0.06, 1.0), (0.08, 1.0)):
+      with self.subTest(grade=grade):
+        _, s = self.uphill_stop(math.atan(grade))
+        self.assertAlmostEqual(s.uphill_weight, share, delta=0.01)
+
+  def test_uphill_has_no_edge_at_its_threshold(self):
+    flat, _ = self.uphill_stop(0.0)
+    for grade in (0.0299, 0.0301):
+      rows, _ = self.uphill_stop(math.atan(grade))
+      self.assertLessEqual(abs(self.handoff(rows) - self.handoff(flat)), 1)  # one frame at most
+      for (_, a), (_, b) in zip(rows, flat, strict=True):
+        self.assertAlmostEqual(a, b, delta=1.5 * ss.HOLD_JERK * ss.DT)
+
+  def test_steeper_never_brakes_less_or_hands_over_later(self):
+    runs = [self.uphill_stop(math.atan(g / 1000))[0] for g in range(28, 65, 2)]
+    edges = [self.handoff(r) for r in runs]
+    self.assertEqual(edges, sorted(edges, reverse=True))
+    self.assertLess(edges[-1], edges[0])
+    for i in range(edges[-1]):  # all still gliding
+      for gentle, steep in zip(runs, runs[1:], strict=False):
+        self.assertLessEqual(steep[i][1], gentle[i][1] + 1e-9)
+
+  def test_full_grade_hands_over_with_the_whole_request(self):
+    for grade in (0.06, 0.08):
+      with self.subTest(grade=grade):
+        s, last = SmoothStop(), -0.20
+        for i in range(60):
+          _, last = s.update(True, True, -0.22 - i * 0.02, last, 0.3, 0.3, -0.15, False, False, pitch=math.atan(grade))
+        whole = -(ss.END_DECEL + 9.81 * math.sin(math.atan(grade)))
+        self.assertAlmostEqual(last, whole, delta=0.01)
+        self.assertTrue(s.update(True, True, -1.5, last, 0.10, 0.10, -0.15, False, False, pitch=math.atan(grade))[0])
+
+  def test_flickering_pitch_takes_no_braking_away(self):
+    top = math.atan(0.045)
+    steady, _ = self.uphill_stop(top)
+    for low in (math.atan(0.028), math.atan(0.035), math.nan, 0.0):
+      with self.subTest(low=low):
+        rows, s = self.uphill_stop(lambda i, low=low: top if i % 2 == 0 else low)
+        self.assertAlmostEqual(s.uphill_weight, 0.5, delta=0.01)
+        edge = self.handoff(rows)
+        self.assertLessEqual(abs(edge - self.handoff(steady)), 2)
+        # The request never eases by more than the glide itself may, and never by a step.
+        for (_, before), (_, after) in zip(rows, rows[1:], strict=False):
+          self.assertLessEqual(after - before, 0.055)
+          self.assertLessEqual(before - after, ss.HOLD_JERK * ss.DT + 1e-9)
+
+  def test_partial_uphill_hold_then_firms_up(self):
+    rows, _ = self.uphill_stop(math.atan(0.045))
+    edge, delay = self.handoff(rows), round(ss.HOLD_DELAY / ss.DT)
+    whole = -(ss.END_DECEL + 9.81 * math.sin(math.atan(0.045)))
+    self.assertGreater(rows[edge + delay - 2][1], whole + 0.05)  # its share only while the car settles
+    self.assertLess(rows[edge + delay + 40][1], whole)  # then the firm hold, whatever the share
+
+  def test_uphill_state_does_not_reach_the_next_stop(self):
+    s = SmoothStop()
+    s.update(True, True, -0.3, -0.25, 0.3, 0.3, -0.2, False, False, pitch=0.08)
+    self.assertEqual(s.uphill_weight, 1.0)
+    s.update(True, False, 0.1, -0.25, 0.3, 0.3, 0.0, False, False, pitch=0.08)
+    self.assertEqual((s.uphill_weight, s.level), (0.0, 0.0))
+
   def test_unusable_pitch_keeps_flat_handoff(self):
     for pitch in (-0.08, 0.02, math.nan, math.inf, 0.8):
       with self.subTest(pitch=pitch):
@@ -428,6 +506,12 @@ class TestController(unittest.TestCase):
     uphill_edge = next((i, a) for i, d in uphill for stop, a in [decode_scc(d)] if stop)
     self.assertLess(uphill_edge[0], flat_edge[0])
     self.assertLess(uphill_edge[1], flat_edge[1])
+    partial, _ = self.run_stop(enabled=True, pitch=math.atan(0.045))  # half the share: in between
+    partial_edge = next((i, a) for i, d in partial for stop, a in [decode_scc(d)] if stop)
+    self.assertLess(partial_edge[1], flat_edge[1])
+    self.assertLess(uphill_edge[1], partial_edge[1])
+    self.assertLessEqual(uphill_edge[0], partial_edge[0])
+    self.assertLessEqual(partial_edge[0], flat_edge[0])
 
   def test_fcw_on_the_hud_ends_the_glide_on_the_wire(self):
     frames, loop = self.run_stop(enabled=True, fcw_at=80)
