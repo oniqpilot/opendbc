@@ -640,6 +640,25 @@ class TestStandstillEngage(unittest.TestCase):
     b.brake = 1
     yield "after a brake press", b.step(20), False
 
+  def test_cruise_icon_with_the_lead_smoothing(self):
+    # the car's own setup: both opt-ins on. The same rule, and the smoothing takes no value of its own without 0x162 frames
+    plain = self.bench
+    smooth = ALTERNATIVE_EXPERIENCE.HYUNDAI_CANFD_LEAD_SMOOTH
+    self.bench = lambda: Bench(PARAM | HyundaiSafetyFlags.CANFD_CLUSTER_CARS, STANDSTILL | smooth).step(20)
+    try:
+      self.test_cruise_icon_every_value()
+    finally:
+      self.bench = plain
+
+  def test_cruise_icon_beside_the_cameras_other_field(self):
+    b = self.engaged()
+    cam, _ = self.camera_cluster(b, 1, {"DISTANCE_LEAD": 2})
+    self.assertFalse(self.icon(b, cam, car=2, lead=1))
+    self.assertTrue(self.icon(b, cam, car=2))
+    cam, _ = self.camera_cluster(b, 2, {"DISTANCE_CAR": 1})
+    self.assertFalse(self.icon(b, cam, car=2, lead=2))
+    self.assertTrue(self.icon(b, cam, lead=2))
+
   def test_cruise_icon_every_value(self):
     seen = {True: 0, False: 0}
     for name, b, shows in self.icon_states():

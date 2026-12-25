@@ -639,7 +639,8 @@ static bool hyundai_canfd_cluster_prompts_violation(const uint8_t *dat, const ui
 // 0x161 carries the same lead (DISTANCE_LEAD, the camera's LEAD code) beside the gap: its copy may show the camera's own or
 // the one 0x162 shows now or showed a frame ago: openpilot builds the copy from the frames it has read so far, and a refused
 // copy would cost the cluster the whole frame. So this one icon can follow a near lead or a fault in 0x162 one 0x162 frame
-// (normally 50 ms) late; the car ahead itself is in 0x162. A warning in the copied 0x161 allows only the camera's own.
+// (normally 50 ms) late; the car ahead itself is in 0x162. A warning in the copied 0x161 allows only the camera's own
+// (and the cruise icon's 1 or 2 over its 0).
 #define HYUNDAI_LEAD_SHOW_US 500000U
 #define HYUNDAI_LEAD_HOLD_US 1000000U
 #define HYUNDAI_LEAD_NEAR_DM 150U       // 15 m
