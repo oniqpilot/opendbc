@@ -4,6 +4,7 @@ The camera asks for hands in red (ALERTS_2 2 with SOUNDS_2 3, both hidden while 
 chime sound on alone, up to 26 s, whatever the hands do. It is silenced only in an unbroken run of such frames straight after the red
 one, each with no other warning, and only while the wheel's own touch sensor (0x2AF) reads a hand, or while openpilot's driver
 monitoring, on and allowed by the panda's opt-in, sees the driver look ahead (card). Else it sounds, and the screen says why.
+A lane departure in between (an orange line, the double chime) sounds, but does not end the run.
 The panda has the same rules with wider windows (hyundai_canfd.h) and sees every frame first, so it takes every copy sent here: a refused
 one would cost the cluster a frame. Pure logic, no CAN: nothing here is ever sent to the car.
 """
@@ -20,6 +21,8 @@ TOUCH_STATES = (1, 2, 3, 4)  # HOD_Dir_Status: touch or grip, soft or strong
 
 ALONE = ("ALERTS_1", "ALERTS_3", "ALERTS_4", "SOUNDS_1", "SOUNDS_3", "FCA_ICON", "FCA_ALT_ICON", "FCA_IMAGE", "BCA_LEFT", "BCA_RIGHT",
          "LCA_LEFT_ARROW", "LCA_RIGHT_ARROW")  # 0 beside the chime; ALERTS_5 may be 5 (the SCC hold prompt), SOUNDS_4 2 (the double chime)
+LANE_DEPARTURE = 4  # LANELINE_LEFT / RIGHT: orange
+CARS_MAX_AGE_NS = 200 * MS  # of the newest CCNC_0x162 (50 ms) beside a 0x161
 
 
 def touch_frame_ok(dat: bytes) -> bool:
@@ -64,20 +67,22 @@ class HandsChime:
     self.touch = WheelTouch()
     self.frames = 0  # bare chimes in a row straight after the red prompt, the camera's newest frame the last of them; 0: it is none
     self._red = False  # the newest frame is that prompt, or one of them
+    self._lane = False  # and shows a lane departure, whose chime (seen: SOUNDS_4 2, never SOUNDS_2 3) would come with it
     self._counter = 0
     self._t = 0
 
-  def update(self, cam: dict[str, list[float]], times: list[int], fault: bool) -> None:
-    """The camera's CCNC_0x161 frames since the last update (signal lists, receive times). fault: the newest CCNC_0x162 is missing,
-    shakes the wheel or reports one"""
+  def update(self, cam: dict[str, list[float]], times: list[int], fault: bool, cars_t: int) -> None:
+    """The camera's CCNC_0x161 frames since the last update (signal lists, receive times). fault: the newest CCNC_0x162, received at
+    cars_t, is missing, shakes the wheel or reports one"""
     for i, t in enumerate(times):
       counter = int(cam["COUNTER"][i])
       follows = counter == (self._counter + 1) % 256 and t - self._t < MAX_GAP_NS
       alone = cam["SOUNDS_2"][i] == 3 and cam["ALERTS_5"][i] in (0, 5) and cam["SOUNDS_4"][i] in (0, 2) and \
-        not any(cam[name][i] for name in ALONE) and not fault
+        not any(cam[name][i] for name in ALONE) and not fault and t - cars_t < CARS_MAX_AGE_NS
       bare = alone and follows and self._red and cam["ALERTS_2"][i] == 0
       self.frames = self.frames + 1 if bare else 0
       self._red = bare or (alone and cam["ALERTS_2"][i] == 2)
+      self._lane = cam["SOUNDS_4"][i] != 0 or LANE_DEPARTURE in (cam["LANELINE_LEFT"][i], cam["LANELINE_RIGHT"][i])
       self._counter, self._t = counter, t
 
   def sounds(self, now: int) -> bool:
@@ -86,7 +91,7 @@ class HandsChime:
 
   def hidden(self, attentive: bool) -> bool:
     """May the copy of the camera's newest frame silence it. attentive: openpilot's driver monitoring vouches for the driver"""
-    return 0 < self.frames <= TAIL_FRAMES and self.vouched(attentive)
+    return 0 < self.frames <= TAIL_FRAMES and not self._lane and self.vouched(attentive)
 
   def vouched(self, attentive: bool) -> bool:
     return attentive or self.touch.held(self._t)

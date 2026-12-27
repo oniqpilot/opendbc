@@ -513,8 +513,8 @@ static bool hyundai_canfd_spas_request_violation(const CANPacket_t *msg) {
 //   - SOUNDS_2 3 with ALERTS_2 0: the camera takes its red prompt down and lets that prompt's chime sound on without a text (up to
 //     26 s seen, whatever the hands do). Only in an unbroken run of such frames straight after a red one, at most
 //     HYUNDAI_CHIME_TAIL_FRAMES long, each with no other alert, sound or collision icon, so a warning ends the run at its first
-//     frame. And only while the wheel's own touch sensor reads a hand (hyundai_canfd_hand_rx), which the panda sees for itself, or
-//     with the opt-in hyundai_canfd_watched_chime: openpilot's driver monitoring is on and openpilot alone answers for the driver
+//     frame. A lane departure (an orange line, SOUNDS_4) keeps the camera's sound and the run goes on after it. And only while the
+//     wheel's own touch sensor reads a hand (hyundai_canfd_hand_rx), which the panda sees for itself, or with the opt-in hyundai_canfd_watched_chime: openpilot's driver monitoring is on and openpilot alone answers for the driver
 //     looking ahead, the panda cannot see that.
 // Collision warnings (ALERTS_1, FCA / BCA / LCA), every other ALERTS_2 value (take control immediately, ...), SOUNDS_1 and
 // SOUNDS_3 are always the camera's, SOUNDS_2 but for the red hands-off chime, with its text and after it, and the beep above.
@@ -546,6 +546,7 @@ static bool hyundai_canfd_spas_request_violation(const CANPacket_t *msg) {
 #define HYUNDAI_CLUSTER_LFA_CANCEL_BEEP 6U       // SOUNDS_2 FAST BEEP
 #define HYUNDAI_CLUSTER_HANDS_OFF_CHIME 2U       // SOUNDS_4 DOUBLE CHIME
 #define HYUNDAI_CLUSTER_RED_CHIME 3U             // SOUNDS_2 of the red prompt
+#define HYUNDAI_CLUSTER_LANE_DEPARTURE 4U        // LANELINE_LEFT / LANELINE_RIGHT orange
 #define HYUNDAI_CHIME_TAIL_FRAMES 600U           // camera frames (30 s) that chime may be silenced for after the text is gone
 #define HYUNDAI_CHIME_MAX_GAP_US 200000U         // between camera frames, for the run not to end
 #define HYUNDAI_CLUSTER_SCC_REFUSED_PROMPT 4U    // ALERTS_5 SMART_CRUISE_CONTROL_CONDITIONS_NOT_MET
@@ -639,10 +640,13 @@ static void hyundai_canfd_chime_tail(bool gap) {
                            ((alerts_5 == 0U) || (alerts_5 == HYUNDAI_CLUSTER_SCC_HOLD_PROMPT)) &&
                            (hyundai_canfd_cluster_field(cam, 160U, 0xFU) == 0U) && (hyundai_canfd_cluster_field(cam, 168U, 0xFU) == 0U) &&
                            ((sounds_4 == 0U) || (sounds_4 == HYUNDAI_CLUSTER_HANDS_OFF_CHIME)) && hyundai_canfd_cluster_collision_clear(cam);
-  safety.hyundai_chime_tail = chime_alone && !gap && (alerts_2 == 0U) && (safety.hyundai_chime_frames > 0U);
+  const bool lane_departure = (sounds_4 != 0U) || (hyundai_canfd_cluster_field(cam, 80U, 0xFU) == HYUNDAI_CLUSTER_LANE_DEPARTURE) ||
+                              (hyundai_canfd_cluster_field(cam, 90U, 0xFU) == HYUNDAI_CLUSTER_LANE_DEPARTURE);
+  const bool tail = chime_alone && !gap && (alerts_2 == 0U) && (safety.hyundai_chime_frames > 0U);
+  safety.hyundai_chime_tail = tail && !lane_departure;
   if (chime_alone && (alerts_2 == HYUNDAI_CLUSTER_HANDS_OFF_RED)) {
     safety.hyundai_chime_frames = HYUNDAI_CHIME_TAIL_FRAMES;
-  } else if (safety.hyundai_chime_tail) {
+  } else if (tail) {
     safety.hyundai_chime_frames--;
   } else {
     safety.hyundai_chime_frames = 0U;

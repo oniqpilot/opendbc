@@ -4,7 +4,7 @@ import random
 import unittest
 
 from opendbc.car.can_definitions import CanData
-from opendbc.car.hyundai.hands_chime import MAX_GAP_NS, MS, TAIL_FRAMES, TOUCH_FRAMES, TOUCH_HOLD_FRAMES, HandsChime, WheelTouch
+from opendbc.car.hyundai.hands_chime import CARS_MAX_AGE_NS, MAX_GAP_NS, MS, TAIL_FRAMES, TOUCH_FRAMES, TOUCH_HOLD_FRAMES, HandsChime, WheelTouch
 from opendbc.car.hyundai.hyundaicanfd import CLUSTER_SOUNDS_2, _field
 from opendbc.car.hyundai.tests import test_hyundai_ioniq9_controller as controller
 from opendbc.car.hyundai.tests.test_hyundai_ioniq9 import CAM, E
@@ -185,6 +185,13 @@ class TestHandsChimePort(ChimeTest):
           self.assertEqual({name: value if name == field else 0 for name in kept}, kept)
         self.assertEqual({3}, set(self.run_frames(CHIME, 5)))  # from there on it is that warning's
         self.run_frames(QUIET, 3)
+    # a lane departure: its frames sound, the chime after it is the hands chime again
+    for sign in ({"LANELINE_LEFT": 4}, {"LANELINE_RIGHT": 4}, {"SOUNDS_4": 2}):
+      self.start(1)
+      self.red(5)
+      self.assertEqual({0}, set(self.run_frames(CHIME, 5)))
+      self.assertEqual({3}, set(self.run_frames(CHIME | sign, 6)))
+      self.assertEqual({0}, set(self.run_frames(CHIME, 5)))
     # a fault or a shaking wheel in the other cluster frame
     for cars in ({"FAULT_LFA": 1}, {"VIBRATE": 1}, None):
       self.start(1, cars=cars and {})
@@ -278,11 +285,12 @@ class TestRules(unittest.TestCase):
     for a2, s2, *more in frames:
       self.n, self.t = (self.n + 1) % 256, self.t + dt
       values = {"ALERTS_2": a2, "SOUNDS_2": s2, "COUNTER": self.n, **(more[0] if more else {})}
-      chime.update({name: [values.get(name, 0)] for name in self.NAMES}, [self.t], False)
+      chime.update({name: [values.get(name, 0)] for name in self.NAMES}, [self.t], False, self.t)
     return chime.hidden(True), chime.sounds(self.t)
 
   NAMES = [f"ALERTS_{i}" for i in range(1, 6)] + [f"SOUNDS_{i}" for i in range(1, 5)] + \
-    ["COUNTER", "FCA_ICON", "FCA_ALT_ICON", "FCA_IMAGE", "BCA_LEFT", "BCA_RIGHT", "LCA_LEFT_ARROW", "LCA_RIGHT_ARROW"]
+    ["COUNTER", "FCA_ICON", "FCA_ALT_ICON", "FCA_IMAGE", "BCA_LEFT", "BCA_RIGHT", "LCA_LEFT_ARROW", "LCA_RIGHT_ARROW", "LANELINE_LEFT",
+     "LANELINE_RIGHT"]
 
   def setUp(self):
     self.n, self.t = 250, 10 ** 12
@@ -290,7 +298,7 @@ class TestRules(unittest.TestCase):
   def test_run(self):
     for case, want in ((((2, 3), (0, 3)), True), (((0, 3),), False), (((2, 3), (0, 0), (0, 3)), False), (((2, 0), (0, 3)), False),
                        (((1, 3), (0, 3)), False), (((2, 3), (1, 3), (0, 3)), False), (((2, 3), (0, 3)) * 5, True), (((2, 3),), False),
-                       (((2, 3, {"ALERTS_3": 1}), (0, 3)), False), (((2, 3), (0, 3, {"SOUNDS_4": 2, "ALERTS_5": 5})), True)):
+                       (((2, 3, {"ALERTS_3": 1}), (0, 3)), False), (((2, 3), (0, 3, {"ALERTS_5": 5})), True)):
       self.assertEqual((want, want), self.frames(HandsChime(), *case), case)
 
   def test_gaps(self):
@@ -311,15 +319,33 @@ class TestRules(unittest.TestCase):
       chime = HandsChime()
       self.frames(chime, (2, 3))
       cam = {name: [0, 0, 0] for name in self.NAMES} | {"SOUNDS_2": [3, between, 3], "COUNTER": [252, 253, 254]}
-      chime.update(cam, [self.t + i * 50 * MS for i in (1, 2, 3)], False)
+      chime.update(cam, [self.t + i * 50 * MS for i in (1, 2, 3)], False, self.t)
       self.assertEqual(want, chime.hidden(True))
       self.assertEqual(3 if want else 0, chime.frames)
 
   def test_a_fault_ends_it(self):
     chime = HandsChime()
     self.frames(chime, (2, 3), (0, 3))
-    chime.update({name: [0] for name in self.NAMES} | {"SOUNDS_2": [3], "COUNTER": [253]}, [self.t + 50 * MS], True)
+    chime.update({name: [0] for name in self.NAMES} | {"SOUNDS_2": [3], "COUNTER": [253]}, [self.t + 50 * MS], True, self.t)
     self.assertEqual((False, False), (chime.hidden(True), chime.sounds(self.t)))
+
+  def test_a_missing_other_frame_ends_it(self):
+    # CCNC_0x162 carries the wheel shake and the faults: when it stops coming, its last word no longer counts
+    for age, want in ((CARS_MAX_AGE_NS - 1, True), (CARS_MAX_AGE_NS, False)):
+      chime = HandsChime()
+      self.frames(chime, (2, 3), (0, 3))
+      self.n, self.t = (self.n + 1) % 256, self.t + 50 * MS
+      chime.update({name: [0] for name in self.NAMES} | {"SOUNDS_2": [3], "COUNTER": [self.n]}, [self.t], False, self.t - age)
+      self.assertEqual((want, want), (chime.hidden(True), chime.sounds(self.t)))
+
+  def test_a_lane_departure_sounds_and_the_run_goes_on(self):
+    for sign in ({"LANELINE_LEFT": 4}, {"LANELINE_RIGHT": 4}, {"SOUNDS_4": 2}):
+      chime = HandsChime()
+      self.assertEqual((False, True), self.frames(chime, (2, 3), (0, 3), (0, 3, sign)), sign)
+      self.assertEqual((True, True), self.frames(chime, (0, 3)), sign)
+      self.assertEqual((True, True), self.frames(HandsChime(), (2, 3, sign), (0, 3)), sign)  # beside the red text, as before
+    for line in (1, 2, 6):  # hidden, white, green
+      self.assertEqual((True, True), self.frames(HandsChime(), (2, 3), (0, 3, {"LANELINE_LEFT": line, "LANELINE_RIGHT": line})))
 
   def test_touch(self):
     t = 10 ** 12

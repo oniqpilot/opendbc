@@ -27,6 +27,7 @@ HAND_GAP_US = 300_000
 
 A1, A2, A3, A4, A5 = (128, 6), (134, 5), (139, 5), (144, 8), (152, 5)
 S1, S2, S3, S4 = (160, 4), (164, 4), (168, 4), (172, 3)
+LEFT, RIGHT = (80, 4), (90, 4)  # LANELINE_LEFT, LANELINE_RIGHT
 COLLISION = tuple((start, 3) for start in (24, 27, 42, 51, 54, 57, 60))
 RED = {A2: 2, S2: 3}
 TAIL = {S2: 3}
@@ -158,11 +159,35 @@ class TestHandsChime(unittest.TestCase):
           self.camera(TAIL)
           self.assertFalse(self.copy(), (field, value, where))
 
-  def test_the_double_chime_beside_it(self):
-    self.tail({S4: 2})
-    self.assertTrue(self.copy(fields={S4: 0}))
+  def test_a_lane_departure_beside_it(self):
+    # an orange line or the double chime: that frame's sound stays, whatever the copy does with the rest, and the run goes on
+    for sign in ({LEFT: 4}, {RIGHT: 4}, {S4: 2}, {LEFT: 4, RIGHT: 4, S4: 2}):
+      self.start()
+      self.tail(sign)
+      self.assertFalse(self.copy(), sign)
+      self.assertFalse(self.copy(fields={S4: 0}), sign)
+      self.assertTrue(self.untouched())
+      self.camera(TAIL)
+      self.assertTrue(self.copy(), sign)
+      self.start()  # beside the red text, as before
+      self.sensor(n=HAND_FRAMES)
+      self.camera(RED | sign)
+      self.camera(TAIL)
+      self.assertTrue(self.copy(), sign)
+    for field in (LEFT, RIGHT):
+      for value in set(range(16)) - {4}:
+        self.start()
+        self.tail({field: value})
+        self.assertTrue(self.copy(), (field, value))
+
+  def test_a_lane_departure_counts_towards_the_limit(self):
+    self.start(alt=WATCHED)
+    self.camera(RED)
+    for i in range(TAIL_FRAMES):
+      self.camera(TAIL | ({LEFT: 4} if i % 2 else {}))
+      self.assertEqual(i % 2 == 0, self.copy())
     self.camera(TAIL)
-    self.assertTrue(self.copy())
+    self.assertFalse(self.copy())
 
   def test_the_scc_hold_prompt_beside_it(self):
     # it ends nothing, but the chime goes only in a frame where that prompt goes too: with openpilot longitudinal

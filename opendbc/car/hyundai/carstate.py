@@ -322,7 +322,8 @@ class CarState(CarStateBase):
                                       touch_state.timestamps[-1] if touch_state.timestamps else 0)
         cam = cp_cam.vl_all["CCNC_0x161"]
         new = len(cam["COUNTER"])
-        self.hands_chime.update(cam, list(cluster_state.timestamps)[-new:] if new else [], cluster_cars_fault(self.cluster_cars_dat))
+        self.hands_chime.update(cam, list(cluster_state.timestamps)[-new:] if new else [], cluster_cars_fault(self.cluster_cars_dat),
+                                self.cluster_cars_ts)
     if self.CP.flags & HyundaiFlags.ANGLE_CONTROL and self.CP.openpilotLongitudinalControl:
       lfahda_state = cp_cam.message_states[0x1E0]
       self.lfahda_dat = lfahda_state.dat
