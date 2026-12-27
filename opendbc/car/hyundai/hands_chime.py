@@ -4,7 +4,8 @@ The camera asks for hands in red (ALERTS_2 2 with SOUNDS_2 3, both hidden while 
 chime sound on alone, up to 26 s, whatever the hands do. It is silenced only in an unbroken run of such frames straight after the red
 one, each with no other warning, and only while the wheel's own touch sensor (0x2AF) reads a hand, or while openpilot's driver
 monitoring, on and allowed by the panda's opt-in, sees the driver look ahead (card). Else it sounds, and the screen says why.
-A lane departure in between (an orange line, the double chime) sounds, but does not end the run.
+In a lane departure in between (an orange line, SOUNDS_4 2) the chime sounds on, and the run does not end, unless CCNC_0x162 shakes the
+wheel: then it does. The double chime itself, SOUNDS_4 2, is hidden by an older rule of its own (hyundaicanfd.py), here as anywhere.
 The panda has the same rules with wider windows (hyundai_canfd.h) and sees every frame first, so it takes every copy sent here: a refused
 one would cost the cluster a frame. Pure logic, no CAN: nothing here is ever sent to the car.
 """

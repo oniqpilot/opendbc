@@ -513,9 +513,10 @@ static bool hyundai_canfd_spas_request_violation(const CANPacket_t *msg) {
 //   - SOUNDS_2 3 with ALERTS_2 0: the camera takes its red prompt down and lets that prompt's chime sound on without a text (up to
 //     26 s seen, whatever the hands do). Only in an unbroken run of such frames straight after a red one, at most
 //     HYUNDAI_CHIME_TAIL_FRAMES long, each with no other alert, sound or collision icon, so a warning ends the run at its first
-//     frame. A lane departure (an orange line, SOUNDS_4) keeps the camera's sound and the run goes on after it. And only while the
-//     wheel's own touch sensor reads a hand (hyundai_canfd_hand_rx), which the panda sees for itself, or with the opt-in hyundai_canfd_watched_chime: openpilot's driver monitoring is on and openpilot alone answers for the driver
-//     looking ahead, the panda cannot see that.
+//     frame. In a frame with a lane departure (an orange line, SOUNDS_4) SOUNDS_2 stays the camera's, and the run goes on after
+//     it; SOUNDS_4 2 itself goes by its own rule above and may be hidden there. And only while the wheel's own touch sensor
+//     reads a hand (hyundai_canfd_hand_rx), which the panda sees for itself, or with the opt-in hyundai_canfd_watched_chime:
+//     openpilot's driver monitoring is on and openpilot alone answers for the driver looking ahead, the panda cannot see that.
 // Collision warnings (ALERTS_1, FCA / BCA / LCA), every other ALERTS_2 value (take control immediately, ...), SOUNDS_1 and
 // SOUNDS_3 are always the camera's, SOUNDS_2 but for the red hands-off chime, with its text and after it, and the beep above.
 // Every other bit is the camera's latest frame, which must be valid (32 bytes, checksum), recent and not yet copied, so a
