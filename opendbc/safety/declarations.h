@@ -381,6 +381,16 @@ typedef struct {
   bool hyundai_cluster_prev_driver_main;   // hyundai_driver_main then
   uint32_t hyundai_cluster_cam_ts;         // safety_ts of the camera's latest 0x161
   uint32_t hyundai_cluster_cam_tick;       // safety_mode_cnt then (the microsecond timer wraps)
+  uint16_t hyundai_chime_frames;           // camera frames its bare hands-off chime may still be silenced for, after its red prompt
+  bool hyundai_chime_tail;                 // the camera's latest frame is one of them
+  // the wheel's own touch sensor (0x2AF on bus 0, see hyundai_canfd.h)
+  bool hyundai_hand_started;               // the last frame was valid, so the counter and times below mean something
+  bool hyundai_hand;                       // it reads a hand
+  uint8_t hyundai_hand_run;                // valid frames in a row with a hand, capped
+  uint8_t hyundai_hand_off;                // and since the last one with a hand, capped
+  uint8_t hyundai_hand_counter;            // counter of the last valid frame
+  uint32_t hyundai_hand_ts;                // safety_ts and safety_mode_cnt then
+  uint32_t hyundai_hand_tick;
 
   uint8_t hyundai_cluster_cars_expected[HYUNDAI_CLUSTER_LEN];
   bool hyundai_cluster_cars_pending;
@@ -454,6 +464,7 @@ typedef struct {
   bool hyundai_canfd_cluster_cars;    // RX-paced CCNC_0x162 glyph conversion
   bool hyundai_canfd_lead_smooth;     // a lead that comes or goes for a moment does not blink on the cluster
   bool hyundai_canfd_lca_icon;        // openpilot's cluster copy may set the lane change icons
+  bool hyundai_canfd_watched_chime;   // the bare hands-off chime may go without a hand on the wheel: openpilot watches the driver
   bool hyundai_canfd_cluster_copy;    // openpilot's CCNC_0x161 display copy, angle steering
 
   bool nissan_alt_eps;

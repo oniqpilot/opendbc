@@ -5,7 +5,8 @@ import math
 from opendbc.can import CANDefine, CANParser
 from opendbc.car import Bus, create_button_events, structs
 from opendbc.car.common.conversions import Conversions as CV
-from opendbc.car.hyundai.hyundaicanfd import CanBus, cluster_warning
+from opendbc.car.hyundai.hands_chime import HandsChime
+from opendbc.car.hyundai.hyundaicanfd import CanBus, cluster_cars_fault, cluster_warning
 from opendbc.car.hyundai.lead_smooth import LeadSmooth
 from opendbc.car.hyundai.standstill_engage import StandstillEngage
 from opendbc.car.hyundai.values import HyundaiFlags, CAR, DBC, Buttons, CarControllerParams
@@ -84,6 +85,7 @@ class CarState(CarStateBase):
     self.brake_last = False
     self.cluster_cars_dat = b""
     self.cluster_cars_ts = 0
+    self.hands_chime = HandsChime()  # Ioniq 9: when the display copy may silence the camera's bare hands-off chime
     self.lfahda_dat = b""  # openpilot longitudinal: the camera's latest LFAHDA_CLUSTER (0x1E0), which the panda keeps from the car
     self.lfahda_ts = 0
 
@@ -315,6 +317,12 @@ class CarState(CarStateBase):
         cars_state = cp_cam.message_states[0x162]
         self.cluster_cars_dat = cars_state.dat
         self.cluster_cars_ts = cars_state.timestamps[-1] if cars_state.timestamps else 0
+        touch_state = cp.message_states[0x2AF]
+        self.hands_chime.touch.update(touch_state.dat, len(cp.vl_all["HOD_FD_01_100ms"]["HOD_Dir_Status"]),
+                                      touch_state.timestamps[-1] if touch_state.timestamps else 0)
+        cam = cp_cam.vl_all["CCNC_0x161"]
+        new = len(cam["COUNTER"])
+        self.hands_chime.update(cam, list(cluster_state.timestamps)[-new:] if new else [], cluster_cars_fault(self.cluster_cars_dat))
     if self.CP.flags & HyundaiFlags.ANGLE_CONTROL and self.CP.openpilotLongitudinalControl:
       lfahda_state = cp_cam.message_states[0x1E0]
       self.lfahda_dat = lfahda_state.dat
@@ -401,6 +409,9 @@ class CarState(CarStateBase):
         # this message is 50Hz but the ECU frequently stops transmitting for ~0.5s
         ("CRUISE_BUTTONS", 1)
       ]
+    if CP.flags & HyundaiFlags.ANGLE_CONTROL and CP.carFingerprint == CAR.HYUNDAI_IONIQ_9:
+      # the wheel's touch sensor, for hands_chime.py only; nan frequency: missing or stale it never invalidates canValid
+      msgs += [("HOD_FD_01_100ms", float("nan"))]
     cam_msgs = []
     if CP.flags & HyundaiFlags.ANGLE_CONTROL:
       # the camera's own angle-control request, mirrored into the MDPS copy. Parsed for its raw bytes only

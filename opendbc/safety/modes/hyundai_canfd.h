@@ -509,9 +509,15 @@ static bool hyundai_canfd_spas_request_violation(const CANPacket_t *msg) {
 //     with no other alert, sound or collision icon, and only while hyundai_lfa_cancel_fresh runs: real MDPS frames, 50 from the
 //     last accepted steer request (LFA_ALT lvl2==2), 60 from the last wheel speeds at or below HYUNDAI_LFA_CANCEL_STOPPED
 //     (openpilot does not steer at a stop, nor in the first 0.2 s after it). Wider than openpilot's own rule (25, 40 frames,
-//     0.3 m/s), so that a copy is not refused for it: the cluster would lose the frame.
+//     0.3 m/s), so that a copy is not refused for it: the cluster would lose the frame;
+//   - SOUNDS_2 3 with ALERTS_2 0: the camera takes its red prompt down and lets that prompt's chime sound on without a text (up to
+//     26 s seen, whatever the hands do). Only in an unbroken run of such frames straight after a red one, at most
+//     HYUNDAI_CHIME_TAIL_FRAMES long, each with no other alert, sound or collision icon, so a warning ends the run at its first
+//     frame. And only while the wheel's own touch sensor reads a hand (hyundai_canfd_hand_rx), which the panda sees for itself, or
+//     with the opt-in hyundai_canfd_watched_chime: openpilot's driver monitoring is on and openpilot alone answers for the driver
+//     looking ahead, the panda cannot see that.
 // Collision warnings (ALERTS_1, FCA / BCA / LCA), every other ALERTS_2 value (take control immediately, ...), SOUNDS_1 and
-// SOUNDS_3 are always the camera's, SOUNDS_2 but for the red hands-off chime and the beep above.
+// SOUNDS_3 are always the camera's, SOUNDS_2 but for the red hands-off chime, with its text and after it, and the beep above.
 // Every other bit is the camera's latest frame, which must be valid (32 bytes, checksum), recent and not yet copied, so a
 // warning, chime or fault reaches the cluster in the copy as in the camera's own frame. The camera's own 0x161 is kept from
 // the car (hyundai_canfd_fwd_hook) only for HYUNDAI_CLUSTER_UNBLOCK_FRAMES camera frame after an accepted copy: when the
@@ -539,15 +545,113 @@ static bool hyundai_canfd_spas_request_violation(const CANPacket_t *msg) {
 #define HYUNDAI_CLUSTER_LFA_CANCEL 3U            // ALERTS_2 LANE_FOLLOWING_ASSIST_DEACTIVATED
 #define HYUNDAI_CLUSTER_LFA_CANCEL_BEEP 6U       // SOUNDS_2 FAST BEEP
 #define HYUNDAI_CLUSTER_HANDS_OFF_CHIME 2U       // SOUNDS_4 DOUBLE CHIME
+#define HYUNDAI_CLUSTER_RED_CHIME 3U             // SOUNDS_2 of the red prompt
+#define HYUNDAI_CHIME_TAIL_FRAMES 600U           // camera frames (30 s) that chime may be silenced for after the text is gone
+#define HYUNDAI_CHIME_MAX_GAP_US 200000U         // between camera frames, for the run not to end
 #define HYUNDAI_CLUSTER_SCC_REFUSED_PROMPT 4U    // ALERTS_5 SMART_CRUISE_CONTROL_CONDITIONS_NOT_MET
 #define HYUNDAI_CLUSTER_SCC_HOLD_PROMPT 5U       // ALERTS_5 USE_SWITCH_OR_PEDAL_TO_ACCELERATE
+
+// The wheel's touch sensor, HOD_FD_01_100ms (bus 0, 10 Hz): byte 0 CRC-8 (polynomial 0x1D, final XOR) of bytes 1-7, byte 1 bits 4-7
+// a counter 0-14, byte 2 bits 0-2 HOD_Dir_Status: 0 no hand, 1-4 touch or grip, soft or strong. Read only, never sent.
+#define HYUNDAI_HAND_ADDR 0x2AFU
+#define HYUNDAI_HAND_LEN 8U
+#define HYUNDAI_HAND_CRC_XOR 0x32U
+#define HYUNDAI_HAND_MAX_COUNTER 14U
+#define HYUNDAI_HAND_MAX_STATE 4U
+#define HYUNDAI_HAND_FRAMES 3U                   // with a hand, in a row, before it counts
+#define HYUNDAI_HAND_HOLD_FRAMES 5U              // without one before it is gone: a hand at rest drops out for a moment again and again
+#define HYUNDAI_HAND_MAX_GAP_US 300000U          // three frames
 
 static bool hyundai_canfd_cluster_blocked(void) {
   return safety.hyundai_cluster_copy_fresh > 0U;
 }
 
+static bool hyundai_canfd_hand_fresh(void) {
+  return safety.hyundai_hand_started &&
+         !hyundai_canfd_spas_expired(safety.hyundai_hand_ts, safety.hyundai_hand_tick, HYUNDAI_HAND_MAX_GAP_US);
+}
+
+// A bad frame, a counter that does not follow or a silence takes the hand away at once. Seen by the rx_tx hook as the camera's
+// 0x161 is, not by an RX check: a missing or invalid sensor must not exit controls
+static void hyundai_canfd_hand_rx(const CANPacket_t *msg) {
+  const uint8_t counter = msg->data[1] >> 4;
+  bool valid = GET_LEN(msg) == HYUNDAI_HAND_LEN;
+  if (valid) {
+    uint8_t crc = 0U;
+    for (uint32_t i = 1U; i < HYUNDAI_HAND_LEN; i++) {
+      crc = crc8_update(crc, msg->data[i], 0x1DU);
+    }
+    valid = (crc ^ HYUNDAI_HAND_CRC_XOR) == msg->data[0];
+  }
+  const uint8_t next = (safety.hyundai_hand_counter == HYUNDAI_HAND_MAX_COUNTER) ? 0U : (safety.hyundai_hand_counter + 1U);
+  const bool follows = valid && hyundai_canfd_hand_fresh() && (counter == next);
+  const uint8_t state = msg->data[2] & 0x7U;
+  if (!follows) {
+    safety.hyundai_hand = false;
+    safety.hyundai_hand_run = 0U;
+  }
+  if ((state >= 1U) && (state <= HYUNDAI_HAND_MAX_STATE)) {
+    safety.hyundai_hand_run = safety_min_uint8(safety.hyundai_hand_run + 1U, HYUNDAI_HAND_FRAMES);
+    safety.hyundai_hand_off = 0U;
+    safety.hyundai_hand = safety.hyundai_hand || (safety.hyundai_hand_run >= HYUNDAI_HAND_FRAMES);
+  } else {
+    safety.hyundai_hand_run = 0U;
+    safety.hyundai_hand_off = safety_min_uint8(safety.hyundai_hand_off + 1U, HYUNDAI_HAND_HOLD_FRAMES + 1U);
+    safety.hyundai_hand = safety.hyundai_hand && (safety.hyundai_hand_off <= HYUNDAI_HAND_HOLD_FRAMES);
+  }
+  safety.hyundai_hand_started = valid;
+  safety.hyundai_hand_counter = counter;
+  safety.hyundai_hand_ts = safety_ts;
+  safety.hyundai_hand_tick = safety.safety_mode_cnt;
+}
+
+// a CCNC_0x161 field of up to 8 bits: DBC little-endian start bit, mask of its width (0x1F: 5 bits)
+static uint8_t hyundai_canfd_cluster_field(const uint8_t *dat, uint32_t start, uint32_t mask) {
+  const uint32_t byte = start / 8U;
+  const uint32_t shift = start % 8U;
+  uint32_t value = (uint32_t)dat[byte] >> shift;
+  if ((shift > 0U) && (byte < (HYUNDAI_CLUSTER_LEN - 1U))) {
+    value |= (uint32_t)dat[byte + 1U] << (8U - shift);
+  }
+  return (uint8_t)(value & mask);
+}
+
+// no collision icon or arrow (FCA, BCA, LCA) in a CCNC_0x161
+static bool hyundai_canfd_cluster_collision_clear(const uint8_t *cam) {
+  return (hyundai_canfd_cluster_field(cam, 24U, 0x7U) == 0U) &&
+         (hyundai_canfd_cluster_field(cam, 27U, 0x7U) == 0U) &&
+         (hyundai_canfd_cluster_field(cam, 42U, 0x7U) == 0U) &&
+         (hyundai_canfd_cluster_field(cam, 51U, 0x7U) == 0U) &&
+         (hyundai_canfd_cluster_field(cam, 54U, 0x7U) == 0U) &&
+         (hyundai_canfd_cluster_field(cam, 57U, 0x7U) == 0U) &&
+         (hyundai_canfd_cluster_field(cam, 60U, 0x7U) == 0U);
+}
+
+// the camera's latest 0x161 (gap: long after the one before): is it in the run of bare chimes straight after a red prompt
+static void hyundai_canfd_chime_tail(bool gap) {
+  const uint8_t *cam = safety.hyundai_cluster_cam;
+  const uint8_t alerts_2 = hyundai_canfd_cluster_field(cam, 134U, 0x1FU);
+  const uint8_t alerts_5 = hyundai_canfd_cluster_field(cam, 152U, 0x1FU);
+  const uint8_t sounds_4 = hyundai_canfd_cluster_field(cam, 172U, 0x7U);
+  const bool chime_alone = safety.hyundai_cluster_cam_valid && (hyundai_canfd_cluster_field(cam, 164U, 0xFU) == HYUNDAI_CLUSTER_RED_CHIME) &&
+                           (hyundai_canfd_cluster_field(cam, 128U, 0x3FU) == 0U) && (hyundai_canfd_cluster_field(cam, 139U, 0x1FU) == 0U) &&
+                           (hyundai_canfd_cluster_field(cam, 144U, 0xFFU) == 0U) &&
+                           ((alerts_5 == 0U) || (alerts_5 == HYUNDAI_CLUSTER_SCC_HOLD_PROMPT)) &&
+                           (hyundai_canfd_cluster_field(cam, 160U, 0xFU) == 0U) && (hyundai_canfd_cluster_field(cam, 168U, 0xFU) == 0U) &&
+                           ((sounds_4 == 0U) || (sounds_4 == HYUNDAI_CLUSTER_HANDS_OFF_CHIME)) && hyundai_canfd_cluster_collision_clear(cam);
+  safety.hyundai_chime_tail = chime_alone && !gap && (alerts_2 == 0U) && (safety.hyundai_chime_frames > 0U);
+  if (chime_alone && (alerts_2 == HYUNDAI_CLUSTER_HANDS_OFF_RED)) {
+    safety.hyundai_chime_frames = HYUNDAI_CHIME_TAIL_FRAMES;
+  } else if (safety.hyundai_chime_tail) {
+    safety.hyundai_chime_frames--;
+  } else {
+    safety.hyundai_chime_frames = 0U;
+  }
+}
+
 // the camera's own 0x161 (bus 2). The fwd hook has already decided it on the state the frames before left
 static void hyundai_canfd_cluster_rx(const CANPacket_t *msg) {
+  const bool gap = hyundai_canfd_spas_expired(safety.hyundai_cluster_cam_ts, safety.hyundai_cluster_cam_tick, HYUNDAI_CHIME_MAX_GAP_US);
   safety.hyundai_cluster_cam_blocked = hyundai_canfd_cluster_blocked();
   if (safety.hyundai_cluster_copy_fresh > 0U) {
     safety.hyundai_cluster_copy_fresh--;
@@ -561,23 +665,13 @@ static void hyundai_canfd_cluster_rx(const CANPacket_t *msg) {
   safety.hyundai_cluster_cam_copied = false;
   safety.hyundai_cluster_cam_ts = safety_ts;
   safety.hyundai_cluster_cam_tick = safety.safety_mode_cnt;
+  hyundai_canfd_chime_tail(gap);
 }
 
 // a color the copy may show: the camera's own, standby while MAIN is on, engaged while controls are allowed (main_on and
 // controls: the state the copy is checked under)
 static bool hyundai_canfd_cluster_color_ok(uint8_t value, uint8_t camera, uint8_t engaged, bool main_on, bool controls) {
   return (value == camera) || ((value == HYUNDAI_CLUSTER_STANDBY) && main_on) || ((value == engaged) && controls);
-}
-
-// a CCNC_0x161 field of up to 8 bits: DBC little-endian start bit, mask of its width (0x1F: 5 bits)
-static uint8_t hyundai_canfd_cluster_field(const uint8_t *dat, uint32_t start, uint32_t mask) {
-  const uint32_t byte = start / 8U;
-  const uint32_t shift = start % 8U;
-  uint32_t value = (uint32_t)dat[byte] >> shift;
-  if ((shift > 0U) && (byte < (HYUNDAI_CLUSTER_LEN - 1U))) {
-    value |= (uint32_t)dat[byte + 1U] << (8U - shift);
-  }
-  return (uint8_t)(value & mask);
 }
 
 // the prompts a copy may hide (0 in place of the camera's value, controls allowed; see the cluster copy above)
@@ -602,20 +696,18 @@ static bool hyundai_canfd_cluster_prompts_violation(const uint8_t *dat, const ui
                                (sounds_4 == 0U);
   const uint8_t sounds_1 = hyundai_canfd_cluster_field(cam, 160U, 0xFU);
   const uint8_t sounds_3 = hyundai_canfd_cluster_field(cam, 168U, 0xFU);
-  const bool collision_clear = (hyundai_canfd_cluster_field(cam, 24U, 0x7U) == 0U) &&
-                               (hyundai_canfd_cluster_field(cam, 27U, 0x7U) == 0U) &&
-                               (hyundai_canfd_cluster_field(cam, 42U, 0x7U) == 0U) &&
-                               (hyundai_canfd_cluster_field(cam, 51U, 0x7U) == 0U) &&
-                               (hyundai_canfd_cluster_field(cam, 54U, 0x7U) == 0U) &&
-                               (hyundai_canfd_cluster_field(cam, 57U, 0x7U) == 0U) &&
-                               (hyundai_canfd_cluster_field(cam, 60U, 0x7U) == 0U);
+  const bool collision_clear = hyundai_canfd_cluster_collision_clear(cam);
   const bool alerts_5_cleared = controls && safety_setup.hyundai_longitudinal && (alerts_5 == 0U);
   const bool scc_hold_hidden = alerts_5_cleared && (cam_alerts_5 == HYUNDAI_CLUSTER_SCC_HOLD_PROMPT);
   const bool scc_refused_hidden = alerts_5_cleared && (cam_alerts_5 == HYUNDAI_CLUSTER_SCC_REFUSED_PROMPT);
   const bool red_chime_only = (alerts_1 == 0U) && (alerts_3 == 0U) && (alerts_4 == 0U) &&
                              ((cam_alerts_5 == 0U) || scc_hold_hidden);
   const bool sounds_2_hidden = alerts_2_hidden && (cam_alerts_2 == HYUNDAI_CLUSTER_HANDS_OFF_RED) &&
-                               red_chime_only && collision_clear && (cam_sounds_2 == 3U) && (sounds_2 == 0U);
+                               red_chime_only && collision_clear && (cam_sounds_2 == HYUNDAI_CLUSTER_RED_CHIME) && (sounds_2 == 0U);
+  // the same chime after its text: hyundai_chime_tail knows the frame, a hold prompt in it has to go too
+  const bool hand = safety.hyundai_hand && hyundai_canfd_hand_fresh();
+  const bool chime_tail_hidden = controls && safety.hyundai_chime_tail && ((cam_alerts_5 == 0U) || scc_hold_hidden) &&
+                                 (hand || safety_setup.hyundai_canfd_watched_chime) && (sounds_2 == 0U);
 
   // the camera's LFA cancel: its text, beep and chime are all gone from the copy, and the frame says nothing else
   const bool lfa_cancel = (cam_alerts_2 == HYUNDAI_CLUSTER_LFA_CANCEL) && (cam_sounds_2 == HYUNDAI_CLUSTER_LFA_CANCEL_BEEP) &&
@@ -624,7 +716,7 @@ static bool hyundai_canfd_cluster_prompts_violation(const uint8_t *dat, const ui
   const bool lfa_cancel_hidden = controls && lfa_cancel && (safety.hyundai_lfa_cancel_fresh > 0U) &&
                                  (alerts_2 == 0U) && (sounds_2 == 0U) && (sounds_4 == 0U);
 
-  return ((sounds_2 != cam_sounds_2) && !sounds_2_hidden && !lfa_cancel_hidden) ||
+  return ((sounds_2 != cam_sounds_2) && !sounds_2_hidden && !chime_tail_hidden && !lfa_cancel_hidden) ||
          ((alerts_2 != cam_alerts_2) && !alerts_2_hidden && !lfa_cancel_hidden) ||
          ((sounds_4 != cam_sounds_4) && !sounds_4_hidden && !lfa_cancel_hidden) ||
          ((alerts_5 != cam_alerts_5) && !scc_hold_hidden && !scc_refused_hidden);
@@ -883,6 +975,9 @@ static bool hyundai_canfd_rx_tx_hook(const CANPacket_t *msg, CANPacket_t *to_sen
     if (safety_setup.hyundai_canfd_cluster_copy && msg_matches(msg, HYUNDAI_CLUSTER_ADDR, 2U)) {
       hyundai_canfd_cluster_rx(msg);
     }
+    if (safety_setup.hyundai_canfd_cluster_copy && msg_matches(msg, HYUNDAI_HAND_ADDR, 0U)) {
+      hyundai_canfd_hand_rx(msg);
+    }
     if (safety_setup.hyundai_canfd_spas_piggyback) {
       hyundai_canfd_spas_expire();
     }
@@ -1099,6 +1194,7 @@ static safety_config hyundai_canfd_init(uint16_t param) {
   const int HYUNDAI_ALT_EXP_STANDSTILL_ENGAGE = 256;
   const int HYUNDAI_ALT_EXP_LEAD_SMOOTH = 512;
   const int HYUNDAI_ALT_EXP_LCA_ICON = 1024;
+  const int HYUNDAI_ALT_EXP_WATCHED_CHIME = 2048;
 
   static const CanMsg HYUNDAI_CANFD_LKA_STEER_MSG_TX_MSGS[] = {
     HYUNDAI_CANFD_LKA_STEER_MSG_COMMON_TX_MSGS(0, 1)
@@ -1186,6 +1282,8 @@ static safety_config hyundai_canfd_init(uint16_t param) {
                                            GET_FLAG(safety_setup.alternative_experience, HYUNDAI_ALT_EXP_LEAD_SMOOTH);
   safety_setup.hyundai_canfd_lca_icon = safety_setup.hyundai_canfd_cluster_copy &&
                                         GET_FLAG(safety_setup.alternative_experience, HYUNDAI_ALT_EXP_LCA_ICON);
+  safety_setup.hyundai_canfd_watched_chime = safety_setup.hyundai_canfd_cluster_copy &&
+                                             GET_FLAG(safety_setup.alternative_experience, HYUNDAI_ALT_EXP_WATCHED_CHIME);
 
   // IONIQ 9 EV, OP long, camera SCC, angle (0x040D), optional SPAS and cluster cars, and both opt-in bits (0x8800).
   safety_setup.hyundai_canfd_corner_radar = safety_setup.hyundai_longitudinal && ((param & 0x9FFFU) == 0x8C0DU);

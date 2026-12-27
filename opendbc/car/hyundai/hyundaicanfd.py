@@ -135,6 +135,11 @@ def _other_warning(cluster_dat) -> bool:
         if not (f == CLUSTER_ALERTS_3 and _field(cluster_dat, f) in CLUSTER_GAP_POPUP))
 
 
+def cluster_cars_fault(cars_dat) -> bool:
+  """CCNC_0x162 is missing, shakes the wheel or reports a fault"""
+  return len(cars_dat) != CLUSTER_LEN or any(_field(cars_dat, f) for f in CLUSTER_CARS_FAULTS)
+
+
 def lfa_cancelled(cluster_dat) -> bool:
   """CCNC_0x161 says that the camera cancelled its own LFA (ALERTS_2 3)"""
   return len(cluster_dat) == CLUSTER_LEN and _field(cluster_dat, CLUSTER_ALERTS_2) == CLUSTER_LFA_CANCEL
@@ -148,10 +153,11 @@ def lfa_cancel_alone(cluster_dat, cars_dat, scc_hold: bool) -> bool:
     not any(_field(cluster_dat, f) for f in (*CLUSTER_COLLISION_FIELDS, CLUSTER_ALERTS_1, CLUSTER_ALERTS_3, CLUSTER_ALERTS_4,
                                              CLUSTER_SOUNDS_1, CLUSTER_SOUNDS_3)) and \
     (_field(cluster_dat, CLUSTER_ALERTS_5) == 0 or (scc_hold and _field(cluster_dat, CLUSTER_ALERTS_5) == CLUSTER_SCC_HOLD_PROMPT)) and \
-    len(cars_dat) == CLUSTER_LEN and not any(_field(cars_dat, f) for f in CLUSTER_CARS_FAULTS)
+    not cluster_cars_fault(cars_dat)
 
 
-def hide_cluster_prompts(dat: bytearray, hands_off: bool, scc_hold: bool, scc_refused: bool = False, lfa_cancel: bool = False) -> None:
+def hide_cluster_prompts(dat: bytearray, hands_off: bool, scc_hold: bool, scc_refused: bool = False, lfa_cancel: bool = False,
+                         chime: bool = False) -> None:
   """In place, the camera's prompts about the LFA and SCC openpilot replaces, as the panda allows (hyundai_canfd.h):
     - hands_off: ALERTS_2 1/2 (keep hands on the steering wheel) and the double chime SOUNDS_4 2, the chime only in a frame
       with no other alert (ALERTS_1, 3, 4, 5 0, ALERTS_2 0/1/2) so a collision or any other warning keeps its sound;
@@ -161,6 +167,7 @@ def hide_cluster_prompts(dat: bytearray, hands_off: bool, scc_hold: bool, scc_re
       frame with no warning but the hands-off prompt and the gap pop-up, any chime included: should the panda have exited
       controls unseen, it refuses the copy and the cluster loses the frame, which must then never be one with a warning.
     - lfa_cancel: ALERTS_2 3 (LFA deactivated), its beep SOUNDS_2 6 and SOUNDS_4, in a frame lfa_cancel_alone passed.
+    - chime: SOUNDS_2 3 alone, the red prompt's chime after its text, in a frame HandsChime passed; not beside a hold prompt that stays.
   Every other alert and sound stays the camera's."""
   alerts_2 = _field(dat, CLUSTER_ALERTS_2)
   warning = _other_warning(dat)
@@ -184,6 +191,8 @@ def hide_cluster_prompts(dat: bytearray, hands_off: bool, scc_hold: bool, scc_re
     for field in (CLUSTER_ALERTS_2, CLUSTER_SOUNDS_2, CLUSTER_SOUNDS_4):
       _set_field(dat, field, 0)
   alerts_5 = _field(dat, CLUSTER_ALERTS_5)
+  if chime and alerts_2 == 0 and _field(dat, CLUSTER_SOUNDS_2) == 3 and (alerts_5 == 0 or (scc_hold and alerts_5 == CLUSTER_SCC_HOLD_PROMPT)):
+    _set_field(dat, CLUSTER_SOUNDS_2, 0)
   if (scc_hold and alerts_5 == CLUSTER_SCC_HOLD_PROMPT) or (scc_refused and alerts_5 == CLUSTER_SCC_REFUSED_PROMPT and not warning):
     _set_field(dat, CLUSTER_ALERTS_5, 0)
 
@@ -210,7 +219,7 @@ def create_corner_radar_activation(CAN, frame: int, cam_dat: bytes, fresh: bool)
 
 def create_ccnc_copy(CAN, cam_dat: bytes, engaged: bool, main_on: bool, set_speed: float | None, lat_active: bool, *,
                      scc_display: bool = True, hide_hands_off: bool = False, hide_scc_hold: bool = False, hide_scc_refused: bool = False,
-                     hide_lfa_cancel: bool = False, gap_bars: int | None = None,
+                     hide_lfa_cancel: bool = False, hide_chime: bool = False, gap_bars: int | None = None,
                      lead_code: int | None = None, cruise_icon: tuple[int, int] | None = None,
                      lca_gray: tuple[bool, bool] | None = None) -> CanData:
   """The camera's CCNC_0x161 (bus 2) to the cluster (bus 0) with openpilot's set speed, its color and the LFA icon.
@@ -259,7 +268,7 @@ def create_ccnc_copy(CAN, cam_dat: bytes, engaged: bool, main_on: bool, set_spee
     for icon, gray in zip(CLUSTER_LCA_ICONS, lca_gray, strict=True):
       if _field(dat, (icon[0] + 3, 1)) == 0:  # the DBC's field is 4 bits wide: no 9 or 10
         _set_field(dat, icon, CLUSTER_LCA_GRAY if gray else CLUSTER_LCA_GREEN)
-  hide_cluster_prompts(dat, hide_hands_off, hide_scc_hold, hide_scc_refused, hide_lfa_cancel)
+  hide_cluster_prompts(dat, hide_hands_off, hide_scc_hold, hide_scc_refused, hide_lfa_cancel, hide_chime)
   dat[0:2] = hkg_can_fd_checksum(0x161, None, dat).to_bytes(2, "little")
   return CanData(0x161, bytes(dat), CAN.ECAN)
 

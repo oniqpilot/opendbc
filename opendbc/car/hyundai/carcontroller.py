@@ -96,6 +96,8 @@ class CarController(CarControllerBase):
     self.lat_active_sent = False  # angle cars: LFA_ALT requested steering (level 2) this frame
     self.cluster_cars_ts = 0
     self.driver_watched = True  # openpilot's own driver monitoring runs: card clears it while it does not, and the car's own prompts show
+    self.driver_attentive = False  # openpilot's driver monitoring is on and sees the driver look ahead: card, only with the panda's opt-in
+    self.hands_chime_sounds = False  # the camera's bare hands-off chime sounds while engaged, no hand on the wheel read: for card's message
     self.lca_icon = False  # the lane change icons in the CCNC_0x161 copy: card turns them on with the panda's opt-in
     self.lca_gray = (True, True)  # left, right: card says where no lane change would start now
     self.brake_exit_frame = -BRAKE_EXIT_FRAMES - 1  # the last frame with CarState's brake_exit
@@ -261,6 +263,7 @@ class CarController(CarControllerBase):
     # While openpilot is engaged (steering or not: standstill, low speed) and its own driver monitoring asks nothing (no
     # steerRequired alert, and it runs: driver_watched), the copy hides the camera's hands-off prompt and chime about the LFA it believes it runs; while
     # openpilot longitudinal holds, also the camera's stalled SCC prompt. Disengaged, the camera's prompts pass unchanged.
+    # The red prompt's chime sounds on after its text: hidden too, but only while a hand is on the wheel or our monitoring vouches (hands_chime.py)
     # The camera's SCC refuses a press openpilot takes ("conditions not met", ALERTS_5 4). At a stop the brake may be held
     # since before the press: openpilot and the panda stay engaged then, so that prompt follows their brake rule, not `engaged`
     cluster_copy = self.CP.safetyConfigs[-1].safetyParam & HyundaiSafetyFlags.CANFD_ANGLE_STEERING
@@ -280,6 +283,7 @@ class CarController(CarControllerBase):
                                           self.CP.carFingerprint == CAR.HYUNDAI_IONIQ_9, engaged,
                                           CC.cruiseControl.override or CS.out.gasPressed, hud_control.leadVisible)
     hide_hands_off = engaged and self.driver_watched and hud_control.visualAlert != VisualAlert.steerRequired
+    self.hands_chime_sounds = engaged and CS.hands_chime.sounds(now_nanos) and not CS.hands_chime.vouched(self.driver_attentive)
     if (self.CP.safetyConfigs[-1].safetyParam & HyundaiSafetyFlags.CANFD_CLUSTER_CARS and
         CS.cluster_cars_ts != self.cluster_cars_ts and len(CS.cluster_cars_dat) == hyundaicanfd.CLUSTER_LEN):
       can_sends.append(hyundaicanfd.create_cluster_cars(self.CAN, CS.cluster_cars_dat))
@@ -301,6 +305,7 @@ class CarController(CarControllerBase):
       hide_lfa_cancel = self.lfa_cancel.hide(hyundaicanfd.lfa_cancelled(CS.cluster_dat),
                                              send and hide_hands_off and Buttons.CANCEL not in CS.cruise_buttons and
                                              hyundaicanfd.lfa_cancel_alone(CS.cluster_dat, CS.cluster_cars_dat, hide_scc_hold))
+      hide_chime = send and hide_hands_off and Buttons.CANCEL not in CS.cruise_buttons and CS.hands_chime.hidden(self.driver_attentive)
       self.cluster_copy_armed = False
       if send and len(CS.cluster_dat) == hyundaicanfd.CLUSTER_LEN:
         # unset (vCruiseCluster 255 km/h) is decided in km/h: in mph the sentinel would read as a 158 set speed
@@ -315,6 +320,7 @@ class CarController(CarControllerBase):
                                              scc_display=op_long, hide_hands_off=hide_hands_off,
                                              hide_scc_hold=hide_scc_hold,
                                              hide_scc_refused=hide_scc_refused, hide_lfa_cancel=hide_lfa_cancel,
+                                             hide_chime=hide_chime,
                                              # never bars without the car: with its MAIN off the camera shows neither
                                              gap_bars=hud_control.leadDistanceBars if op_long and (CS.camera_main or cruise_icon) and
                                              self.CP.carFingerprint == CAR.HYUNDAI_IONIQ_9 else None,

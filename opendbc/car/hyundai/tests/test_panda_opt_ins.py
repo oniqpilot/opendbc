@@ -1,4 +1,4 @@
-"""The three panda opt-ins together (standstill engage, lead smoothing, lane change icons) beside the angle steering restart
+"""The four panda opt-ins together (standstill engage, lead smoothing, lane change icons, the watched chime) beside the angle steering restart
 (angle_echo.py), with both cluster frames live: they send nothing on 0xCB, so with
 lost and refused commands every command and verdict is the one without them."""
 import unittest
@@ -12,7 +12,7 @@ from opendbc.safety import ALTERNATIVE_EXPERIENCE
 from opendbc.safety.tests.libsafety import libsafety_py
 
 OPT_INS = (ALTERNATIVE_EXPERIENCE.HYUNDAI_CANFD_STANDSTILL_ENGAGE | ALTERNATIVE_EXPERIENCE.HYUNDAI_CANFD_LEAD_SMOOTH |
-           ALTERNATIVE_EXPERIENCE.HYUNDAI_CANFD_LCA_ICON)
+           ALTERNATIVE_EXPERIENCE.HYUNDAI_CANFD_LCA_ICON | ALTERNATIVE_EXPERIENCE.HYUNDAI_CANFD_WATCHED_CHIME)
 
 
 class BundleLoop(LossyLoop, CarsLoop):
@@ -23,7 +23,7 @@ class BundleLoop(LossyLoop, CarsLoop):
 
   def rx(self, dt=10_000_000, cam_delay=None):
     if self.cs is None and self.on:  # before the first frame, as card
-      self.CI.CS.standstill_engage.enabled = self.CI.CS.lead_smooth.enabled = self.CI.CC.lca_icon = True
+      self.CI.CS.standstill_engage.enabled = self.CI.CS.lead_smooth.enabled = self.CI.CC.lca_icon = self.CI.CC.driver_attentive = True
       self.CI.CC.lca_gray = (False, False)  # card says that both sides may be green
     if self.bench.pt.counters.get(0x1CF) == 15:
       self.bench.pt.counters[0x1CF] = 0  # the car's button counter runs 0-14
