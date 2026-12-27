@@ -304,7 +304,8 @@ class CarController(CarControllerBase):
       # the driver's CANCEL exits the panda's controls at once, CC a few loops later
       hide_lfa_cancel = self.lfa_cancel.hide(hyundaicanfd.lfa_cancelled(CS.cluster_dat),
                                              send and hide_hands_off and Buttons.CANCEL not in CS.cruise_buttons and
-                                             hyundaicanfd.lfa_cancel_alone(CS.cluster_dat, CS.cluster_cars_dat, hide_scc_hold))
+                                             hyundaicanfd.lfa_cancel_alone(CS.cluster_dat, CS.cluster_cars_dat, hide_scc_hold,
+                                                                           CS.double_chime.warns))
       hide_chime = send and hide_hands_off and Buttons.CANCEL not in CS.cruise_buttons and CS.hands_chime.hidden(self.driver_attentive)
       self.cluster_copy_armed = False
       if send and len(CS.cluster_dat) == hyundaicanfd.CLUSTER_LEN:
@@ -320,7 +321,7 @@ class CarController(CarControllerBase):
                                              scc_display=op_long, hide_hands_off=hide_hands_off,
                                              hide_scc_hold=hide_scc_hold,
                                              hide_scc_refused=hide_scc_refused, hide_lfa_cancel=hide_lfa_cancel,
-                                             hide_chime=hide_chime,
+                                             hide_chime=hide_chime, keep_double_chime=CS.double_chime.warns,
                                              # never bars without the car: with its MAIN off the camera shows neither
                                              gap_bars=hud_control.leadDistanceBars if op_long and (CS.camera_main or cruise_icon) and
                                              self.CP.carFingerprint == CAR.HYUNDAI_IONIQ_9 else None,
@@ -344,7 +345,8 @@ class CarController(CarControllerBase):
       if lfahda_copy and self.frame - self.lfahda_frame <= LFAHDA_FRESH_FRAMES and \
          len(CS.lfahda_dat) == hyundaicanfd.LFAHDA_CLUSTER_LEN:
         can_sends.append(hyundaicanfd.create_lfahda_cluster_copy(self.packer, self.CAN, CS.lfahda_dat, CC.enabled,
-                                                                 self.lat_active_sent, hide_hands_off))
+                                                                 self.lat_active_sent, hide_hands_off,
+                                                                 keep_sound=CS.double_chime.twin_warns(now_nanos)))
       else:
         can_sends.append(hyundaicanfd.create_lfahda_cluster(self.packer, self.CAN, CC.enabled))
 

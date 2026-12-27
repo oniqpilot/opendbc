@@ -199,7 +199,7 @@ def cluster_prompts(dat: bytes) -> dict:
 
 # a camera 0x161 showing its own SCC at 30 (gray), LFA white, and a busy warning state that must reach the cluster untouched
 CAMERA_CLUSTER = {"SETSPEED": 1, "SETSPEED_HUD": 1, "SETSPEED_SPEED": 30, "LFA_ICON": 3, "ALERTS_2": 1, "ALERTS_5": 5,
-                  "SOUNDS_2": 2, "FCA_ICON": 1, "BCA_RIGHT": 2, "LCA_LEFT_ICON": 4, "HDA_ICON": 1}
+                  "SOUNDS_2": 2, "FCA_ICON": 1, "BCA_RIGHT": 2, "LCA_LEFT_ICON": 4, "HDA_ICON": 1, "LKA_ICON": 3}
 
 
 class TestIoniq9ClusterCopy(unittest.TestCase):
@@ -283,7 +283,7 @@ class TestIoniq9ClusterCopy(unittest.TestCase):
   def test_hands_off_hidden_at_standstill(self):
     # engaged and stopped (openpilot does not steer at a standstill): the hands-off text and chime hidden, the LFA icon the
     # camera's (not green)
-    self.loop.cluster_values = CAMERA_CLUSTER | {"ALERTS_2": 1, "ALERTS_5": 0, "SOUNDS_2": 0, "SOUNDS_4": 2}
+    self.loop.cluster_values = self.QUIET | {"ALERTS_2": 1, "SOUNDS_4": 2}
     self.loop.set_speed(0.)
     stream = self.run_frames(30, enabled=True, long_active=True, set_speed_kph=40.)
     self.assertFalse(self.loop.CI.CC.lat_active_sent)
@@ -314,7 +314,7 @@ class TestIoniq9ClusterCopy(unittest.TestCase):
     # ALERTS_3 or ALERTS_4 as the only other alert: the chime is theirs and stays, the hands-off text still goes
     for other, value in (("ALERTS_3", 26), ("ALERTS_3", 1), ("ALERTS_4", 145), ("ALERTS_4", 1)):
       for a2 in (0, 1):
-        self.loop.cluster_values = CAMERA_CLUSTER | {"ALERTS_2": a2, "ALERTS_5": 0, "SOUNDS_2": 0, "SOUNDS_4": 2, other: value}
+        self.loop.cluster_values = self.QUIET | {"ALERTS_2": a2, "SOUNDS_4": 2, other: value}
         stream = self.run_frames(10, **kw)
         self.assertEqual('copy', stream[-1][0], (other, value, a2))
         p, v = cluster_prompts(stream[-1][1]), int.from_bytes(stream[-1][1], 'little')
@@ -717,7 +717,7 @@ class TestIoniq9ClusterCopyStockLong(unittest.TestCase):
         self.loop.set_speed(speed)
         for _ in range(10):
           self.loop.step(enabled=True, set_speed_kph=40.)
-        cams, delivered = self.run_with_warning(30, 2, {"ALERTS_2": 1, "SOUNDS_4": 2}, enabled=True)
+        cams, delivered = self.run_with_warning(30, 2, {"ALERTS_2": 1, "SOUNDS_4": 2, "FCA_ICON": 0, "BCA_RIGHT": 0}, enabled=True)
         self.assertTrue(self.loop.lib.get_controls_allowed())
         self.assertFalse(self.loop.CI.CC.lat_active_sent)
         self.assertEqual((1, 2), (cluster_prompts(cams[2])['alerts_2'], cluster_prompts(cams[2])['sounds_4']))

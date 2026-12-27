@@ -5,8 +5,8 @@ import math
 from opendbc.can import CANDefine, CANParser
 from opendbc.car import Bus, create_button_events, structs
 from opendbc.car.common.conversions import Conversions as CV
-from opendbc.car.hyundai.hands_chime import HandsChime
-from opendbc.car.hyundai.hyundaicanfd import CanBus, cluster_cars_fault, cluster_warning
+from opendbc.car.hyundai.hands_chime import DoubleChime, HandsChime
+from opendbc.car.hyundai.hyundaicanfd import CLUSTER_CARS_VIBRATE, CLUSTER_SOUNDS_4, CanBus, _field, cluster_cars_fault, cluster_warning, double_chime_warns
 from opendbc.car.hyundai.lead_smooth import LeadSmooth
 from opendbc.car.hyundai.standstill_engage import StandstillEngage
 from opendbc.car.hyundai.values import HyundaiFlags, CAR, DBC, Buttons, CarControllerParams
@@ -85,6 +85,7 @@ class CarState(CarStateBase):
     self.brake_last = False
     self.cluster_cars_dat = b""
     self.cluster_cars_ts = 0
+    self.double_chime = DoubleChime()
     self.hands_chime = HandsChime()  # Ioniq 9: when the display copy may silence the camera's bare hands-off chime
     self.lfahda_dat = b""  # openpilot longitudinal: the camera's latest LFAHDA_CLUSTER (0x1E0), which the panda keeps from the car
     self.lfahda_ts = 0
@@ -310,7 +311,8 @@ class CarState(CarStateBase):
       cluster_state = cp_cam.message_states[0x161]
       self.cluster_dat = cluster_state.dat
       cluster_ts = cluster_state.timestamps[-1] if cluster_state.timestamps else 0
-      if cluster_ts != self.cluster_ts:
+      new_cluster = cluster_ts != self.cluster_ts
+      if new_cluster:
         self.cluster_pending = True
       self.cluster_ts = cluster_ts
       if self.CP.carFingerprint == CAR.HYUNDAI_IONIQ_9:
@@ -324,6 +326,9 @@ class CarState(CarStateBase):
         new = len(cam["COUNTER"])
         self.hands_chime.update(cam, list(cluster_state.timestamps)[-new:] if new else [], cluster_cars_fault(self.cluster_cars_dat),
                                 self.cluster_cars_ts)
+      if new_cluster:
+        self.double_chime.update(_field(self.cluster_dat, CLUSTER_SOUNDS_4) != 0,
+                                 double_chime_warns(self.cluster_dat) or _field(self.cluster_cars_dat, CLUSTER_CARS_VIBRATE) != 0, cluster_ts)
     if self.CP.flags & HyundaiFlags.ANGLE_CONTROL and self.CP.openpilotLongitudinalControl:
       lfahda_state = cp_cam.message_states[0x1E0]
       self.lfahda_dat = lfahda_state.dat

@@ -103,7 +103,8 @@ CLUSTER_COLLISION_FIELDS = ((24, 3), (27, 3), (42, 3), (51, 3), (54, 3), (57, 3)
 CLUSTER_SOUNDS_4 = (172, 3)
 CLUSTER_WARNING_FIELDS = (*CLUSTER_COLLISION_FIELDS, CLUSTER_ALERTS_1, CLUSTER_ALERTS_3, CLUSTER_ALERTS_4, CLUSTER_SOUNDS_1, CLUSTER_SOUNDS_2,
                           CLUSTER_SOUNDS_3, CLUSTER_SOUNDS_4, (240, 3))  # FCA, BCA, the LCA arrows, the alerts, every sound, DAW
-CLUSTER_CARS_FAULTS = ((52, 3), (213, 39))  # CCNC_0x162 VIBRATE, FAULT_FSS - FAULT_ESS
+CLUSTER_CARS_VIBRATE = (52, 3)
+CLUSTER_CARS_FAULTS = (CLUSTER_CARS_VIBRATE, (213, 39))  # CCNC_0x162 VIBRATE, FAULT_FSS - FAULT_ESS
 CLUSTER_DISTANCE_LEAD = (184, 5)
 CLUSTER_DISTANCE_CAR = (189, 3)
 CLUSTER_LCA_ICONS = ((228, 3), (232, 3))  # LCA_LEFT_ICON, LCA_RIGHT_ICON
@@ -113,6 +114,10 @@ CLUSTER_GAP_POPUP = (11, 12, 13, 14)  # ALERTS_3: the camera's gap 1-4, for 4 s 
 CLUSTER_LFA_CANCEL = 3  # ALERTS_2 LANE_FOLLOWING_ASSIST_DEACTIVATED
 CLUSTER_LFA_CANCEL_BEEP = 6  # SOUNDS_2 FAST BEEP
 CLUSTER_HANDS_OFF_CHIME = 2  # SOUNDS_4 DOUBLE CHIME
+CLUSTER_LKA_ICON = (30, 3)
+CLUSTER_LKA_GRAY = 3  # green from the first frame of a lane departure's double chime, 0.1 - 0.2 s before the line turns orange
+CLUSTER_LANELINES = ((80, 4), (90, 4))  # LANELINE_LEFT, LANELINE_RIGHT
+CLUSTER_LANE_DEPARTURE = 4  # orange
 CLUSTER_SCC_REFUSED_PROMPT = 4  # ALERTS_5 SMART_CRUISE_CONTROL_CONDITIONS_NOT_MET
 CLUSTER_SCC_HOLD_PROMPT = 5  # ALERTS_5 USE_SWITCH_OR_PEDAL_TO_ACCELERATE
 
@@ -140,16 +145,24 @@ def cluster_cars_fault(cars_dat) -> bool:
   return len(cars_dat) != CLUSTER_LEN or any(_field(cars_dat, f) for f in CLUSTER_CARS_FAULTS)
 
 
+def double_chime_warns(cluster_dat) -> bool:
+  """The double chime SOUNDS_4 2 of this CCNC_0x161 may belong to a lane departure or a collision warning. The camera's pausing LFA, the
+  one it is hidden for, plays it with LKA_ICON gray, no orange line and no collision icon (every frame of the recorded ones)"""
+  return _field(cluster_dat, CLUSTER_LKA_ICON) != CLUSTER_LKA_GRAY or \
+    any(_field(cluster_dat, f) == CLUSTER_LANE_DEPARTURE for f in CLUSTER_LANELINES) or any(_field(cluster_dat, f) for f in CLUSTER_COLLISION_FIELDS)
+
+
 def lfa_cancelled(cluster_dat) -> bool:
   """CCNC_0x161 says that the camera cancelled its own LFA (ALERTS_2 3)"""
   return len(cluster_dat) == CLUSTER_LEN and _field(cluster_dat, CLUSTER_ALERTS_2) == CLUSTER_LFA_CANCEL
 
 
-def lfa_cancel_alone(cluster_dat, cars_dat, scc_hold: bool) -> bool:
+def lfa_cancel_alone(cluster_dat, cars_dat, scc_hold: bool, keep_double_chime: bool = False) -> bool:
   """The camera cancelled its own LFA (ALERTS_2 3 with its beep) and says nothing else: no other alert, sound or collision icon in
-  CCNC_0x161 (a SCC hold prompt that is hidden too does not count), no fault in the latest CCNC_0x162"""
+  CCNC_0x161 (a SCC hold prompt that is hidden too does not count), no double chime that has to sound, no fault in the latest CCNC_0x162"""
   return lfa_cancelled(cluster_dat) and _field(cluster_dat, CLUSTER_SOUNDS_2) == CLUSTER_LFA_CANCEL_BEEP and \
-    _field(cluster_dat, CLUSTER_SOUNDS_4) in (0, CLUSTER_HANDS_OFF_CHIME) and \
+    (_field(cluster_dat, CLUSTER_SOUNDS_4) == 0 or
+     (_field(cluster_dat, CLUSTER_SOUNDS_4) == CLUSTER_HANDS_OFF_CHIME and not keep_double_chime and not double_chime_warns(cluster_dat))) and \
     not any(_field(cluster_dat, f) for f in (*CLUSTER_COLLISION_FIELDS, CLUSTER_ALERTS_1, CLUSTER_ALERTS_3, CLUSTER_ALERTS_4,
                                              CLUSTER_SOUNDS_1, CLUSTER_SOUNDS_3)) and \
     (_field(cluster_dat, CLUSTER_ALERTS_5) == 0 or (scc_hold and _field(cluster_dat, CLUSTER_ALERTS_5) == CLUSTER_SCC_HOLD_PROMPT)) and \
@@ -157,10 +170,11 @@ def lfa_cancel_alone(cluster_dat, cars_dat, scc_hold: bool) -> bool:
 
 
 def hide_cluster_prompts(dat: bytearray, hands_off: bool, scc_hold: bool, scc_refused: bool = False, lfa_cancel: bool = False,
-                         chime: bool = False) -> None:
+                         chime: bool = False, keep_double_chime: bool = False) -> None:
   """In place, the camera's prompts about the LFA and SCC openpilot replaces, as the panda allows (hyundai_canfd.h):
     - hands_off: ALERTS_2 1/2 (keep hands on the steering wheel) and the double chime SOUNDS_4 2, the chime only in a frame
-      with no other alert (ALERTS_1, 3, 4, 5 0, ALERTS_2 0/1/2) so a collision or any other warning keeps its sound;
+      with no other alert (ALERTS_1, 3, 4, 5 0, ALERTS_2 0/1/2) and no sign of a lane departure or a collision (double_chime_warns),
+      so any warning keeps its sound. keep_double_chime: it stays in this frame too (DoubleChime);
       The red prompt ALERTS_2=2 also hides SOUNDS_2=3 when FCA/BCA/LCA warning fields are clear.
     - scc_hold: ALERTS_5 5 (use the switch or pedal to accelerate), the camera's stalled SCC under openpilot longitudinal.
     - scc_refused: ALERTS_5 4 (smart cruise conditions not met), the camera's SCC refusing the press openpilot took. Only in a
@@ -183,7 +197,7 @@ def hide_cluster_prompts(dat: bytearray, hands_off: bool, scc_hold: bool, scc_re
     if red_chime_only and _field(dat, CLUSTER_SOUNDS_2) == 3 and \
         all(_field(dat, field) == 0 for field in CLUSTER_COLLISION_FIELDS):
       _set_field(dat, CLUSTER_SOUNDS_2, 0)
-    if only_hands_off and _field(dat, CLUSTER_SOUNDS_4) == CLUSTER_HANDS_OFF_CHIME:
+    if only_hands_off and _field(dat, CLUSTER_SOUNDS_4) == CLUSTER_HANDS_OFF_CHIME and not keep_double_chime and not double_chime_warns(dat):
       _set_field(dat, CLUSTER_SOUNDS_4, 0)
     if alerts_2 in CLUSTER_HANDS_OFF:
       _set_field(dat, CLUSTER_ALERTS_2, 0)
@@ -219,7 +233,7 @@ def create_corner_radar_activation(CAN, frame: int, cam_dat: bytes, fresh: bool)
 
 def create_ccnc_copy(CAN, cam_dat: bytes, engaged: bool, main_on: bool, set_speed: float | None, lat_active: bool, *,
                      scc_display: bool = True, hide_hands_off: bool = False, hide_scc_hold: bool = False, hide_scc_refused: bool = False,
-                     hide_lfa_cancel: bool = False, hide_chime: bool = False, gap_bars: int | None = None,
+                     hide_lfa_cancel: bool = False, hide_chime: bool = False, keep_double_chime: bool = False, gap_bars: int | None = None,
                      lead_code: int | None = None, cruise_icon: tuple[int, int] | None = None,
                      lca_gray: tuple[bool, bool] | None = None) -> CanData:
   """The camera's CCNC_0x161 (bus 2) to the cluster (bus 0) with openpilot's set speed, its color and the LFA icon.
@@ -268,7 +282,7 @@ def create_ccnc_copy(CAN, cam_dat: bytes, engaged: bool, main_on: bool, set_spee
     for icon, gray in zip(CLUSTER_LCA_ICONS, lca_gray, strict=True):
       if _field(dat, (icon[0] + 3, 1)) == 0:  # the DBC's field is 4 bits wide: no 9 or 10
         _set_field(dat, icon, CLUSTER_LCA_GRAY if gray else CLUSTER_LCA_GREEN)
-  hide_cluster_prompts(dat, hide_hands_off, hide_scc_hold, hide_scc_refused, hide_lfa_cancel, hide_chime)
+  hide_cluster_prompts(dat, hide_hands_off, hide_scc_hold, hide_scc_refused, hide_lfa_cancel, hide_chime, keep_double_chime)
   dat[0:2] = hkg_can_fd_checksum(0x161, None, dat).to_bytes(2, "little")
   return CanData(0x161, bytes(dat), CAN.ECAN)
 
@@ -379,18 +393,19 @@ LFAHDA_INFO_PU1 = (51, 3)  # HDA_InfoPUDis1
 
 
 def create_lfahda_cluster_copy(packer, CAN, cam_dat: bytes, long_active: bool, lat_active: bool,
-                               hide_hands_off: bool = False) -> CanData:
+                               hide_hands_off: bool = False, keep_sound: bool = False) -> CanData:
   """LFAHDA_CLUSTER (0x1E0) from the camera's own frame, which the panda keeps from the car: only HDA_CntrlModSta
   (bits 30-31) 2 while openpilot drives longitudinally and HDA_LFA_SymSta (bits 47-48) 2 while it steers, else 0, as the
   zero frame (create_lfahda_cluster) has them. Every other field is the camera's: HDA_OptUsmSta / LFA_OptUsmSta (the zero
   frame says "not applied") and the camera's pop-ups and their sounds (HDA_InfoPUDis*, HDA_LFA_WrnSnd), which the zero frame
   cleared. The counter continues the packer's 0x1E0 sequence, so the cluster sees one counter whichever frame is sent.
   hide_hands_off: the camera's hands-off pop-up (HDA_InfoPUDis 5/6) and its warning sound (HDA_LFA_WrnSnd 1, only beside no
-  other pop-up), the 0x1E0 side of the prompts hide_cluster_prompts hides (the panda does not check 0x1E0's content)."""
+  other pop-up), the 0x1E0 side of the prompts hide_cluster_prompts hides (the panda does not check 0x1E0's content).
+  keep_sound: the warning sound stays, being the double chime of a warning (DoubleChime)."""
   dat = bytearray(cam_dat)
   if hide_hands_off:
     popup = _field(dat, LFAHDA_INFO_PU)
-    if popup in (0, *LFAHDA_HANDS_OFF_POPUPS) and _field(dat, LFAHDA_INFO_PU1) == 0 and _field(dat, LFAHDA_WARNING_SOUND) == 1:
+    if popup in (0, *LFAHDA_HANDS_OFF_POPUPS) and _field(dat, LFAHDA_INFO_PU1) == 0 and _field(dat, LFAHDA_WARNING_SOUND) == 1 and not keep_sound:
       _set_field(dat, LFAHDA_WARNING_SOUND, 0)
     if popup in LFAHDA_HANDS_OFF_POPUPS:
       _set_field(dat, LFAHDA_INFO_PU, 0)

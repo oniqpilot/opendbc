@@ -5,7 +5,7 @@ chime sound on alone, up to 26 s, whatever the hands do. It is silenced only in 
 one, each with no other warning, and only while the wheel's own touch sensor (0x2AF) reads a hand, or while openpilot's driver
 monitoring, on and allowed by the panda's opt-in, sees the driver look ahead (card). Else it sounds, and the screen says why.
 In a lane departure in between (an orange line, SOUNDS_4 2) the chime sounds on, and the run does not end, unless CCNC_0x162 shakes the
-wheel: then it does. The double chime itself, SOUNDS_4 2, is hidden by an older rule of its own (hyundaicanfd.py), here as anywhere.
+wheel: then it does. The double chime itself, SOUNDS_4 2, has a rule of its own (hyundaicanfd.py), here as anywhere: DoubleChime below.
 The panda has the same rules with wider windows (hyundai_canfd.h) and sees every frame first, so it takes every copy sent here: a refused
 one would cost the cluster a frame. Pure logic, no CAN: nothing here is ever sent to the car.
 """
@@ -31,6 +31,25 @@ def touch_frame_ok(dat: bytes) -> bool:
   if len(dat) != 8 or dat[1] >> 4 > 14:
     return False
   return touch_crc(dat[1:]) == dat[0]
+
+
+class DoubleChime:
+  """Whether the camera's double chime (CCNC_0x161 SOUNDS_4 2) is a warning's and has to sound. Hidden is only the one its pausing LFA
+  plays. One frame with a sign of a lane departure or a collision (double_chime_warns, a shaking wheel) and it sounds to its end: the
+  signs blink, and may be gone before it is. Its twin in LFAHDA_CLUSTER (HDA_LFA_WrnSnd) starts and ends one camera frame later.
+  The panda goes by each frame alone, so what this keeps is never refused"""
+  def __init__(self):
+    self.warns = False  # the newest frame's
+    self._t = -MAX_GAP_NS
+
+  def update(self, sounds: bool, warns: bool, t: int) -> None:
+    """The camera's newest frame, received at t"""
+    self.warns = sounds and (warns or (self.warns and t - self._t < MAX_GAP_NS))
+    if self.warns:
+      self._t = t
+
+  def twin_warns(self, now: int) -> bool:
+    return now - self._t < MAX_GAP_NS
 
 
 class WheelTouch:

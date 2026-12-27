@@ -47,9 +47,13 @@ CLUSTER_COPY_BITS = {*range(181, 184), *range(200, 208), *range(208, 212), *CLUS
 # the prompts a copy may hide (0 for the camera's value, with controls): ALERTS_2 (134-138), ALERTS_5 (152-156), SOUNDS_4 (172-174)
 CLUSTER_PROMPT_BITS = {*range(134, 139), *range(152, 157), *range(172, 175)}
 CLUSTER_PROMPT_WIDTH = {"ALERTS_2": 5, "ALERTS_5": 5, "SOUNDS_4": 3}
+CLUSTER_COLLISION = ("FCA_ICON", "FCA_ALT_ICON", "FCA_IMAGE", "BCA_LEFT", "BCA_RIGHT", "LCA_LEFT_ARROW", "LCA_RIGHT_ARROW")
 # a camera frame with no warning, pop-up or chime
 CLUSTER_QUIET = {"ALERTS_1": 0, "ALERTS_2": 0, "ALERTS_3": 0, "ALERTS_4": 0, "ALERTS_5": 0, "SOUNDS_1": 0, "SOUNDS_2": 0,
-                 "SOUNDS_3": 0, "SOUNDS_4": 0}
+                 "SOUNDS_3": 0, "SOUNDS_4": 0, **dict.fromkeys(CLUSTER_COLLISION, 0)}
+# beside any of these the double chime (SOUNDS_4 2) may be a lane departure's or a collision warning's: LKA_ICON not gray, an orange line
+CLUSTER_CHIME_WARNS = [*(("LKA_ICON", v) for v in range(8) if v != 3), ("LANELINE_LEFT", 4), ("LANELINE_RIGHT", 4),
+                       *((field, v) for field in CLUSTER_COLLISION for v in range(1, 8))]
 
 
 def cluster_frame(counter: int, values: dict[str, int] | None = None) -> bytes:
@@ -688,6 +692,32 @@ class TestHyundaiCanfdAngleSteeringBase(hyundai_common.HyundaiButtonBase, common
       if not hidden:
         self.assertTrue(self._tx(cluster_copy(cam)), (other, value))
 
+  def test_cluster_chime_kept_in_a_lane_departure(self):
+    # the double chime is hidden only as the camera's pausing LFA plays it: LKA_ICON gray, no orange line, no collision icon. Anything
+    # else in the frame and it stays, with the hands-off text beside it hidden or not
+    from opendbc.car.hyundai.hyundaicanfd import hide_cluster_prompts
+    self._engage()
+    lines = [(side, v) for side in ("LANELINE_LEFT", "LANELINE_RIGHT") for v in range(16)]
+    for a2 in (0, 1, 2):
+      for other, value in ((None, 0), *CLUSTER_CHIME_WARNS, *(line for line in lines if line[1] != 4)):
+        camera = {**CLUSTER_QUIET, "ALERTS_2": a2, "SOUNDS_4": 2, **({other: value} if other else {})}
+        self._cluster(41, camera)
+        hidden = (other, value) not in CLUSTER_CHIME_WARNS
+        self.assertEqual(hidden, self._tx(cluster_copy(cluster_frame(41, {**camera, "ALERTS_2": 0, "SOUNDS_4": 0}))), (a2, other, value))
+        if not hidden:
+          self.assertTrue(self._tx(cluster_copy(cluster_frame(41, {**camera, "ALERTS_2": 0}))), (a2, other, value))
+        dat = bytearray(cluster_frame(41, camera))  # openpilot's own rule for one frame hides exactly that
+        hide_cluster_prompts(dat, True, False)
+        self.assertEqual(0 if hidden else 2, dat[21] >> 4 & 7, (a2, other, value))
+
+  def test_cluster_lfa_cancel_with_a_chime_that_warns(self):
+    # the LFA cancel takes its double chime along only where that chime alone may be hidden. Without one a lane line changes nothing
+    self._engage()
+    self._wheels(0)
+    for field, value in CLUSTER_CHIME_WARNS:
+      self.assertFalse(self._lfa_cancel_hidden(SOUNDS_4=2, **{field: value}), (field, value))
+      self.assertEqual(field not in CLUSTER_COLLISION, self._lfa_cancel_hidden(**{field: value}), (field, value))
+
   def test_cluster_hide_prompts_together(self):
     # one copy may hide the hands-off text and its chime together, with the display edit; the other sounds stay
     self._engage()
@@ -747,8 +777,7 @@ class TestHyundaiCanfdAngleSteeringBase(hyundai_common.HyundaiButtonBase, common
         self.assertEqual(ok and prompt == 5, self._tx(cluster_copy(cluster_frame(74, {**camera, "ALERTS_5": 0, "ALERTS_2": 0, "SOUNDS_2": 0}))),
                          (controls, prompt))
 
-  LFA_CANCEL = {**CLUSTER_QUIET, **dict.fromkeys(("FCA_ICON", "FCA_ALT_ICON", "FCA_IMAGE", "BCA_LEFT", "BCA_RIGHT", "LCA_LEFT_ARROW",
-                                                  "LCA_RIGHT_ARROW"), 0), "ALERTS_2": 3, "SOUNDS_2": 6}
+  LFA_CANCEL = {**CLUSTER_QUIET, "ALERTS_2": 3, "SOUNDS_2": 6}
   LFA_CANCEL_HIDDEN = {"ALERTS_2": 0, "SOUNDS_2": 0, "SOUNDS_4": 0}
 
   def _lfa_cancel_hidden(self, counter=90, **other):

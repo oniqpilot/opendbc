@@ -499,12 +499,14 @@ static bool hyundai_canfd_spas_request_violation(const CANPacket_t *msg) {
 // In both modes the copy may also hide, while controls are allowed, the camera's prompts about its own LFA and SCC, which
 // openpilot replaces (its driver monitoring, its longitudinal): only 0 in place of the camera's value, never another value:
 //   - ALERTS_2 1 / 2 (keep hands on the steering wheel, red): the camera judges the LFA it believes it runs;
-//   - SOUNDS_4 2 (double chime): the camera's hands-off chime, only in a frame with no other alert (ALERTS_1, 3, 4, 5 0 and
-//     ALERTS_2 0, 1 or 2), so a chime that belongs to a collision or any other warning always stays;
+//   - SOUNDS_4 2 (double chime): the chime of the camera's pausing LFA, only in a frame with no other alert (ALERTS_1, 3, 4, 5 0
+//     and ALERTS_2 0, 1 or 2) and none of the signs of a lane departure or a collision (hyundai_canfd_cluster_pause_chime), so a
+//     chime that belongs to any warning always stays. LKA_ICON is one of them: a lane departure's chime starts 0.1 - 0.2 s before
+//     the line turns orange, with the icon green instead of gray from its first frame;
 //   - ALERTS_5 5 (use the switch or pedal to accelerate), openpilot longitudinal only: the camera's stalled SCC hold;
 //   - ALERTS_5 4 (smart cruise control conditions not met), openpilot longitudinal only: the camera's SCC refused the button
 //     press that openpilot took. No other field changes beside it: the hands-off chimes stay the camera's in that frame;
-//   - ALERTS_2 3 (lane following assist deactivated) with its fast beep SOUNDS_2 6, and SOUNDS_4 2 if it is there: the camera
+//   - ALERTS_2 3 (lane following assist deactivated) with its fast beep SOUNDS_2 6, and that double chime if it is there: the camera
 //     cancelled its own LFA because it saw no hands, while openpilot goes on steering. All together or none, only in a frame
 //     with no other alert, sound or collision icon, and only while hyundai_lfa_cancel_fresh runs: real MDPS frames, 50 from the
 //     last accepted steer request (LFA_ALT lvl2==2), 60 from the last wheel speeds at or below HYUNDAI_LFA_CANCEL_STOPPED
@@ -514,7 +516,7 @@ static bool hyundai_canfd_spas_request_violation(const CANPacket_t *msg) {
 //     26 s seen, whatever the hands do). Only in an unbroken run of such frames straight after a red one, at most
 //     HYUNDAI_CHIME_TAIL_FRAMES long, each with no other alert, sound or collision icon, so a warning ends the run at its first
 //     frame. In a frame with a lane departure (an orange line, SOUNDS_4) SOUNDS_2 stays the camera's, and the run goes on after
-//     it; SOUNDS_4 2 itself goes by its own rule above and may be hidden there. And only while the wheel's own touch sensor
+//     it; SOUNDS_4 2 itself goes by its own rule above. And only while the wheel's own touch sensor
 //     reads a hand (hyundai_canfd_hand_rx), which the panda sees for itself, or with the opt-in hyundai_canfd_watched_chime:
 //     openpilot's driver monitoring is on and openpilot alone answers for the driver looking ahead, the panda cannot see that.
 // Collision warnings (ALERTS_1, FCA / BCA / LCA), every other ALERTS_2 value (take control immediately, ...), SOUNDS_1 and
@@ -548,6 +550,7 @@ static bool hyundai_canfd_spas_request_violation(const CANPacket_t *msg) {
 #define HYUNDAI_CLUSTER_HANDS_OFF_CHIME 2U       // SOUNDS_4 DOUBLE CHIME
 #define HYUNDAI_CLUSTER_RED_CHIME 3U             // SOUNDS_2 of the red prompt
 #define HYUNDAI_CLUSTER_LANE_DEPARTURE 4U        // LANELINE_LEFT / LANELINE_RIGHT orange
+#define HYUNDAI_CLUSTER_LKA_GRAY 3U              // LKA_ICON
 #define HYUNDAI_CHIME_TAIL_FRAMES 600U           // camera frames (30 s) that chime may be silenced for after the text is gone
 #define HYUNDAI_CHIME_MAX_GAP_US 200000U         // between camera frames, for the run not to end
 #define HYUNDAI_CLUSTER_SCC_REFUSED_PROMPT 4U    // ALERTS_5 SMART_CRUISE_CONTROL_CONDITIONS_NOT_MET
@@ -629,6 +632,19 @@ static bool hyundai_canfd_cluster_collision_clear(const uint8_t *cam) {
          (hyundai_canfd_cluster_field(cam, 60U, 0x7U) == 0U);
 }
 
+// an orange lane line in a CCNC_0x161
+static bool hyundai_canfd_cluster_line_orange(const uint8_t *cam) {
+  return (hyundai_canfd_cluster_field(cam, 80U, 0xFU) == HYUNDAI_CLUSTER_LANE_DEPARTURE) ||
+         (hyundai_canfd_cluster_field(cam, 90U, 0xFU) == HYUNDAI_CLUSTER_LANE_DEPARTURE);
+}
+
+// the double chime as the camera's pausing LFA plays it: LKA_ICON gray, no orange line, no collision icon
+static bool hyundai_canfd_cluster_pause_chime(const uint8_t *cam) {
+  return (hyundai_canfd_cluster_field(cam, 172U, 0x7U) == HYUNDAI_CLUSTER_HANDS_OFF_CHIME) &&
+         (hyundai_canfd_cluster_field(cam, 30U, 0x7U) == HYUNDAI_CLUSTER_LKA_GRAY) &&
+         !hyundai_canfd_cluster_line_orange(cam) && hyundai_canfd_cluster_collision_clear(cam);
+}
+
 // the camera's latest 0x161 (gap: long after the one before): is it in the run of bare chimes straight after a red prompt
 static void hyundai_canfd_chime_tail(bool gap) {
   const uint8_t *cam = safety.hyundai_cluster_cam;
@@ -641,8 +657,7 @@ static void hyundai_canfd_chime_tail(bool gap) {
                            ((alerts_5 == 0U) || (alerts_5 == HYUNDAI_CLUSTER_SCC_HOLD_PROMPT)) &&
                            (hyundai_canfd_cluster_field(cam, 160U, 0xFU) == 0U) && (hyundai_canfd_cluster_field(cam, 168U, 0xFU) == 0U) &&
                            ((sounds_4 == 0U) || (sounds_4 == HYUNDAI_CLUSTER_HANDS_OFF_CHIME)) && hyundai_canfd_cluster_collision_clear(cam);
-  const bool lane_departure = (sounds_4 != 0U) || (hyundai_canfd_cluster_field(cam, 80U, 0xFU) == HYUNDAI_CLUSTER_LANE_DEPARTURE) ||
-                              (hyundai_canfd_cluster_field(cam, 90U, 0xFU) == HYUNDAI_CLUSTER_LANE_DEPARTURE);
+  const bool lane_departure = (sounds_4 != 0U) || hyundai_canfd_cluster_line_orange(cam);
   const bool tail = chime_alone && !gap && (alerts_2 == 0U) && (safety.hyundai_chime_frames > 0U);
   safety.hyundai_chime_tail = tail && !lane_departure;
   if (chime_alone && (alerts_2 == HYUNDAI_CLUSTER_HANDS_OFF_RED)) {
@@ -697,8 +712,8 @@ static bool hyundai_canfd_cluster_prompts_violation(const uint8_t *dat, const ui
   const bool alerts_2_hidden = controls && hands_off && (alerts_2 == 0U);
   const bool only_hands_off = (alerts_1 == 0U) && (alerts_3 == 0U) && (alerts_4 == 0U) && (cam_alerts_5 == 0U) &&
                               ((cam_alerts_2 == 0U) || hands_off);
-  const bool sounds_4_hidden = controls && only_hands_off && (cam_sounds_4 == HYUNDAI_CLUSTER_HANDS_OFF_CHIME) &&
-                               (sounds_4 == 0U);
+  const bool pause_chime = hyundai_canfd_cluster_pause_chime(cam);
+  const bool sounds_4_hidden = controls && only_hands_off && pause_chime && (sounds_4 == 0U);
   const uint8_t sounds_1 = hyundai_canfd_cluster_field(cam, 160U, 0xFU);
   const uint8_t sounds_3 = hyundai_canfd_cluster_field(cam, 168U, 0xFU);
   const bool collision_clear = hyundai_canfd_cluster_collision_clear(cam);
@@ -716,7 +731,7 @@ static bool hyundai_canfd_cluster_prompts_violation(const uint8_t *dat, const ui
 
   // the camera's LFA cancel: its text, beep and chime are all gone from the copy, and the frame says nothing else
   const bool lfa_cancel = (cam_alerts_2 == HYUNDAI_CLUSTER_LFA_CANCEL) && (cam_sounds_2 == HYUNDAI_CLUSTER_LFA_CANCEL_BEEP) &&
-                          ((cam_sounds_4 == 0U) || (cam_sounds_4 == HYUNDAI_CLUSTER_HANDS_OFF_CHIME)) &&
+                          ((cam_sounds_4 == 0U) || pause_chime) &&
                           (sounds_1 == 0U) && (sounds_3 == 0U) && red_chime_only && collision_clear;
   const bool lfa_cancel_hidden = controls && lfa_cancel && (safety.hyundai_lfa_cancel_fresh > 0U) &&
                                  (alerts_2 == 0U) && (sounds_2 == 0U) && (sounds_4 == 0U);
