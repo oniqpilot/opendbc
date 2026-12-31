@@ -14,7 +14,15 @@ from libcpp.vector cimport vector
 
 from opendbc.can.dbc import SignalType
 
-VERSION = 1  # native.py takes only this one: raise both when what a function takes or gives changes
+cdef extern from *:
+  """
+  #ifndef CAN_NATIVE_BUILD
+  #define CAN_NATIVE_BUILD ""
+  #endif
+  """
+  const char *CAN_NATIVE_BUILD
+
+BUILD = CAN_NATIVE_BUILD.decode()  # from SConscript: the sha256 of this file and the flags it was compiled with. native.py takes only its own
 
 
 def publish(list names, list values, list history, dict latest, dict timestamps, nanos):

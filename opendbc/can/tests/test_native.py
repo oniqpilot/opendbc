@@ -1,13 +1,15 @@
 """The compiled CAN loops against the Python ones: the same bits for every value, frame and packed byte."""
+import hashlib
+import importlib.machinery
 import importlib.util
 import logging
 import math
 import os
 import random
 import struct
-import sys
 import types
 import unittest
+from pathlib import Path
 from typing import Any
 from unittest import mock
 
@@ -178,28 +180,46 @@ class TestCompiled(unittest.TestCase):
 
 
 class TestChoice(unittest.TestCase):
-  """native.py takes the compiled part whole or not at all."""
-  def load(self, module=None, env="1"):
+  """native.py takes the compiled part whole and built from the source beside it, or not at all."""
+  SOURCE = Path(native.__file__).with_name("_can_native.pyx")
+  SUM = hashlib.sha256(SOURCE.read_bytes()).hexdigest()
+  GOOD = f"{SUM},-fno-fast-math,-ffp-contract=off"
+
+  def load(self, env="1", there=True, **module):
+    """native.py as a process finds it: with (or without) this interpreter's file, holding these names"""
     spec = importlib.util.find_spec("opendbc.can.native")
     assert spec is not None and spec.loader is not None
     fresh = importlib.util.module_from_spec(spec)
-    with mock.patch.dict(os.environ, {"OPENDBC_NATIVE_CAN": env}), mock.patch.dict(sys.modules, {"opendbc.can._can_native": module}):
+    self.asked = []
+    with mock.patch.dict(os.environ, {"OPENDBC_NATIVE_CAN": env}), \
+         mock.patch.object(Path, "is_file", lambda path: self.asked.append(path) or there), \
+         mock.patch.object(importlib, "import_module", return_value=types.SimpleNamespace(**module)) as imported:
       spec.loader.exec_module(fresh)
+    self.imported = imported.called
     return fresh
 
   def in_python(self, fresh, reason):
-    self.assertEqual((fresh.BACKEND, fresh.Decoder, fresh.WriteField, fresh.publish), ("python", None, None, None))
+    self.assertEqual((fresh.BACKEND, fresh.Decoder, fresh.WriteField, fresh.publish, fresh.BUILD), ("python", None, None, None, ""))
     self.assertIn(reason, fresh.REASON)
 
-  def test_missing_old_partial_or_switched_off_is_python(self):
-    self.in_python(self.load(None), "ModuleNotFoundError")
-    self.in_python(self.load(types.SimpleNamespace(VERSION=native.VERSION + 1, Decoder=1, WriteField=1, publish=1)), "version")
-    self.in_python(self.load(types.SimpleNamespace(VERSION=native.VERSION, Decoder=1, WriteField=1)), "publish")
-    self.in_python(self.load(types.SimpleNamespace(VERSION=native.VERSION, Decoder=1, WriteField=1, publish=1), env="0"), "OPENDBC_NATIVE_CAN")
+  def test_whole_and_of_this_source_is_taken(self):
+    fresh = self.load(BUILD=self.GOOD, Decoder=1, WriteField=2, publish=3)
+    self.assertEqual((fresh.BACKEND, fresh.REASON, fresh.Decoder, fresh.WriteField, fresh.publish, fresh.BUILD), ("cython", "", 1, 2, 3, self.GOOD))
 
-  def test_whole_is_taken(self):
-    fresh = self.load(types.SimpleNamespace(VERSION=native.VERSION, Decoder=1, WriteField=2, publish=3))
-    self.assertEqual((fresh.BACKEND, fresh.REASON, fresh.Decoder, fresh.WriteField, fresh.publish), ("cython", "", 1, 2, 3))
+  def test_another_source_or_other_flags_are_python(self):
+    for build in ("", self.SUM, "0" * 64 + self.GOOD[64:], self.GOOD.replace("=off", "=fast"), self.GOOD + ",-ffast-math", f"{self.SUM},-ffp-contract=off"):
+      self.in_python(self.load(BUILD=build, Decoder=1, WriteField=1, publish=1), f"is built from {build or 'an unknown source'}, not from {self.GOOD}")
+    self.in_python(self.load(Decoder=1, WriteField=1, publish=1), "BUILD")  # one from before the sum
+
+  def test_only_the_file_of_this_interpreter_is_opened(self):
+    self.in_python(self.load(there=False, BUILD=self.GOOD, Decoder=1, WriteField=1, publish=1), "ImportError: no _can_native.")
+    self.assertFalse(self.imported)
+    self.assertEqual(self.asked, [self.SOURCE.with_name("_can_native" + importlib.machinery.EXTENSION_SUFFIXES[0])])
+
+  def test_partial_or_switched_off_is_python(self):
+    self.in_python(self.load(BUILD=self.GOOD, Decoder=1, WriteField=1), "publish")
+    self.in_python(self.load(env="0", BUILD=self.GOOD, Decoder=1, WriteField=1, publish=1), "OPENDBC_NATIVE_CAN")
+    self.assertFalse(self.imported)
 
 
 if __name__ == "__main__":
