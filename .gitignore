@@ -21,6 +21,7 @@ __pycache__/
 *.profraw
 opendbc/can/build/
 opendbc/can/obj/
+opendbc/can/*_pyx.cpp
 opendbc/dbc/*_generated.dbc
 
 cppcheck-addon-ctu-file-list

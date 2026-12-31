@@ -1,0 +1,8 @@
+Import('envCython')
+
+# Contracted or reordered floating point would change the last bit of a value against the Python loops
+native_env = envCython.Clone()
+native_env.Append(CCFLAGS=['-fno-fast-math', '-ffp-contract=off'])
+pyx, cpp = File('_can_native.pyx'), File('_can_native_pyx.cpp')
+native_env.Command(cpp, pyx, f'cython --cplus -o {cpp.get_labspath()} {pyx.get_labspath()}')
+native_env.Program('_can_native.so', cpp)
