@@ -1,0 +1,19 @@
+import hashlib
+import re
+import sysconfig
+
+Import('envCython')
+
+# Contracted or reordered floating point would change the last bit of a value against the Python loops
+native_env = envCython.Clone()
+native_env.Append(CCFLAGS=['-fno-fast-math', '-ffp-contract=off'])
+pyx, cpp = File('_can_native.pyx'), File('_can_native_pyx.cpp')
+
+# native.py takes the file only with the sum of this source and these flags: those that change numbers, of all that the compiler gets
+flags = [str(f) for f in native_env.Flatten([native_env['CXXFLAGS'], native_env['CCFLAGS']])]
+flags = [f for f in flags if re.match(r'-Ofast|-f.*(math|fp-|reciprocal|signed-zeros|honor)', f)]
+build = ','.join([hashlib.sha256(pyx.srcnode().get_contents()).hexdigest(), *flags])
+native_env.Append(CPPDEFINES=[('CAN_NATIVE_BUILD', f'\\"{build}\\"')])
+
+native_env.Command(cpp, pyx, f'cython --cplus -o {cpp.get_labspath()} {pyx.get_labspath()}')
+native_env.Program(f"_can_native{sysconfig.get_config_var('EXT_SUFFIX')}", cpp)

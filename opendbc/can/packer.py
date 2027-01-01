@@ -2,6 +2,7 @@ import math
 from collections.abc import Mapping
 
 from opendbc.car.carlog import carlog
+from opendbc.can import native
 from opendbc.can.dbc import DBC, Signal, SignalType
 
 
@@ -9,12 +10,25 @@ class CANPacker:
   def __init__(self, dbc_name: str):
     self.dbc = DBC(dbc_name)
     self.counters: dict[int, int] = {}
+    self._plans: dict[int, tuple[dict, list[Signal], list[Signal]]] = {}
+
+  def _plan(self, address: int):
+    """What pack() needs of a message's layout: its compiled fields (empty without native code), counters and checksums."""
+    plan = self._plans.get(address)
+    if plan is None:
+      msg = self.dbc.addr_to_msg[address]
+      fields = {name: native.WriteField(sig, msg.size) for name, sig in msg.sigs.items()} if native.WriteField is not None else {}
+      # a counter may be split across signals
+      plan = self._plans[address] = (fields, [s for s in msg.sigs.values() if s.type == SignalType.COUNTER or s.name == "COUNTER"],
+                                     [s for s in msg.sigs.values() if s.calc_checksum])
+    return plan
 
   def pack(self, address: int, values: Mapping[str, float]) -> bytearray:
     msg = self.dbc.addr_to_msg.get(address)
     if msg is None:
       carlog.error(f"msg not found for {address=}")
       return bytearray()
+    fields, counter_sigs, checksum_sigs = self._plan(address)
     dat = bytearray(msg.size)
     counter_set = False
     for name, value in values.items():
@@ -22,25 +36,22 @@ class CANPacker:
       if sig is None:
         carlog.error(f"unknown signal {name=} in {msg.name}")
         continue
-      ival = int(math.floor((value - sig.offset) / sig.factor + 0.5))
-      if ival < 0:
-        ival = (1 << sig.size) + ival
-      set_value(dat, sig, ival)
+      if not fields or not fields[name].write(dat, value):
+        ival = int(math.floor((value - sig.offset) / sig.factor + 0.5))
+        if ival < 0:
+          ival = (1 << sig.size) + ival
+        set_value(dat, sig, ival)
       if sig.type == SignalType.COUNTER or sig.name == "COUNTER":
         counter_set = True
-    # a counter may be split across signals
-    counter_sigs = [s for s in msg.sigs.values() if s.type == SignalType.COUNTER or s.name == "COUNTER"]
     if counter_set:
       self.counters[address] = sum(s.get_raw_value(dat) << s.counter_shift for s in counter_sigs)
     elif counter_sigs:
       counter = self.counters.get(address, 0)
       for sig in counter_sigs:
-        set_value(dat, sig, counter >> sig.counter_shift)
+        set_raw(fields, dat, sig, counter >> sig.counter_shift)
       self.counters[address] = (counter + 1) % (counter_sigs[0].max_counter + 1)
-    for sig in msg.sigs.values():
-      if sig.calc_checksum:
-        checksum = sig.calc_checksum(address, sig, dat)
-        set_value(dat, sig, checksum)
+    for sig in checksum_sigs:
+      set_raw(fields, dat, sig, sig.calc_checksum(address, sig, dat))
     return dat
 
   def make_can_msg(self, name_or_addr, bus: int, values: Mapping[str, float]):
@@ -56,6 +67,11 @@ class CANPacker:
     if len(dat) == 0:
       return 0, b'', bus
     return addr, bytes(dat), bus
+
+
+def set_raw(fields: dict, msg: bytearray, sig: Signal, ival: int) -> None:
+  if not fields or not fields[sig.name].write_raw(msg, ival):
+    set_value(msg, sig, ival)
 
 
 def set_value(msg: bytearray, sig: Signal, ival: int) -> None:
