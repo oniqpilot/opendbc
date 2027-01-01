@@ -4,7 +4,7 @@ import unittest
 
 from opendbc.car.hyundai.steer_release import LIGHT_HAND_FRAMES, SETTLED_FRAMES
 from opendbc.car.hyundai.steer_watch import (HANDS_FRAMES, HANDS_FRAMES_PAST_LIMIT, LET_GO_FRAMES, LET_GO_TORQUE_FRAMES,
-                                             STEER_WATCH_FRAMES, LetGo, SteerWatch)
+                                             STEER_WATCH_FRAMES, LetGo, Resting, SteerWatch)
 from opendbc.car.hyundai.tests.test_angle_echo import MDPS_TIMEOUT_FRAMES, LossyLoop, turn
 
 DRIVER_TORQUE = 400.
@@ -153,8 +153,15 @@ class TestSteerWatch(unittest.TestCase):
         return loop
     self.fail('never let go')
 
+  def test_let_go_with_no_hand_under_15_kph_steers_again(self):
+    # before there is anything to tell (track_return.py)
+    for sign in (1, -1):
+      loop = self.let_go(8, 80. * sign)
+      self.assertEqual(self.run_frames(loop, 150, 80. * sign), [])
+      self.assertEqual(loop.log[-130][1], 2)
+
   def test_let_go_with_no_hand_is_told_once(self):
-    for kph in (8, 25, 35):
+    for kph in (16, 25, 35):
       for sign in (1, -1):
         with self.subTest(kph=kph, sign=sign):
           loop = self.let_go(kph, 80. * sign)
@@ -256,6 +263,89 @@ class TestSteerWatch(unittest.TestCase):
     levels = [level for _, level, *_ in loop.log]
     let_go = next(i for i in range(1, len(levels)) if levels[i - 1:i + 1] == [2, 1])
     self.assertLess(let_go + LET_GO_FRAMES, len(levels) - 50)
+
+  def resting(self, loop, n, request, **kw):
+    """the frames on which the quiet line is asked for"""
+    on = []
+    for i in range(n):
+      loop.frame(request, **kw)
+      if loop.CI.CC.steer_watch.resting.told:
+        on.append(i)
+    return on
+
+  def test_resting_is_told_in_a_held_start(self):
+    # .5 s without steering, a light hand, the wheel far from the request: where LetGo says nothing. Until it steers; it never touches the alert
+    for side in (1, -1):
+      loop = self.loop(25)
+      self.run_frames(loop, 30, steer=False)
+      loop.driver_wheel = 0.
+      on = self.resting(loop, 320, 60. * side)
+      self.assertAlmostEqual(on[0], 50, delta=2)
+      self.assertEqual(on, list(range(on[0], on[-1] + 1)))
+      self.assertAlmostEqual(on[-1], 300, delta=3)
+      self.assertFalse(loop.CI.CC.steer_watch.alert)
+
+  def test_resting_is_told_when_the_hand_gets_light_later(self):
+    # he pushed against the request when it let go, so LetGo stays quiet for the whole hold
+    loop = self.loop(25)
+    for i in range(300):
+      loop.frame(min(i * .5, 80.))
+    loop.driver_wheel, loop.torque = 35., -LIGHT_HAND
+    while loop.frame(80.)[1] == 2:
+      pass
+    self.assertEqual(self.resting(loop, 100, 80.), [])
+    loop.torque = 0.
+    on = self.resting(loop, 100, 80.)
+    self.assertLess(on[0], 50 + LET_GO_TORQUE_FRAMES)
+    self.assertFalse(loop.CI.CC.steer_watch.alert)
+    loop.torque = DRIVER_TORQUE
+    self.assertLess(self.resting(loop, 60, 80.)[-1], LET_GO_TORQUE_FRAMES)  # he has the wheel
+
+  def test_resting_ends_when_not_asked_to_steer(self):
+    for how in ('brake', 'standstill', 'disengaged'):
+      with self.subTest(how=how):
+        loop = self.loop(25)
+        self.run_frames(loop, 30, steer=False)
+        loop.driver_wheel = 0.
+        self.assertTrue(self.resting(loop, 100, 60.))
+        if how == 'brake':
+          loop.bench.values['TCS']['DriverBraking'] = 1
+        elif how == 'standstill':
+          loop.set_speed(0.)
+        self.assertLess(len(self.resting(loop, 60, 60., steer=how != 'disengaged')), 10)  # the wheels still turn for a moment
+        self.assertFalse(loop.CI.CC.steer_watch.resting.told)
+
+  def test_resting_thresholds(self):
+    def told(frames, behind=45., hand=0., steering=False, wanted=True):
+      r = Resting()
+      for _ in range(frames):
+        r.update(wanted, steering, behind, hand)
+      return r.told
+    self.assertFalse(told(49))
+    for side in (1, -1):
+      self.assertTrue(told(50, behind=31. * side))
+      self.assertFalse(told(500, behind=30. * side))
+      self.assertTrue(told(50, hand=149. * side))
+      self.assertFalse(told(500, hand=150. * side))
+    self.assertFalse(told(500, steering=True) or told(500, wanted=False))
+
+  def test_resting_can_be_read(self):
+    # steering comes .1 s after the words: they stay for a second in all. Later than that they go at once, and a hand or the brake ends them at any time
+    for before, after in ((10, 90), (150, 0)):
+      r = Resting()
+      for _ in range(49 + before):
+        r.update(True, False, 45., 0.)
+      on = 0
+      for _ in range(300):
+        r.update(True, True, 45., 0.)
+        on += r.told
+      self.assertEqual(on, after)
+    for wanted, hand in ((False, 0.), (True, 200.)):
+      r = Resting()
+      for _ in range(60):
+        r.update(True, False, 45., 0.)
+      r.update(wanted, True, 45., hand)
+      self.assertFalse(r.told)
 
   def test_let_go_told_through_the_shaking(self):
     # the wheel's shaking (12-24 11:25:50: over 250 counts both ways) reads as steeringPressed, and must not keep it quiet

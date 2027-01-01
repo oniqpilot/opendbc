@@ -12,6 +12,8 @@ Quiet while the driver steers and for a while after, as the hand torque comes an
 nearly every case in the recorded drives is the driver unwinding a tight turn.
 
 And a third, LetGo: the car gets it, but openpilot itself let go of a wheel it was steering, far from where it should be.
+
+Apart from these, and never part of the alert, Resting: openpilot holds (start check, tracking hold) and the hand is light. A quiet line for the screen.
 """
 from collections import deque
 
@@ -23,6 +25,8 @@ LET_GO_FRAMES = 10
 LET_GO_AGREE_ANGLE, LET_GO_AGREE_FRAMES = 15., 20  # as the start check (CarControllerParams.START_AGREE_*)
 LET_GO_HAND = 150  # torque sensor counts, the mean of LET_GO_TORQUE_FRAMES: the wheel's shaking averages out, a hand doesn't
 LET_GO_TORQUE_FRAMES = 30
+RESTING_FRAMES = 50
+RESTING_SHOWN_FRAMES = 100
 
 
 class LetGo:
@@ -60,6 +64,22 @@ class LetGo:
       self.alert = False
 
 
+class Resting:
+  """openpilot is asked to steer and does not, for RESTING_FRAMES, with a light hand on the wheel and the wheel far from the request: whatever hold it is, and
+  all through it, where LetGo decides once. From then until it steers again, a hand comes or it isn't asked to steer, but for a steering that comes at once
+  long enough to be read."""
+  def __init__(self):
+    self.told = False
+    self.frames = 0  # in a row that call for it
+    self.shown = 0
+
+  def update(self, wanted: bool, steering: bool, behind: float, hand: float):
+    light = abs(hand) < LET_GO_HAND
+    self.frames = self.frames + 1 if wanted and not steering and light and abs(behind) > LET_GO_ANGLE else 0
+    self.told = self.frames >= RESTING_FRAMES or self.told and wanted and light and (not steering or self.shown < RESTING_SHOWN_FRAMES)
+    self.shown = self.shown + 1 if self.told else 0
+
+
 class SteerWatch:
   def __init__(self):
     self.alert = False
@@ -70,6 +90,7 @@ class SteerWatch:
     self.steering_accepted = 0  # the same for level 2, past the limit
     self.hands_off = HANDS_FRAMES_PAST_LIMIT  # frames since the driver steered
     self.let_go = LetGo()
+    self.resting = Resting()
     self.returning = False  # the MDPS let go and does not steer again yet
 
   def update(self, echoes: list[tuple[int, bool]], wanted: bool, past_limit: bool, driver: bool,
@@ -90,7 +111,9 @@ class SteerWatch:
     if not wanted or not past_limit:
       self.steering_accepted = self.sent
     self.hands_off = 0 if driver else self.hands_off + 1
-    self.let_go.update(wanted, len(self.steering) > 0 and self.steering[-1], behind, torque)
+    steering = len(self.steering) > 0 and self.steering[-1]
+    self.let_go.update(wanted, steering, behind, torque)
+    self.resting.update(wanted, steering, behind, sum(self.let_go.torques) / len(self.let_go.torques))
     self.alert = (self.returning or self.let_go.alert or
                   self.sent - self.accepted >= STEER_WATCH_FRAMES and self.hands_off >= HANDS_FRAMES or
                   self.sent - self.steering_accepted >= STEER_WATCH_FRAMES and self.hands_off >= HANDS_FRAMES_PAST_LIMIT)
