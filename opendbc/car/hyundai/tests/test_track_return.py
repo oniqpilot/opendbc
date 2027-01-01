@@ -2,11 +2,13 @@
 safety."""
 import math
 import unittest
+from unittest import mock
 
 from opendbc.car.hyundai.carcontroller import get_safety_CP
 from opendbc.car.hyundai.tests.test_angle_echo import LossyLoop
-from opendbc.car.hyundai.tests.test_hyundai_ioniq9_controller import KPH
+from opendbc.car.hyundai.tests.test_hyundai_ioniq9_controller import KPH, MDPS
 from opendbc.car.hyundai.values import CarControllerParams as P
+from opendbc.car.lateral import get_max_angle_delta_vm
 from opendbc.car.vehicle_model import VehicleModel
 
 # the accepted rule, written out rather than read from track_return.py, so a changed constant fails here
@@ -242,6 +244,286 @@ class TestTrackReturn(unittest.TestCase):
         self.assertEqual({x[1] for x in self.run_frames(loop, 30, steer=how != 'disengaged')[5:]}, {1})
         back = loop.CI.CC.track_return
         self.assertFalse(back.active or back.held or back.agreed)
+
+  def light(self, kph=8, side=1, frames=0):
+    """held() with the hand light for so many frames since"""
+    loop = self.held(kph, side)
+    loop.torque = 0.
+    self.run_frames(loop, frames)
+    return loop
+
+  @staticmethod
+  def drop_mdps(loop, missing):
+    """the MDPS frames of these coming frames, counted from 0, never arrive"""
+    frames, now = loop.bench.frames, loop.now
+    loop.bench.frames = lambda: [f for f in frames() if f.address != MDPS or not missing(loop.now - now - 1)]
+
+  def test_a_torque_that_is_only_still_there_is_no_light_hand(self):
+    for side in (1, -1):
+      for before in (5, 15, 17):
+        with self.subTest(side=side, before=before):
+          loop = self.light(side=side, frames=before)
+          self.assertEqual(loop.log[-1][1], 1)
+          self.drop_mdps(loop, lambda i: True)
+          loop.torque = -side * FIRM
+          self.assertEqual({x[1] for x in self.run_frames(loop, 40)}, {1})
+
+  def test_a_gap_begins_the_look_at_the_hand_anew(self):
+    loop = self.light(frames=15)
+    self.drop_mdps(loop, lambda i: i < 8)
+    levels = [x[1] for x in self.run_frames(loop, 60)]
+    self.assertAlmostEqual(levels.index(2), 8 + HAND_FRAMES, delta=1)
+    # one that is late now and then is no gap
+    loop = self.light()
+    self.drop_mdps(loop, lambda i: i % 4 == 3)
+    self.assertIn(2, {x[1] for x in self.run_frames(loop, HAND_FRAMES + 12)})
+
+  def test_it_does_not_begin_on_a_torque_from_before(self):
+    # everything else has been right for long but the speed, and that comes while no torque does
+    loop = self.held(17)
+    loop.torque = 0.
+    self.assertEqual(self.run_frames(loop, 60)[-1][1], 1)
+    self.drop_mdps(loop, lambda i: i < 4)
+    loop.set_speed(8 * KPH)
+    levels = [x[1] for x in self.run_frames(loop, 10)]
+    self.assertEqual(set(levels[:4]), {1})
+    self.assertEqual(set(levels[5:]), {2})
+
+  def test_a_torque_that_is_no_torque_is_no_light_hand(self):
+    # raw 8190 and 8191, "reserved" and "error indicator": once among a steady lean that is not light, and for good
+    for side in (1, -1):
+      for value in (4095., 4096.):
+        for frames in (1, 60):
+          with self.subTest(side=side, value=value, frames=frames):
+            loop = self.held(8, side)
+            loop.torque = -side * 140.
+            self.assertEqual(self.run_frames(loop, 60)[-1][1], 1)
+            loop.torque = value
+            self.assertEqual({x[1] for x in self.run_frames(loop, frames)}, {1})
+            loop.torque = -side * 140.
+            self.assertEqual({x[1] for x in self.run_frames(loop, 60)}, {1})
+    loop = self.light(frames=15)
+    loop.torque = 4096.
+    self.run_frames(loop, 1)
+    loop.torque = 0.
+    self.assertAlmostEqual([x[1] for x in self.run_frames(loop, 60)].index(2), HAND_FRAMES - 1, delta=1)
+
+  def test_losing_sight_of_the_hand_on_the_way_back_hands_it_back(self):
+    for how in ('missing', 'error'):
+      with self.subTest(how=how):
+        loop = self.light(frames=40)
+        self.assertTrue(loop.CI.CC.track_return.active)
+        if how == 'missing':
+          self.drop_mdps(loop, lambda i: i < 12)
+        else:
+          loop.torque = 4096.
+        levels = [x[1] for x in self.run_frames(loop, 12)]
+        self.assertFalse(loop.CI.CC.track_return.active)
+        self.assertEqual(levels[-1], 1)
+        loop.torque = 0.
+        self.assertIn(2, {x[1] for x in self.run_frames(loop, HAND_FRAMES + 10, come=.1)})  # seen again
+
+  def fault(self, loop, signal):
+    """one frame with a fault of the MDPS that controlsd has not seen yet"""
+    apply, values = loop.CI.apply, loop.bench.values['MDPS']
+    frames = loop.bench.frames
+
+    def faulty():
+      values.update(signal)
+      return frames()
+
+    def old_control(CC, now):
+      CC = CC.as_builder()
+      CC.latActive = True
+      return apply(CC.as_reader(), now)
+    loop.bench.frames, loop.CI.apply = faulty, old_control
+    loop.frame(self.request)
+    self.assertTrue(loop.cs.steerFaultTemporary)
+    loop.bench.frames, loop.CI.apply = frames, apply
+    values.update(dict.fromkeys(signal, 0))
+
+  def test_a_fault_of_the_mdps_ends_no_hold(self):
+    # seen first in the very frame in which the hold would end, and before and after it
+    for signal in ({'MDPS_ADAS_AciFltSig_Lv2': 2}, {'MDPS_ADAS_AciFltSig_Lv2': 1}, {'MDPS_LkaFailSta': 1}):
+      ends = [x[1] for x in self.run_frames(self.light(), 60)].index(2)
+      for at in (ends - 1, ends):
+        with self.subTest(signal=signal, at=at):
+          loop = self.light(frames=at)
+          self.fault(loop, signal)
+          self.assertEqual(loop.log[-1][1], 1)
+          back = loop.CI.CC.track_return
+          self.assertFalse(back.active or back.held or back.agreed)
+
+  def test_a_fault_of_the_mdps_ends_the_way_back(self):
+    loop = self.light(frames=40)
+    self.assertTrue(loop.CI.CC.track_return.active)
+    self.fault(loop, {'MDPS_LkaFailSta': 1})
+    back = loop.CI.CC.track_return
+    self.assertFalse(back.active or back.held or back.agreed)
+    self.assertTrue(loop.CI.CC.start_held)
+    self.assertEqual({x[1] for x in self.run_frames(loop, 100)[1:]}, {1})
+
+  def test_a_wheel_that_does_not_come_near_the_angle_limit(self):
+    # the command cannot go past 175 deg: closer to the wheel than it would be elsewhere, and the wheel is as held
+    for side in (1, -1):
+      for wheel in (158., 168.):
+        with self.subTest(side=side, wheel=wheel):
+          loop = self.light(side=side)
+          loop.driver_wheel, self.request = side * wheel, side * 210.
+          log = self.run_frames(loop, 250)
+          first = next(i for i, x in enumerate(log) if x[1] == 2)
+          self.assertLess(next(i for i, x in enumerate(log) if i > first and x[1] == 1) - first, P.SOFT_START_FRAMES + 50 + 20)
+          self.assertFalse(loop.CI.CC.track_return.active)
+          self.assertEqual({x[1] for x in log[first + 105:]}, {1})
+
+  def test_a_wheel_that_is_as_far_as_it_can_go_is_there(self):
+    loop = self.light()
+    loop.driver_wheel, self.request = 172., 210.
+    self.assertEqual({x[1] for x in self.run_frames(loop, 200)[HAND_FRAMES:]}, {2})
+    self.assertFalse(loop.CI.CC.track_return.active)
+
+  def test_a_wheel_that_does_not_come_the_last_bit(self):
+    for off in (6., 10., 14.):
+      with self.subTest(off=off):
+        loop = self.light(frames=30)
+        self.assertTrue(loop.CI.CC.track_return.active)
+        self.request = loop.wheel + off
+        self.assertIn(1, {x[1] for x in self.run_frames(loop, P.SOFT_START_FRAMES + 50 + 25)})
+        self.assertFalse(loop.CI.CC.track_return.active)
+
+  def test_a_wheel_that_passes_the_limit_on_the_way_back(self):
+    loop = self.light(side=-1, frames=45)
+    self.assertTrue(loop.CI.CC.track_return.active)
+    loop.driver_wheel = 190.
+    self.run_frames(loop, 1)
+    self.assertFalse(loop.CI.CC.track_return.active)
+    self.assertEqual({x[1] for x in self.run_frames(loop, 100)[15:]}, {1})
+
+  def test_the_jerk_holds_at_every_speed_of_the_way_back(self):
+    vm = VehicleModel(get_safety_CP())
+    loop = self.light(14, frames=30)
+    self.assertTrue(loop.CI.CC.track_return.active)
+    for i in range(720):
+      loop.set_speed((14 + i * .05) * KPH)
+      self.run_frames(loop, 1, come=.027)
+    self.request = 120.
+    self.run_frames(loop, 10, come=.15)
+    self.assertTrue(loop.CI.CC.track_return.active)
+    log = self.run_frames(loop, 31, come=.15)  # the command is still clear of the sideways acceleration limit
+    allowed = get_max_angle_delta_vm(loop.cs.vEgoRaw, vm, loop.CI.CC.params) * JERK / P.ANGLE_LIMITS.MAX_LATERAL_JERK
+    self.assertLess(allowed, .09)
+    self.assertLessEqual(abs(log[-1][0] - log[0][0]), 30 * allowed + .1)  # a command is a whole .1 deg
+    self.assertGreater(abs(log[-1][0] - log[0][0]), 30 * allowed * .9)
+
+  def test_a_command_that_reached_the_request_is_no_agreement(self):
+    # a start that never agreed creeps to a request 25 deg off, the wheel held still. Then the request goes farther: held for the whole time as ever
+    for side in (1, -1):
+      loop = LossyLoop(8)
+      loop.driver_wheel, self.request = 0., 25. * side
+      self.run_frames(loop, 10, steer=False)
+      self.assertEqual(self.run_frames(loop, 580)[-1][:2], (25. * side, 2))
+      self.assertFalse(loop.CI.CC.track_return.agreed)
+      self.request = 60. * side
+      levels = [x[1] for x in self.run_frames(loop, 300)]
+      stop = levels.index(1)
+      self.assertEqual(set(levels[stop:]), {1})
+      # once the creep is over and the wheel itself has come there, it counts, but not for passing by
+      self.request = 25. * side
+      self.run_frames(loop, 600)
+      self.assertFalse(loop.CI.CC.start_slow or loop.CI.CC.track_return.agreed)
+      for frames, agreed in ((P.START_AGREE_FRAMES - 5, False), (P.START_AGREE_FRAMES + 1, True)):
+        loop.driver_wheel = 15. * side
+        self.run_frames(loop, frames)
+        loop.driver_wheel = 0.
+        self.run_frames(loop, 5)
+        self.assertEqual(loop.CI.CC.track_return.agreed, agreed)
+
+  def test_a_request_that_passes_the_wheel_in_the_creep_is_no_agreement(self):
+    # a start past its 3 s: the command still creeps while the request comes by the wheel for a third of a second and goes again
+    for side in (1, -1):
+      with self.subTest(side=side):
+        loop = LossyLoop(8)
+        loop.driver_wheel, self.request = 0., 90. * side
+        self.run_frames(loop, 10, steer=False)
+        self.assertEqual(self.run_frames(loop, P.START_HOLD_MAX_FRAMES + 60)[-1][1], 2)
+        self.request = 10. * side
+        self.run_frames(loop, 35)
+        self.assertTrue(loop.CI.CC.start_slow)
+        self.assertFalse(loop.CI.CC.track_return.agreed)
+        self.request = 90. * side
+        log = self.run_frames(loop, 700)
+        stop = next(i for i, x in enumerate(log) if x[1] == 1)
+        self.assertEqual({x[1] for x in log[stop:stop + P.START_HOLD_MAX_FRAMES - 20]}, {1})
+
+  def first_gains(self, loop):
+    """the gains of the first steering frames of a start that agrees at once"""
+    self.request = loop.wheel
+    log = self.run_frames(loop, 130)
+    first = next(i for i, x in enumerate(log) if x[1] == 2)
+    return [x[2] for x in log[first:first + 20]]
+
+  def test_its_soft_start_is_its_own(self):
+    ordinary = [P.ANGLE_GAIN_MIN + P.ANGLE_GAIN_STEP_UP * i for i in range(20)]
+    for how in ('disengaged', 'brake', 'standstill', 'hand', 'on the request'):
+      for frames in (22, 32):  # right after it began to steer, and in the middle of the wait
+        with self.subTest(how=how, frames=frames):
+          loop = self.light(frames=frames)
+          back = loop.CI.CC.track_return
+          self.assertTrue(back.active and loop.CI.CC.soft_start)
+          if how == 'on the request':
+            self.request = loop.wheel
+            self.run_frames(loop, 2)
+            self.assertTrue(loop.CI.CC.soft_start and not back.active)
+          if how in ('disengaged', 'on the request'):
+            self.run_frames(loop, 3, steer=False)
+          elif how == 'brake':
+            loop.bench.values['TCS']['DriverBraking'] = 1
+            self.run_frames(loop, 3)
+            loop.bench.values['TCS']['DriverBraking'] = 0
+            self.run_frames(loop, 3, steer=False)
+            loop.engage()
+          elif how == 'standstill':
+            loop.set_speed(0.)
+            self.run_frames(loop, 30)
+            loop.set_speed(8 * KPH)
+          else:
+            loop.torque = -240.
+            self.run_frames(loop, HAND_FRAMES + 15)
+            self.assertFalse(back.active)
+          self.assertFalse(loop.CI.CC.soft_start)
+          if how != 'hand':
+            self.assertEqual(self.first_gains(loop), ordinary)
+
+  def test_the_soft_start_of_a_hard_hand_or_a_fault_stays(self):
+    for why in ('steeringDisengage', 'steerFaultTemporary'):
+      for when in ('before', 'on the way back'):
+        with self.subTest(why=why, when=when):
+          loop = self.light(frames=18 if when == 'before' else 32)
+          CC = loop.CI.CC
+          self.assertEqual(CC.track_return.active, when != 'before')
+          update = loop.CI.CS.update
+
+          def told(*args, update=update, why=why):
+            ret = update(*args)
+            setattr(ret, why, True)
+            return ret
+          with mock.patch.object(loop.CI.CS, 'update', told):
+            loop.frame(self.request)
+          self.run_frames(loop, 3, steer=False)
+          self.assertTrue(CC.soft_start)
+          self.assertEqual(self.first_gains(loop), [P.ANGLE_GAIN_MIN] * 20)
+
+  def test_the_soft_start_it_finds_is_not_its_own(self):
+    # one asked for before the way back began and not over yet: it takes frames the panda refuses in the start before, so it is set here
+    loop = self.light(frames=5)
+    CC = loop.CI.CC
+    self.assertFalse(CC.soft_start)
+    CC.soft_start = True
+    self.run_frames(loop, 27)
+    self.assertTrue(CC.track_return.active)
+    self.run_frames(loop, 3, steer=False)
+    self.assertTrue(CC.soft_start)
+    self.assertEqual(self.first_gains(loop), [P.ANGLE_GAIN_MIN] * 20)
 
 
 if __name__ == '__main__':
