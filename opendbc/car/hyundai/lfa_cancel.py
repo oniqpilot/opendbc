@@ -1,9 +1,11 @@
-"""When the cluster copy may hide the camera's "lane following assist deactivated" (CCNC_0x161 ALERTS_2 3 with its fast beep).
+"""When the cluster copy may hide the camera's "lane following assist deactivated" (CCNC_0x161 ALERTS_2 3 with its fast beep), and its
+"highway driving assist deactivated" (4, the same beep).
 
 The camera sees no hands on the wheel, asks for them (ALERTS_2 1, 2: hidden while openpilot is engaged) and 25 s later cancels
 its own LFA. openpilot's steering does not depend on that LFA, so the message is hidden only while openpilot really steers, or
 is stopped, where it does not steer by design. If our steering is gone for longer the driver sees the message, and from then on
 until the camera takes it down: no blinking, no second beep. The panda has the same rule with wider windows (hyundai_canfd.h).
+The second message goes only while openpilot steers, not at a stop.
 """
 from collections import deque
 
@@ -20,6 +22,7 @@ class LfaCancel:
     self.steered = -STEER_FRAMES - 1  # the newest level 2 command the panda accepted
     self.stopped = -STOP_FRAMES - 1  # the newest command sent while engaged and stopped
     self.shown = False  # the message reached the cluster
+    self.hda_shown = False  # so did the one about HDA
 
   def update(self, echoes: list[tuple[int, bool]], stopped: bool):
     """One frame, before the next command. echoes: (counter, refused) as angle_echo.py takes them. stopped: engaged and not moving."""
@@ -41,4 +44,10 @@ class LfaCancel:
     recent = self.sent - self.steered <= STEER_FRAMES or self.sent - self.stopped <= STOP_FRAMES
     hidden = message and allowed and recent and not self.shown
     self.shown = message and not hidden
+    return hidden
+
+  def hide_hda_off(self, message: bool, allowed: bool) -> bool:
+    """hide() for the message about HDA"""
+    hidden = message and allowed and self.sent - self.steered <= STEER_FRAMES and not self.hda_shown
+    self.hda_shown = message and not hidden
     return hidden

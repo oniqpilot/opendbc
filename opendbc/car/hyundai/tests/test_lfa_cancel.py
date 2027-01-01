@@ -6,10 +6,12 @@ import unittest
 from opendbc.car.can_definitions import CanData
 from opendbc.car.hyundai.lfa_cancel import LfaCancel
 from opendbc.car.hyundai.tests import test_hyundai_ioniq9_controller as controller
-from opendbc.car.hyundai.hyundaicanfd import hkg_can_fd_checksum
+from opendbc.car.hyundai.hyundaicanfd import CLUSTER_SOUNDS_2, _field, hkg_can_fd_checksum
 from opendbc.car.hyundai.tests.test_hyundai_ioniq9 import CAM
 from opendbc.car.hyundai.tests.test_hyundai_ioniq9_controller import CCNC, LFA_ALT, Loop, VisualAlert, cluster_prompts, lfa_alt_fields, only
 from opendbc.car.hyundai.values import Buttons
+from opendbc.car.structs import CarParams
+from opendbc.safety import ALTERNATIVE_EXPERIENCE
 
 QUIET = controller.TestIoniq9ClusterCopy.QUIET
 CANCELLED = {"ALERTS_2": 3, "SOUNDS_2": 6}
@@ -309,6 +311,91 @@ class TestLfaCancel(unittest.TestCase):
     self.loop.engage()
     self.cancel()
     self.assert_shown(self.run_frames(30, steer=False))
+
+
+class TestHdaTexts(unittest.TestCase):
+  """ "Highway driving assist deactivated" (ALERTS_2 4, the same beep) and "press OK to enable lane change assist" (6, silent), each with its opt-in"""
+
+  HDA_OFF, PRESS_OK = {"ALERTS_2": 4, "SOUNDS_2": 6}, {"ALERTS_2": 6}
+  OPT_INS = {4: ALTERNATIVE_EXPERIENCE.HYUNDAI_CANFD_HIDE_HDA_OFF, 6: ALTERNATIVE_EXPERIENCE.HYUNDAI_CANFD_HIDE_PRESS_OK}
+
+  def setUp(self, host=(4, 6), panda=(4, 6)):
+    self.loop = CancelLoop(True)
+    self.loop.CI.CC.hide_hda_off, self.loop.CI.CC.hide_press_ok = 4 in host, 6 in host
+    self.loop.lib.safety_alternative_experience(sum(self.OPT_INS[text] for text in panda))
+    assert self.loop.lib.set_safety_hooks(CarParams.SafetyModel.hyundaiCanfd, self.loop.CP.safetyConfigs[-1].safetyParam) == 0
+    self.loop.lib.init_tests()
+    self.loop.cluster_values = dict(QUIET)
+    self.loop.set_speed(15.)
+    for _ in range(10):
+      self.loop.step()
+    self.loop.engage()
+    self.loop.start_steering()
+
+  def tearDown(self):
+    self.loop.lib.set_alternative_experience(0)
+
+  def texts(self, n, steer=True, **kw):
+    """what the cluster shows for n frames, of both fields; no copy refused"""
+    kw = dict(enabled=True, long_active=True, lat_active=steer) | kw
+    start = len(self.loop.cluster)
+    for _ in range(n):
+      self.loop.step(angle=self.loop.measured(), **kw)
+    self.assertEqual([], self.loop.refused)
+    return [(cluster_prompts(d)['alerts_2'], _field(d, CLUSTER_SOUNDS_2)) for _, d in self.loop.cluster[start:]]
+
+  def test_hidden_while_steering(self):
+    for message in (self.HDA_OFF, self.PRESS_OK):
+      self.loop.cluster_values = QUIET | message
+      self.assertEqual({(0, 0)}, set(self.texts(200)))
+      self.loop.cluster_values = dict(QUIET)
+      self.texts(10)
+
+  def test_each_has_its_own_opt_in(self):
+    for host in ((), (4,), (6,)):
+      self.setUp(host, host)
+      for text, message, beep in ((4, self.HDA_OFF, 6), (6, self.PRESS_OK, 0)):
+        self.loop.cluster_values = QUIET | message
+        self.assertEqual({(0, 0) if text in host else (text, beep)}, set(self.texts(50)), (host, text))
+
+  def test_hda_off_shows_when_openpilot_does_not_steer(self):
+    for stopped in (False, True):
+      self.setUp()
+      if stopped:
+        self.loop.set_speed(0.)
+      self.texts(HOST_FRAMES + CAMERA_FRAMES, steer=False)
+      self.loop.cluster_values = QUIET | self.HDA_OFF
+      self.assertEqual({(4, 6)}, set(self.texts(50, steer=False)))
+      self.assertEqual({(4, 6)}, set(self.texts(100)))  # once shown it stays until the camera takes it down
+      self.loop.cluster_values = dict(QUIET)
+      self.texts(20)
+      self.loop.cluster_values = QUIET | self.HDA_OFF
+      self.assertEqual({(4, 6)} if stopped else {(0, 0)}, set(self.texts(50, steer=not stopped)))
+
+  def test_hda_off_comes_back_when_steering_stops(self):
+    self.loop.cluster_values = QUIET | self.HDA_OFF
+    self.assertEqual({(0, 0)}, set(self.texts(50)))
+    shown = [text == 4 for text, _ in self.texts(60, steer=False)]
+    self.assertEqual(sorted(shown), shown)
+    self.assertLessEqual(abs(shown.index(True) * CAMERA_FRAMES - HOST_FRAMES), CAMERA_FRAMES)
+
+  def test_shown_when_not_engaged_or_driver_monitoring_asks(self):
+    for kw in (dict(enabled=False, steer=False, long_active=False), dict(visual_alert=VisualAlert.steerRequired)):
+      for text, message in ((4, self.HDA_OFF), (6, self.PRESS_OK)):
+        self.setUp()
+        self.texts(5, **kw)
+        self.loop.cluster_values = QUIET | message
+        self.assertEqual({text}, {t for t, _ in self.texts(50, **kw)})
+
+  def test_shown_beside_anything_else(self):
+    others = [{"ALERTS_1": 11}, {"ALERTS_3": 26}, {"ALERTS_4": 145}, {"ALERTS_5": 4}, {"FCA_ICON": 1}, {"BCA_LEFT": 2}, {"SOUNDS_1": 1}, {"SOUNDS_3": 1},
+              {"SOUNDS_4": 1}]
+    for text, message, extra in ((4, self.HDA_OFF, [{"SOUNDS_2": 3}, {"SOUNDS_2": 0}]), (6, self.PRESS_OK, [{"SOUNDS_2": 6}, {"SOUNDS_4": 2}])):
+      for other in others + extra:
+        self.loop.cluster_values = dict(QUIET)
+        self.texts(10)
+        self.loop.cluster_values = QUIET | message | other
+        self.assertEqual({text}, {t for t, _ in self.texts(15)[1:]}, (text, other))
 
 
 if __name__ == "__main__":

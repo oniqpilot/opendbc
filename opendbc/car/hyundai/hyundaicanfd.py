@@ -112,6 +112,8 @@ CLUSTER_LCA_GRAY, CLUSTER_LCA_GREEN = 1, 2
 CLUSTER_HANDS_OFF = (1, 2)  # ALERTS_2 KEEP_HANDS_ON_STEERING_WHEEL, red
 CLUSTER_GAP_POPUP = (11, 12, 13, 14)  # ALERTS_3: the camera's gap 1-4, for 4 s when its SCC comes on or the gap changes. Silent
 CLUSTER_LFA_CANCEL = 3  # ALERTS_2 LANE_FOLLOWING_ASSIST_DEACTIVATED
+CLUSTER_HDA_OFF = 4  # HIGHWAY_DRIVING_ASSIST_DEACTIVATED, with the same beep
+CLUSTER_PRESS_OK = 6  # PRESS_OK_BUTTON_TO_ENABLE_LANE_CHANGE_ASSIST, silent
 CLUSTER_LFA_CANCEL_BEEP = 6  # SOUNDS_2 FAST BEEP
 CLUSTER_HANDS_OFF_CHIME = 2  # SOUNDS_4 DOUBLE CHIME
 CLUSTER_LKA_ICON = (30, 3)
@@ -152,17 +154,24 @@ def double_chime_warns(cluster_dat) -> bool:
     any(_field(cluster_dat, f) == CLUSTER_LANE_DEPARTURE for f in CLUSTER_LANELINES) or any(_field(cluster_dat, f) for f in CLUSTER_COLLISION_FIELDS)
 
 
+def cluster_says(cluster_dat, text: int) -> bool:
+  """CCNC_0x161 carries this ALERTS_2, whatever stands beside it"""
+  return len(cluster_dat) == CLUSTER_LEN and _field(cluster_dat, CLUSTER_ALERTS_2) == text
+
+
 def lfa_cancelled(cluster_dat) -> bool:
   """CCNC_0x161 says that the camera cancelled its own LFA (ALERTS_2 3)"""
-  return len(cluster_dat) == CLUSTER_LEN and _field(cluster_dat, CLUSTER_ALERTS_2) == CLUSTER_LFA_CANCEL
+  return cluster_says(cluster_dat, CLUSTER_LFA_CANCEL)
 
 
-def lfa_cancel_alone(cluster_dat, cars_dat, scc_hold: bool, keep_double_chime: bool = False) -> bool:
+def lfa_cancel_alone(cluster_dat, cars_dat, scc_hold: bool, keep_double_chime: bool = False, text: int = CLUSTER_LFA_CANCEL) -> bool:
   """The camera cancelled its own LFA (ALERTS_2 3 with its beep) and says nothing else: no other alert, sound or collision icon in
-  CCNC_0x161 (a SCC hold prompt that is hidden too does not count), no double chime that has to sound, no fault in the latest CCNC_0x162"""
-  return lfa_cancelled(cluster_dat) and _field(cluster_dat, CLUSTER_SOUNDS_2) == CLUSTER_LFA_CANCEL_BEEP and \
-    (_field(cluster_dat, CLUSTER_SOUNDS_4) == 0 or
-     (_field(cluster_dat, CLUSTER_SOUNDS_4) == CLUSTER_HANDS_OFF_CHIME and not keep_double_chime and not double_chime_warns(cluster_dat))) and \
+  CCNC_0x161 (a SCC hold prompt that is hidden too does not count), no double chime that has to sound, no fault in the latest CCNC_0x162.
+  The same for another text: CLUSTER_HDA_OFF with that beep, CLUSTER_PRESS_OK without any sound"""
+  silent = text == CLUSTER_PRESS_OK
+  return cluster_says(cluster_dat, text) and _field(cluster_dat, CLUSTER_SOUNDS_2) == (0 if silent else CLUSTER_LFA_CANCEL_BEEP) and \
+    (_field(cluster_dat, CLUSTER_SOUNDS_4) == 0 or (not silent and not keep_double_chime and
+     _field(cluster_dat, CLUSTER_SOUNDS_4) == CLUSTER_HANDS_OFF_CHIME and not double_chime_warns(cluster_dat))) and \
     not any(_field(cluster_dat, f) for f in (*CLUSTER_COLLISION_FIELDS, CLUSTER_ALERTS_1, CLUSTER_ALERTS_3, CLUSTER_ALERTS_4,
                                              CLUSTER_SOUNDS_1, CLUSTER_SOUNDS_3)) and \
     (_field(cluster_dat, CLUSTER_ALERTS_5) == 0 or (scc_hold and _field(cluster_dat, CLUSTER_ALERTS_5) == CLUSTER_SCC_HOLD_PROMPT)) and \
@@ -180,7 +189,8 @@ def hide_cluster_prompts(dat: bytearray, hands_off: bool, scc_hold: bool, scc_re
     - scc_refused: ALERTS_5 4 (smart cruise conditions not met), the camera's SCC refusing the press openpilot took. Only in a
       frame with no warning but the hands-off prompt and the gap pop-up, any chime included: should the panda have exited
       controls unseen, it refuses the copy and the cluster loses the frame, which must then never be one with a warning.
-    - lfa_cancel: ALERTS_2 3 (LFA deactivated), its beep SOUNDS_2 6 and SOUNDS_4, in a frame lfa_cancel_alone passed.
+    - lfa_cancel: ALERTS_2 3 (LFA deactivated), its beep SOUNDS_2 6 and SOUNDS_4, in a frame lfa_cancel_alone passed. So too 4 (HDA
+      deactivated) and 6 (press OK for the lane change assist, without a sound).
     - chime: SOUNDS_2 3 alone, the red prompt's chime after its text, in a frame HandsChime passed; not beside a hold prompt that stays.
   Every other alert and sound stays the camera's."""
   alerts_2 = _field(dat, CLUSTER_ALERTS_2)

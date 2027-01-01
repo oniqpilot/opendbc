@@ -9,6 +9,7 @@ from opendbc.car.hyundai import hyundaicanfd, hyundaican
 from opendbc.car.hyundai.angle_echo import AngleEcho
 from opendbc.car.hyundai.cruise_icon import CruiseIcon
 from opendbc.car.hyundai.hyundaicanfd import CanBus
+from opendbc.car.hyundai.hda_main import HdaMain
 from opendbc.car.hyundai.lfa_cancel import STOPPED_SPEED, LfaCancel
 from opendbc.car.hyundai.smooth_stop import SmoothStop
 from opendbc.car.hyundai.standstill_steer_test import StandstillSteerTest
@@ -100,6 +101,8 @@ class CarController(CarControllerBase):
     self.hands_chime_sounds = False  # the camera's bare hands-off chime sounds while engaged, no hand on the wheel read: for card's message
     self.lca_icon = False  # the lane change icons in the CCNC_0x161 copy: card turns them on with the panda's opt-in
     self.lca_gray = (True, True)  # left, right: card says where no lane change would start now
+    self.hide_hda_off = self.hide_press_ok = False  # the camera's HDA off message and its text asking for OK: card, with the panda's opt-ins
+    self.hda_main = HdaMain()  # asks the panda to press the camera's MAIN on: card turns it on with the panda's opt-in
     self.brake_exit_frame = -BRAKE_EXIT_FRAMES - 1  # the last frame with CarState's brake_exit
     self.cruise_icon = CruiseIcon()  # the cruise icon in the CCNC_0x161 copy while the camera's MAIN is off
     self.cluster_copy_armed = False  # the last CCNC_0x161 copy went while the panda may allow controls: it may block the next
@@ -310,6 +313,7 @@ class CarController(CarControllerBase):
                                              send and hide_hands_off and Buttons.CANCEL not in CS.cruise_buttons and
                                              hyundaicanfd.lfa_cancel_alone(CS.cluster_dat, CS.cluster_cars_dat, hide_scc_hold,
                                                                            CS.double_chime.warns))
+      hide_text = self.hide_hda_text(CS, send and hide_hands_off and Buttons.CANCEL not in CS.cruise_buttons, hide_scc_hold)
       hide_chime = send and hide_hands_off and Buttons.CANCEL not in CS.cruise_buttons and CS.hands_chime.hidden(self.driver_attentive)
       self.cluster_copy_armed = False
       if send and len(CS.cluster_dat) == hyundaicanfd.CLUSTER_LEN:
@@ -324,7 +328,7 @@ class CarController(CarControllerBase):
         copy = hyundaicanfd.create_ccnc_copy(self.CAN, CS.cluster_dat, engaged, main_on, set_speed, steering,
                                              scc_display=op_long, hide_hands_off=hide_hands_off,
                                              hide_scc_hold=hide_scc_hold,
-                                             hide_scc_refused=hide_scc_refused, hide_lfa_cancel=hide_lfa_cancel,
+                                             hide_scc_refused=hide_scc_refused, hide_lfa_cancel=hide_lfa_cancel or hide_text,
                                              hide_chime=hide_chime, keep_double_chime=CS.double_chime.warns,
                                              # never bars without the car: with its MAIN off the camera shows neither
                                              gap_bars=hud_control.leadDistanceBars if op_long and (CS.camera_main or cruise_icon) and
@@ -345,6 +349,7 @@ class CarController(CarControllerBase):
       can_sends.extend(hyundaicanfd.create_corner_radar_activation(
         self.CAN, self.frame, CS.lfahda_dat,
         lfahda_copy and CS.lfahda_ts > 0 and self.frame - self.lfahda_frame <= LFAHDA_FRESH_FRAMES))
+    can_sends.extend(self.hda_main.update(CC, CS, self.CAN))
     if self.frame % 5 == 0 and (not lka_steering or lka_steering_long):
       if lfahda_copy and self.frame - self.lfahda_frame <= LFAHDA_FRESH_FRAMES and \
          len(CS.lfahda_dat) == hyundaicanfd.LFAHDA_CLUSTER_LEN:
@@ -416,6 +421,14 @@ class CarController(CarControllerBase):
             self.last_button_frame = self.frame
 
     return can_sends
+
+  def hide_hda_text(self, CS, allowed, hide_scc_hold):
+    """the camera's HDA off message, and its text asking for OK: whether the cluster copy hides it"""
+    def alone(text):
+      return allowed and hyundaicanfd.lfa_cancel_alone(CS.cluster_dat, CS.cluster_cars_dat, hide_scc_hold, CS.double_chime.warns, text)
+    hda_off = self.lfa_cancel.hide_hda_off(hyundaicanfd.cluster_says(CS.cluster_dat, hyundaicanfd.CLUSTER_HDA_OFF),
+                                           self.hide_hda_off and alone(hyundaicanfd.CLUSTER_HDA_OFF))
+    return hda_off or (self.hide_press_ok and alone(hyundaicanfd.CLUSTER_PRESS_OK))
 
   def update_accel_last(self, long_enabled, gas_override, accel):
     """After a frame that sent 0 (disengaged, brake, gas override from either CarControl or this frame's pedal), aReqValue
