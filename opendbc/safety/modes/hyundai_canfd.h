@@ -227,7 +227,8 @@ static void hyundai_canfd_camera_main_rx(const CANPacket_t *msg) {
 //     once the driver has pressed LFA.
 // A button of the driver's ends a press on that frame and keeps the next away for HYUNDAI_PRESS_QUIET_US. So does a button frame
 // that is missing, repeated or invalid. An unknown MAIN is not off: no press then, and what was ours before is ours after it.
-// The camera may take the driver's MAIN and ours for one press, so his ends controls by itself, whatever the camera's MAIN does.
+// The camera may take the driver's MAIN and ours for one press, so his ends controls by itself, whatever the camera's MAIN does:
+// on a frame that follows the last one, not on an old one that comes again.
 // HYUNDAI_HEARTBEAT_LOST heartbeat checks (1 Hz) without a heartbeat end controls, and the take-back starts without the first
 // wait: the panda closes the relay at 5.
 #define HYUNDAI_BUTTONS_ADDR 0x1CFU
@@ -441,7 +442,7 @@ static void hyundai_canfd_standstill_buttons(uint8_t cruise_button, bool main_bu
 
   uint8_t now = HYUNDAI_STANDSTILL_NOT_READY;
   if (main_button) {
-    if (safety.hyundai_driver_main || safety_setup.hyundai_canfd_hda_main) {
+    if (safety_setup.hyundai_canfd_hda_main ? !gap : safety.hyundai_driver_main) {
       exit_controls();
     }
   } else if (cruise_button == 0U) {

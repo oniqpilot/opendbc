@@ -598,6 +598,50 @@ class TestHdaMain(unittest.TestCase):
       self.assertEqual((0, 0), (c.cam.main, c.cam.lfa), (what, delay, offset, held))
     self.assertLess(alone, 50)  # from the end of his press: the wait, and the camera's answer
 
+  def test_a_repeated_main_frame_is_no_press(self):
+    """a MAIN frame of an earlier press comes once more after SET: openpilot stays on. His next press ends it"""
+    for camera_main, age in itertools.product((False, True), (0, 1, 2, 7, 13)):
+      with self.subTest(camera_main=camera_main, age=age):
+        c = with_main() if camera_main else car().engage()
+        c.cam.deaf = 99  # its MAIN stays as it is
+        c.main = 1
+        c.step(2)
+        self.assertFalse(c.on)
+        old, c.main = c.sent[-1][0], 0
+        self.assertEqual(MAIN_BIT, old[2])
+        c.step(6).engage()
+        while c.counter != ((old[1] >> 4) + age) % 15:
+          c.step(1)
+        self.assertEqual((True, not camera_main), (c.on, c.driver_main))
+        c.through(libsafety_py.make_CANPacket(0x1CF, 0, old), 0)
+        self.assertTrue(c.on)
+        self.assertTrue(c.step(40).on)
+        c.main = 1
+        c.step(4)
+        self.assertFalse(c.on)
+
+  def test_a_repeated_main_frame_with_the_setting_off(self):
+    """as in 1.0.41: with the camera's MAIN off any MAIN frame ends controls"""
+    c = car(alt_exp=HDA & ~ALTERNATIVE_EXPERIENCE.HYUNDAI_CANFD_HDA_MAIN).engage()
+    c.through(libsafety_py.make_CANPacket(0x1CF, 0, button_frame((c.counter + 9) % 15, MAIN_BIT)), 0)
+    self.assertFalse(c.on)
+
+  def test_his_main_after_button_frames_went_missing(self):
+    """the first frame after a gap is no press, the next one is"""
+    c = with_main()
+    c.cam.deaf = 99
+    c.off.add("buttons")
+    c.step(12)
+    self.assertTrue(c.on)
+    c.counter = (c.counter + 14) % 15
+    c.off.clear()
+    c.main = 1
+    start = len(c.sent)
+    for frames in (1, 2):
+      while len(c.sent) < start + frames:
+        c.step(1)
+      self.assertEqual(frames == 1, c.on)
+
   def test_after_pandad_started_again(self):
     """pandad puts the panda through ELM327 and back: MAIN goes off. Whose LFA it is the panda no longer knows, so that stays"""
     c = with_main()

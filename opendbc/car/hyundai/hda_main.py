@@ -23,6 +23,7 @@ MAX_ASKS = 3
 MIN_SPEED = 15 * CV.KPH_TO_MS
 QUIET_FRAMES = 50     # since the driver's last button: the panda waits 0.3 s
 STUCK_FRAMES = 300    # the camera's MAIN on without openpilot: the panda's three presses take about 1.3 s, and then about 2 s for its LFA
+LFA_SILENT_FRAMES = 20  # the camera's 0x1E0 comes every 50 ms. After this long the panda takes its LFA for unknown too
 LFA_LEAD_FRAMES = 10  # the camera's LFA coming on this soon before its MAIN came on with it, as in the panda
 
 
@@ -37,8 +38,11 @@ class HdaMain:
     self._quiet = 0
     self._alone = 0
     self._lfa_with_main = False  # the camera's LFA came on with its MAIN, and the driver has not pressed LFA since
+    self._lfa_waits = False  # the panda is to turn that LFA off now
     self._lfa_on = LFA_LEAD_FRAMES + 1  # frames; on from the start is not with MAIN
-    self._lfa_alone = 0
+    self._lfa_alone = 0   # frames with LFA seen on, without openpilot and MAIN
+    self._lfa_ts = 0      # the camera's last 0x1E0
+    self._lfa_silent = 0  # frames since
     self._main = False
 
   @property
@@ -51,16 +55,29 @@ class HdaMain:
     """The camera's MAIN went off without openpilot, but the LFA that came with it stays on."""
     return self._lfa_alone >= STUCK_FRAMES
 
+  @property
+  def lfa_unknown(self) -> bool:
+    """The same, but the camera no longer says whether that LFA is on."""
+    return self._lfa_waits and self._lfa_silent > LFA_SILENT_FRAMES
+
   def _follow_lfa(self, CC, CS) -> None:
     dat = CS.lfahda_dat
     lfa = len(dat) == LFAHDA_LEN and (dat[5] >> 7 | (dat[6] & 1) << 1) != 0  # LFA_ICON
+    self._lfa_silent = 0 if CS.lfahda_ts != self._lfa_ts else self._lfa_silent + 1
+    self._lfa_ts = CS.lfahda_ts
+    seen = self._lfa_silent <= LFA_SILENT_FRAMES
     self._lfa_on = self._lfa_on + 1 if lfa else 0
     if CS.lda_button:
       self._lfa_with_main = False
     elif CS.camera_main and not self._main and self._lfa_on <= LFA_LEAD_FRAMES:
       self._lfa_with_main = True
     self._main = CS.camera_main
-    self._lfa_alone = self._lfa_alone + 1 if lfa and self._lfa_with_main and not (CC.enabled or CS.camera_main) else 0
+
+    alone = not (CC.enabled or CS.camera_main)
+    if alone and seen and not lfa:
+      self._lfa_with_main = False  # it went off
+    self._lfa_waits = alone and self._lfa_with_main
+    self._lfa_alone = self._lfa_alone + 1 if self._lfa_waits and seen else 0
 
   def update(self, CC, CS, can) -> list[CanData]:
     """Once per frame, before the frame is sent"""
