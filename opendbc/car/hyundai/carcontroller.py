@@ -549,7 +549,8 @@ class CarController(CarControllerBase):
       self.angle_gain = self.params.ANGLE_GAIN_MIN
       self.soft_frames = self.params.SOFT_START_FRAMES if self.soft_start else 0
     elif self.soft_frames > 0:
-      self.soft_frames -= 1
+      # while the panda refuses, the MDPS has not begun: the wait begins with the first one it takes
+      self.soft_frames = self.params.SOFT_START_FRAMES if self.echo.refused else self.soft_frames - 1
       self.soft_start = self.soft_frames > 0
     else:
       target = self.params.ANGLE_GAIN_MIN if driver else self.params.ANGLE_GAIN_MAX

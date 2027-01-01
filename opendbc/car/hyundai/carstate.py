@@ -303,7 +303,7 @@ class CarState(CarStateBase):
       ret.steerFaultTemporary = ret.steerFaultTemporary or released
       ret.steerFaultPermanent = self.steer_release.stuck
       # the steering only: openpilot stays on (car_events.py)
-      ret.steeringDisengage = self.steer_yield.update(mdps["MDPS_StrTqSnsrVal"], can_parsers[Bus.loopback].vl["LFA_ALT"]["ADAS_ActvACILvl2Sta"] == 2,
+      ret.steeringDisengage = self.steer_yield.update(mdps["MDPS_StrTqSnsrVal"], can_parsers[Bus.loopback].vl_all["LFA_ALT"]["ADAS_ActvACILvl2Sta"],
                                                       self.steer_release.enabled)
       # raw frames for the MDPS copy to the camera (and whether a new MDPS frame awaits it); LFA_ALT is
       # registered at nan frequency (see get_can_parsers_canfd) so a missing/stale camera request never invalidates
