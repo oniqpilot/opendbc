@@ -117,6 +117,8 @@ class CarController(CarControllerBase):
       self.start_agree_frames = 0  # frames in a row with the request within START_AGREE_EXIT of the measured angle
       self.start_window = 0  # frames left in which a request off by START_AGREE_ENTER holds it again
       self.start_slow = False  # past START_HOLD_MAX_FRAMES: the command moves at START_SLOW_RATE (window, then catching up)
+      self.soft_start = False  # the next start is the one after a hard hand or an MDPS fault (CarControllerParams.SOFT_START_FRAMES)
+      self.soft_frames = 0  # frames left of it with the gain at its least
       self.track_frames = 0  # steering frames in a row with the previous command more than TRACK_HOLD_ERROR from the wheel
       self.restart_newest = False  # which of the last two measured angles a restart begins at
       self.restarted = False  # since the last command the panda took
@@ -473,13 +475,15 @@ class CarController(CarControllerBase):
     # These exits are immediate (level 1, gain 0 on this frame): the panda exits controls on the first two, and a stop is
     # where every pull-away begins as a start.
     cruise_on = CS.out.cruiseState.enabled or not self.CP.pcmCruise
+    # A hard hand ends the request at once too (steer_yield.py), and CC.latActive follows.
     lat_active = CC.latActive and CC.enabled and cruise_on and not CS.out.brakePressed and not CS.out.standstill and \
-                 not self.standstill_steer.armed
+                 not CS.out.steeringDisengage and not self.standstill_steer.armed
     panda_limit = min(get_max_angle_vm(max(CS.out.vEgoRaw - 1, 1), self.VM, self.params), self.params.ANGLE_LIMITS.STEER_ANGLE_MAX)
     self.steer_watch.update(CS.lfa_alt_echoes, lat_active, abs(CS.out.steeringAngleDeg) > panda_limit, CS.out.steeringPressed,
                             CC.actuators.steeringAngleDeg - CS.out.steeringAngleDeg, CS.out.steeringTorque,
                             CC.enabled and CS.out.steerFaultTemporary, CC.enabled and not CS.out.standstill and not CS.mdps_steers)
     CS.steer_release.enabled = CC.enabled
+    self.soft_start = self.soft_start or CS.out.steeringDisengage or CS.out.steerFaultTemporary
     steady_hand = self.steady_hand.update(CS.out.steeringTorque)
     driver = steady_hand if self.steady_hand.enabled else CS.out.steeringPressed
     self.lfa_cancel.update(CS.lfa_alt_echoes, CC.enabled and (CS.out.standstill or abs(CS.out.vEgoRaw) <= STOPPED_SPEED))
@@ -543,6 +547,10 @@ class CarController(CarControllerBase):
       pass
     elif self.angle_gain == 0:
       self.angle_gain = self.params.ANGLE_GAIN_MIN
+      self.soft_frames = self.params.SOFT_START_FRAMES if self.soft_start else 0
+    elif self.soft_frames > 0:
+      self.soft_frames -= 1
+      self.soft_start = self.soft_frames > 0
     else:
       target = self.params.ANGLE_GAIN_MIN if driver else self.params.ANGLE_GAIN_MAX
       self.angle_gain = min(max(target, self.angle_gain - self.params.ANGLE_GAIN_STEP_DOWN),

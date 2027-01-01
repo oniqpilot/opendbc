@@ -59,6 +59,9 @@ class CarControllerParams:
   START_HOLD_MAX_FRAMES = 300  # 3 s
   START_SLOW_RATE = 0.1  # deg a frame (10 deg/s)
   START_SLOW_CAUGHT = 1.  # deg
+  # After a hard hand or a fault of the MDPS (steer_yield.py, steer_release.py) the gain stays at ANGLE_GAIN_MIN this long before it grows: the command
+  # has to travel from the wheel to the request first, or the two growing together turn the wheel faster than a hand let go beside a running request does
+  SOFT_START_FRAMES = 35  # 0.35 s
   # Tracking hold, at any speed (2026-12-17, route 07: 7 s into steering in a garage at 12 km/h, no lane lines, the request
   # ran to -84 deg while the driver held the wheel at -5..-10; steeringPressed flickered, so the gain kept climbing back and
   # the MDPS pulled for about 2 s). While steering, the angle sent on the previous frame (rate limited: the MDPS follows it

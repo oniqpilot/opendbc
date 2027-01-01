@@ -3,7 +3,7 @@ openpilot still asks. Seen on the Ioniq 9 after the driver had steered hard for 
 commands. It stays as long as it is asked, and clears soon after the request ends.
 MDPS_LkaFailSta, which belongs to the older torque path, stays 0.
 
-Released until the MDPS has been clear for CLEAR_FRAMES without a break and then the driver's hand light for HAND_LIGHT_FRAMES without a break: a
+Released until the MDPS has been clear for SETTLED_FRAMES without a break and then the driver's hand light for LIGHT_HAND_FRAMES without a break: a
 request that returned at once would meet the same hard hand again. Then steering begins as every start does, from the wheel where it is
 (CarControllerParams.START_*). After a second release within REPEAT_FRAMES it does not begin again until the driver engages anew.
 
@@ -14,8 +14,11 @@ MDPS_FAULT = 0b001  # "MDPS Fault"
 OTHER_FAULT = 0b010  # "Fault Except MDPS"
 # 0b100, "Temporarily Unavailable", is no fault here: seen only with no request, mostly at a stop after the wheel was turned hard, and then for
 # as long as the car stands
-CLEAR_FRAMES = 30  # 0.3 s
-HAND_LIGHT_FRAMES = 100  # 1 s
+SETTLED_FRAMES = 15  # 0.15 s
+CLEAR_FRAMES = 30  # 0.3 s: this fault is over, for STUCK_FRAMES
+# not "no hand": a resting or guiding hand may stay, and the gain stays at its least for it (CarControllerParams.STEER_THRESHOLD)
+LIGHT_HAND = 350  # torque sensor counts
+LIGHT_HAND_FRAMES = 30  # 0.3 s
 # the end of the request clears it well within this: a fault still there this long after the last request on the bus, or after the engagement when
 # there was none since, is not of that kind
 STUCK_FRAMES = 300  # 3 s
@@ -40,8 +43,7 @@ class Repeats:
 
 
 class SteerRelease:
-  def __init__(self, hand_torque: float):
-    self.hand_torque = hand_torque
+  def __init__(self):
     self.enabled = False  # openpilot is on: the controller's
     self.active = False
     self.stuck = False  # the MDPS does not clear though nothing is asked of it: openpilot ends. Until it is clear
@@ -59,11 +61,8 @@ class SteerRelease:
       if fault and not self.fault:
         self.fault, self.unasked_frames = True, 0
       self.clear_frames = 0 if fault else self.clear_frames + 1
-      if self.fault:
-        self.light_frames = 0
-        self.fault = self.clear_frames < CLEAR_FRAMES
-      else:
-        self.light_frames = self.light_frames + 1 if all(abs(t) < self.hand_torque for t in torques) else 0
+      self.fault = self.fault and self.clear_frames < CLEAR_FRAMES
+      self.light_frames = self.light_frames + 1 if self.clear_frames > SETTLED_FRAMES and all(abs(t) < LIGHT_HAND for t in torques) else 0
     else:
       self.missing_frames += 1
       if self.missing_frames >= GAP_FRAMES:
@@ -71,6 +70,6 @@ class SteerRelease:
     # every update, with a new MDPS frame or without: it is time that passes, and the request is seen apart from that frame
     self.unasked_frames = 0 if asked or not self.enabled else self.unasked_frames + 1
     self.stuck = self.fault and (self.stuck or fault and self.unasked_frames > STUCK_FRAMES)
-    self.active = self.fault or self.active and (self.repeats.locked or self.light_frames < HAND_LIGHT_FRAMES)
+    self.active = self.fault or self.active and (self.repeats.locked or self.light_frames < LIGHT_HAND_FRAMES)
     self.repeats.update(self.active, self.enabled)
     return self.active

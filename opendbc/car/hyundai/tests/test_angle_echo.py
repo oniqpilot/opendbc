@@ -10,7 +10,7 @@ import unittest
 from opendbc.car import structs
 from opendbc.car.can_definitions import CanData
 from opendbc.car.hyundai.angle_echo import AngleEcho
-from opendbc.car.hyundai.steer_release import CLEAR_FRAMES, HAND_LIGHT_FRAMES
+from opendbc.car.hyundai.steer_release import LIGHT_HAND_FRAMES, SETTLED_FRAMES
 from opendbc.car.hyundai.tests.test_hyundai_ioniq9_controller import CAM, KPH, LFA_ALT, MDPS, Loop, lfa_alt_fields, mdps_lv2
 from opendbc.car.hyundai.values import CarControllerParams
 from opendbc.safety.tests.libsafety import libsafety_py
@@ -171,7 +171,7 @@ class TestLostCommands(unittest.TestCase):
     for kph, request, n in ((46, 5., 6), (20, 20., 8), (46, 5., 100)):
       loop = LossyLoop(kph)
       loop.log.clear()
-      back = n + 1 if n < MDPS_TIMEOUT_FRAMES else MDPS_TIMEOUT_FRAMES + 5 + CLEAR_FRAMES + HAND_LIGHT_FRAMES + CarControllerParams.START_AGREE_FRAMES
+      back = n + 1 if n < MDPS_TIMEOUT_FRAMES else MDPS_TIMEOUT_FRAMES + 5 + SETTLED_FRAMES + LIGHT_HAND_FRAMES + CarControllerParams.START_AGREE_FRAMES
       for i in range(back + 60):
         loop.refuse = lambda level, i=i, n=n: level == 2 and i < n
         loop.frame(request)
@@ -278,7 +278,7 @@ class TestLostCommands(unittest.TestCase):
       loop.driver_wheel = 0.8 * limit
       if loop.cs.steerFaultTemporary:  # the MDPS had let go: the driver's hand comes first (steer_release.py)
         for loop.torque in (400., 0.):
-          for _ in range(HAND_LIGHT_FRAMES):
+          for _ in range(LIGHT_HAND_FRAMES):
             assert loop.frame(0.6 * limit)[1] == 1, kph
       loop.log.clear()
       for _ in range(30):
