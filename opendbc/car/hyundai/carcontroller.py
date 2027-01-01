@@ -424,11 +424,10 @@ class CarController(CarControllerBase):
 
   def hide_hda_text(self, CS, allowed, hide_scc_hold):
     """the camera's HDA off message, and its text asking for OK: whether the cluster copy hides it"""
-    def alone(text):
-      return allowed and hyundaicanfd.lfa_cancel_alone(CS.cluster_dat, CS.cluster_cars_dat, hide_scc_hold, CS.double_chime.warns, text)
-    hda_off = self.lfa_cancel.hide_hda_off(hyundaicanfd.cluster_says(CS.cluster_dat, hyundaicanfd.CLUSTER_HDA_OFF),
-                                           self.hide_hda_off and alone(hyundaicanfd.CLUSTER_HDA_OFF))
-    return hda_off or (self.hide_press_ok and alone(hyundaicanfd.CLUSTER_PRESS_OK))
+    texts = ((hyundaicanfd.CLUSTER_HDA_OFF, self.hide_hda_off), (hyundaicanfd.CLUSTER_PRESS_OK, self.hide_press_ok))
+    text = next((t for t, hide in texts if hide and hyundaicanfd.cluster_says(CS.cluster_dat, t)), None)
+    return self.lfa_cancel.hide_text(text is not None, allowed and text is not None and
+                                     hyundaicanfd.lfa_cancel_alone(CS.cluster_dat, CS.cluster_cars_dat, hide_scc_hold, text=text))
 
   def update_accel_last(self, long_enabled, gas_override, accel):
     """After a frame that sent 0 (disengaged, brake, gas override from either CarControl or this frame's pedal), aReqValue

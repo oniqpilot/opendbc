@@ -104,7 +104,9 @@ class Loop:
       # the panda decides forwarding first, then runs the RX hook (fdcan.h)
       if (f.address, f.src) == (MDPS, E) and self.lib.safety_fwd_hook(E, MDPS) == CAM:
         self.camera.append(('real', bytes(f.dat)))
-      self.lib.safety_rx_hook(libsafety_py.make_CANPacket(f.address, f.src, f.dat))
+      pkt = libsafety_py.make_CANPacket(f.address, f.src, f.dat)
+      self.lib.safety_rx_hook(pkt)
+      self.after_rx(pkt)
     echoes, self.echoes = self.echoes, []
     if cam_delay is None:
       batches = [(self.bench.t, frames + echoes)]
@@ -112,6 +114,9 @@ class Loop:
       batches = [(self.bench.t, [f for f in frames if f.src != CAM] + echoes), (self.bench.t + cam_delay, [f for f in frames if f.src == CAM])]
     self.cs = self.CI.update(batches)
     return self.cs
+
+  def after_rx(self, pkt):
+    """where fdcan.h runs the rx_tx hook"""
 
   def step(self, enabled=False, lat_active=False, angle=0., accel=0., long_active=False, cancel=False, resume=False,
            override=False, dt=DT, cam_delay=None, set_speed_kph=255., visual_alert=None, gap_bars=0, lead=False):

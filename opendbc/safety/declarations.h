@@ -373,8 +373,9 @@ typedef struct {
   uint8_t hyundai_press_offs;               // MAIN off presses since the camera's MAIN was last seen off or controls were allowed
   uint8_t hyundai_press_lfas;               // LFA presses since the camera's MAIN came on
   bool hyundai_press_main_seen;             // the camera's MAIN has been on in this engagement: no MAIN on press in the rest of it
-  bool hyundai_press_main_prev;             // acc_main_on at the last button frame
-  uint32_t hyundai_press_rx_ts;             // the last button frame
+  bool hyundai_press_main_prev;             // the camera's MAIN when it was last known, at a button frame
+  uint8_t hyundai_press_counter;            // the last button frame
+  uint32_t hyundai_press_rx_ts;
   uint32_t hyundai_press_rx_tick;
   uint32_t hyundai_press_driver_ts;         // the last button frame with a button of the driver's
   uint32_t hyundai_press_driver_tick;
@@ -387,8 +388,8 @@ typedef struct {
   uint32_t hyundai_camera_lfa_tick;
   uint32_t hyundai_camera_lfa_change_ts;    // that change
   uint32_t hyundai_camera_lfa_change_tick;
-  bool hyundai_camera_lfa_with_main;        // it was off when the camera's MAIN came on, and the driver has not pressed LFA since
-  uint8_t hyundai_hda_off_fresh;            // real MDPS frames for which a cluster copy may still hide the camera's HDA off message
+  bool hyundai_camera_lfa_with_main;        // it came on with the camera's MAIN, and the driver has not pressed LFA since
+  uint8_t hyundai_hda_off_fresh;            // real MDPS frames for which a cluster copy may still hide ALERTS_2 4 and 6
   // SPAS2 blinker piggyback (0x16A on bus 0, see hyundai_canfd.h): openpilot's request and the parking ECU's stock stream
   uint8_t hyundai_spas_request;            // BLINKER_CONTROL openpilot asked for and is not yet sent: 0 none, 3 left, 4 right
   uint8_t hyundai_spas_stock_counter;      // counter of the last valid stock SPAS2

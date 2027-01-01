@@ -7,6 +7,7 @@ import unittest
 
 from opendbc.car.crc import CRC8J1850
 from opendbc.car.hyundai.hyundaicanfd import hkg_can_fd_checksum
+from opendbc.car.structs import CarParams
 from opendbc.safety import ALTERNATIVE_EXPERIENCE
 from opendbc.safety.tests.hyundai_common import Buttons
 from opendbc.safety.tests.libsafety import libsafety_py
@@ -262,6 +263,24 @@ class TestHdaMain(unittest.TestCase):
       c.step(6)
       self.assertTrue(c.ask(), button)
 
+  def test_pedal_after_the_request(self):
+    """gas or brake at any moment from the request on: no frame with MAIN after it"""
+    for pedal, wait in itertools.product(("gas", "brake"), range(8)):
+      with self.subTest(pedal=pedal, wait=wait):
+        c = car(main_delay=12).engage()
+        self.assertTrue(c.ask())
+        c.step(wait)
+        setattr(c, pedal, 100 if pedal == "gas" else 1)
+        c.step(1 if pedal == "gas" else 2)  # its own frame, which the button frame may have gone before
+        start = len(c.sent)
+        c.step(12)
+        self.assertTrue(all(a == b for a, b in c.sent[start:]))
+    c = car(main_delay=12).engage()
+    self.assertTrue(c.ask())
+    c.gas = 100
+    c.step(60)
+    self.assertTrue(c.on and all(a == b for a, b in c.sent))
+
   def test_three_requests_in_an_engagement(self):
     c = car().engage()
     c.cam.deaf = 9
@@ -489,6 +508,31 @@ class TestHdaMain(unittest.TestCase):
     c.step(10)
     self.assertEqual(c.cam.lengths[-1], 1)
 
+  def test_repeated_or_missing_counter_ends_a_press(self):
+    """the car's counter stands still or jumps: that frame goes as it is, and no press for a while; 14 is followed by 0"""
+    for what, change, phase in itertools.product((MAIN_ON, MAIN_OFF, LFA), (-1, 1, 7), (0, 2, 4)):
+      with self.subTest(what=what, change=change, phase=phase):
+        c = car(main_delay=12).engage() if what == MAIN_ON else with_main(main_delay=12)
+        if what == MAIN_ON:
+          self.assertTrue(c.ask())
+        else:
+          c.brake = 1
+          c.pressing(what)
+        c.step(phase)
+        c.counter = (c.counter + change) % 15
+        start = len(c.sent)
+        c.step(28)
+        self.assertEqual(14, len(c.sent[start:]))
+        self.assertTrue(all(a == b for a, b in c.sent[start:]))
+        c.step(200)
+        self.assertEqual((1, 2) if what == MAIN_ON and phase else (0, 0), (c.cam.main, c.cam.lfa))
+    for phase in range(15):
+      c = car().engage().step(2 * phase)
+      c.cam.deaf = 9
+      self.assertTrue(c.ask())
+      c.step(20)
+      self.assertEqual([5], c.cam.lengths, phase)
+
   def test_bad_button_frame_keeps_the_next_press_away(self):
     """a bad frame, or a gap, late in the look after a press"""
     def crc(dat):
@@ -532,6 +576,38 @@ class TestHdaMain(unittest.TestCase):
       msg.extended = extended
       self.assertFalse(c.lib.safety_rx_tx_hook(msg, out), (len(dat), extended, bus, addr))
 
+  def test_his_main_press_right_after_ours(self):
+    """The camera may take his press and ours for one. Whatever he wanted, openpilot is off then and the camera's MAIN and LFA end off"""
+    alone = 0
+    for what, delay, offset, held in itertools.product((MAIN_ON, MAIN_OFF), (4, 6, 8), range(14), (6, 20)):
+      c = car(main_delay=delay).engage() if what == MAIN_ON else with_main(main_delay=delay)
+      if what == MAIN_ON:
+        self.assertTrue(c.ask())
+      else:
+        c.brake = 1
+        c.pressing()
+      c.step(offset)
+      c.main = 1
+      c.step(held)
+      c.main = 0
+      for i in range(300):
+        c.step(1)
+        self.assertFalse(c.on)
+        if c.cam.main:
+          alone = max(alone, i + 1)
+      self.assertEqual((0, 0), (c.cam.main, c.cam.lfa), (what, delay, offset, held))
+    self.assertLess(alone, 50)  # from the end of his press: the wait, and the camera's answer
+
+  def test_after_pandad_started_again(self):
+    """pandad puts the panda through ELM327 and back: MAIN goes off. Whose LFA it is the panda no longer knows, so that stays"""
+    c = with_main()
+    param = c.lib.get_current_safety_param()
+    self.assertEqual(0, c.lib.set_safety_hooks(CarParams.SafetyModel.elm327, 1))
+    self.assertEqual(0, c.lib.set_safety_hooks(CarParams.SafetyModel.hyundaiCanfd, param))
+    c.step(200)
+    self.assertEqual((False, 0, 2), (c.on, c.cam.main, c.cam.lfa))
+    self.assertEqual(2, len(c.cam.main_presses))
+
   # *** LFA
 
   def test_lfa_only_if_it_came_with_main(self):
@@ -555,6 +631,58 @@ class TestHdaMain(unittest.TestCase):
         ours = before == 0 and not his
         self.assertEqual(len(c.cam.lfa_presses) - presses, int(ours))
         self.assertEqual(c.cam.lfa, 0 if ours else lfa)
+
+  def test_lfa_stays_ours_over_a_gap_of_main(self):
+    """SCC_CONTROL gone for a moment, in any part of it: MAIN is not known then, which is not off. No press while it lasts, and after
+    it both go off. An LFA press of his in the gap makes it his"""
+    def gap(c, ticks, his=False):
+      c.off.add("scc")
+      c.step(12)
+      self.assertFalse(c.state("hyundai_camera_main_known"))
+      presses = len(c.cam.main_presses + c.cam.lfa_presses)
+      c.lfa_button = int(his)
+      c.step(8)
+      c.lfa_button = 0
+      c.step(ticks)
+      self.assertEqual(presses + his, len(c.cam.main_presses + c.cam.lfa_presses))
+      c.off.clear()
+      c.step(300)
+
+    for part, ticks in itertools.product(("engaged", MAIN_OFF, LFA), (0, 300)):
+      with self.subTest(part=part, ticks=ticks):
+        c = with_main()
+        if part != "engaged":
+          c.brake = 1
+          c.pressing(part)
+        gap(c, ticks)
+        self.assertEqual((False, 0, 0), (c.on, c.cam.main, c.cam.lfa))
+    c = with_main()
+    gap(c, 40, his=True)
+    self.assertEqual((0, 0, 1), (c.cam.main, c.cam.lfa, len(c.cam.lfa_presses)))
+    # and one that he turns on just before MAIN is known again did not come with MAIN
+    c = with_main()
+    for press in range(2):
+      if press:
+        c.off.add("scc")
+        c.step(12)
+      c.lfa_button = 1
+      c.step(10)
+      c.lfa_button = 0
+      c.until(lambda on=press: c.cam.lfa == on)
+    c.step(5)
+    c.off.clear()
+    c.step(40)
+    self.assertTrue(c.state("hyundai_camera_main_known"))
+    c.brake = 1
+    c.step(300)
+    self.assertEqual((0, 1, 2), (c.cam.main, c.cam.lfa, len(c.cam.lfa_presses)))
+    # nor does a gap give three more tries
+    c = with_main()
+    c.cam.deaf, c.brake = 99, 1
+    c.step(300)
+    self.assertEqual(4, len(c.cam.main_presses))
+    gap(c, 0)
+    self.assertEqual((1, 4), (c.cam.main, len(c.cam.main_presses)))
 
   def test_lfa_of_either_kind_after_his_resume(self):
     """LFA shows 1 or 2; a RES of his in between is no LFA button"""
@@ -711,6 +839,16 @@ class TestHdaMain(unittest.TestCase):
     c.lib.safety_heartbeat_check()
     c.lib.set_safety_hooks(c.lib.get_current_safety_mode(), c.lib.get_current_safety_param())
     self.assertEqual(c.state("heartbeat_missed"), 0)
+
+  def test_heartbeat_rule_ends_with_the_mode(self):
+    for alt_exp in (STANDSTILL, HDA):
+      c = Car(alt_exp).step(40)
+      self.assertEqual(0, c.lib.set_safety_hooks(CarParams.SafetyModel.toyota, 0))
+      c.lib.safety_heartbeat(True)
+      c.lib.set_controls_allowed(True)
+      for _ in range(CLOSES):
+        c.lib.safety_heartbeat_check()
+      self.assertTrue(c.on, alt_exp)
 
   # *** without it, and the other button frames
 

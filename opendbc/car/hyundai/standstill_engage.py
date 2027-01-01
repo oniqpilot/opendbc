@@ -9,7 +9,8 @@ again. Following the panda from the frames alone is not enough: it also exits wh
 still counts: the brake, CANCEL or MAIN with the release or after it refuses the press, and so does an open door, an open belt or
 another gear seen meanwhile (selfdrived refuses one that is still there, and says which).
 
-With ask_with_main a release with the camera's MAIN on asks the panda as well: it may be turning that MAIN off just then (hda_main.py).
+With ask_with_main (hda_main.py) a release with the camera's MAIN on asks the panda as well: it may be turning that MAIN off just then. And
+the driver's MAIN ends cruise by itself, as in the panda: the camera may take it and the panda's own press for one.
 
 While engaged the same reports tell whether the panda is still on (panda_off); pandad publishes the frames it has read before it
 asks for that state, so an exit that is in the frames, such as the brake's, is always seen there first.
@@ -31,7 +32,7 @@ class StandstillEngage:
     self.ask_with_main = False
     self.active = False   # cruise is available on the driver's press, not the camera's MAIN
     self.started = False  # active began on this update
-    self.refused = False  # the panda said no on this update
+    self.refused = False  # the panda said no on this update, or the driver's MAIN ended cruise
     self._waiting = 0     # updates since a release whose answer is not here yet, 0: none
     self._release = None  # its button event
     self._release_ns = 0
@@ -79,6 +80,8 @@ class StandstillEngage:
     self._braking, self._moving, self._ns = braking[-1], moving[-1], now_ns
     if camera_main or exits:
       self.active = False  # the camera's MAIN is the gate again, or the panda has exited
+    if self.ask_with_main and any(main_buttons):
+      self.refused = True
 
     with_main = camera_main and self._camera_main
     self._blocked = blocked or (self._blocked and self._waiting > 0)

@@ -29,7 +29,7 @@ class Bench:
     assert self.lib.set_safety_hooks(MODE, param) == 0
     self.packer, self.camera = common.CANPackerSafety("hyundai_canfd_generated"), common.CANPackerSafety("hyundai_canfd_generated")
     self.now, self.n, self.counter = t0, 0, 0
-    self.camera_main, self.button, self.main, self.brake, self.speed = 0, Buttons.NONE, 0, 0, 0
+    self.camera_main, self.button, self.main, self.brake, self.gas, self.speed = 0, Buttons.NONE, 0, 0, 0, 0
     self.off = set()  # frames that stopped
     self.lib.set_timer(t0)
 
@@ -59,7 +59,7 @@ class Bench:
       if "mdps" not in self.off:
         self.rx("MDPS", 0, {})
       if "gas" not in self.off:
-        self.rx("ACCELERATOR", 0, {})
+        self.rx("ACCELERATOR", 0, {"ACCELERATOR_PEDAL": self.gas})
       if self.n % 2 == 0:
         if "scc" not in self.off:
           self.scc()

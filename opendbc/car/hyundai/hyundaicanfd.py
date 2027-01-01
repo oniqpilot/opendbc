@@ -168,17 +168,16 @@ def lfa_cancelled(cluster_dat) -> bool:
 def lfa_cancel_alone(cluster_dat, cars_dat, scc_hold: bool, keep_double_chime: bool = False, text: int = CLUSTER_LFA_CANCEL) -> bool:
   """The camera cancelled its own LFA (ALERTS_2 3 with its beep) and says nothing else: no other alert, sound or collision icon in
   CCNC_0x161 (a SCC hold prompt that is hidden too does not count), no double chime that has to sound, no fault in the latest CCNC_0x162.
-  The same for another text: CLUSTER_HDA_OFF with that beep, CLUSTER_PRESS_OK without any sound. CLUSTER_NO_GRASP_PROMPT comes 0.2 s
-  after CLUSTER_HDA_OFF each time: without a double chime it does not count beside it, and stays"""
-  silent = text == CLUSTER_PRESS_OK
-  return cluster_says(cluster_dat, text) and _field(cluster_dat, CLUSTER_SOUNDS_2) == (0 if silent else CLUSTER_LFA_CANCEL_BEEP) and \
-    (_field(cluster_dat, CLUSTER_SOUNDS_4) == 0 or (not silent and not keep_double_chime and
+  The same for another text, but never with a double chime: CLUSTER_HDA_OFF with that beep, CLUSTER_PRESS_OK without any sound.
+  CLUSTER_NO_GRASP_PROMPT comes 0.2 s after CLUSTER_HDA_OFF each time: it does not count beside it, and stays"""
+  beep = 0 if text == CLUSTER_PRESS_OK else CLUSTER_LFA_CANCEL_BEEP
+  return cluster_says(cluster_dat, text) and _field(cluster_dat, CLUSTER_SOUNDS_2) == beep and \
+    (_field(cluster_dat, CLUSTER_SOUNDS_4) == 0 or (text == CLUSTER_LFA_CANCEL and not keep_double_chime and
      _field(cluster_dat, CLUSTER_SOUNDS_4) == CLUSTER_HANDS_OFF_CHIME and not double_chime_warns(cluster_dat))) and \
     not any(_field(cluster_dat, f) for f in (*CLUSTER_COLLISION_FIELDS, CLUSTER_ALERTS_1, CLUSTER_ALERTS_3, CLUSTER_ALERTS_4,
                                              CLUSTER_SOUNDS_1, CLUSTER_SOUNDS_3)) and \
     (_field(cluster_dat, CLUSTER_ALERTS_5) == 0 or (scc_hold and _field(cluster_dat, CLUSTER_ALERTS_5) == CLUSTER_SCC_HOLD_PROMPT) or
-     (text == CLUSTER_HDA_OFF and _field(cluster_dat, CLUSTER_ALERTS_5) == CLUSTER_NO_GRASP_PROMPT and
-      _field(cluster_dat, CLUSTER_SOUNDS_4) == 0)) and \
+     (text == CLUSTER_HDA_OFF and _field(cluster_dat, CLUSTER_ALERTS_5) == CLUSTER_NO_GRASP_PROMPT)) and \
     not cluster_cars_fault(cars_dat)
 
 
@@ -194,7 +193,7 @@ def hide_cluster_prompts(dat: bytearray, hands_off: bool, scc_hold: bool, scc_re
       frame with no warning but the hands-off prompt and the gap pop-up, any chime included: should the panda have exited
       controls unseen, it refuses the copy and the cluster loses the frame, which must then never be one with a warning.
     - lfa_cancel: ALERTS_2 3 (LFA deactivated), its beep SOUNDS_2 6 and SOUNDS_4, in a frame lfa_cancel_alone passed. So too 4 (HDA
-      deactivated) and 6 (press OK for the lane change assist, without a sound).
+      deactivated, with its beep) and 6 (press OK for the lane change assist, without a sound), never with a double chime.
     - chime: SOUNDS_2 3 alone, the red prompt's chime after its text, in a frame HandsChime passed; not beside a hold prompt that stays.
   Every other alert and sound stays the camera's."""
   alerts_2 = _field(dat, CLUSTER_ALERTS_2)

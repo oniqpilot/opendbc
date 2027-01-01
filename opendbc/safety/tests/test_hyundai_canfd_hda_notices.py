@@ -67,13 +67,13 @@ class TestNotices(unittest.TestCase):
       for controls, steering in itertools.product((False, True), repeat=2):
         self.start(alt, controls=controls, steering=steering)
         self.assertEqual(self.hidden(TEXT_4), controls and steering and bool(alt & HDA_OFF), (alt, controls, steering))
-        self.assertEqual(self.hidden(TEXT_6), controls and bool(alt & PRESS_OK), (alt, controls, steering))
+        self.assertEqual(self.hidden(TEXT_6), controls and steering and bool(alt & PRESS_OK), (alt, controls, steering))
 
   def test_every_other_text_stays(self):
     self.start(HDA_OFF | PRESS_OK)
     for a2, s2, s4 in itertools.product(range(32), (0, 3, 6), (0, 2)):
       # 1 and 2 are the hands-off prompts with their own rules; 3 is the LFA cancel, whose window is not running
-      expected = (a2 == 4 and s2 == 6) or (a2 == 6 and s2 == s4 == 0) or (a2 in (0, 1, 2) and s2 == 0) or (a2 == 2 and s2 == 3)
+      expected = (a2 == 4 and s2 == 6 and s4 == 0) or (a2 == 6 and s2 == s4 == 0) or (a2 in (0, 1, 2) and s2 == 0) or (a2 == 2 and s2 == 3)
       self.assertEqual(self.hidden({ALERTS_2: a2, SOUNDS_2: s2, SOUNDS_4: s4}), expected, (a2, s2, s4))
 
   def test_only_alone(self):
@@ -87,9 +87,7 @@ class TestNotices(unittest.TestCase):
       for s2 in range(16):
         self.assertEqual(self.hidden({**text, SOUNDS_2: s2}), s2 == text.get(SOUNDS_2, 0), s2)
       for s4 in range(8):
-        self.assertEqual(self.hidden({**text, SOUNDS_4: s4}), s4 == 0 or (s4 == 2 and text is TEXT_4), s4)
-      # the double chime of a lane departure
-      self.assertFalse(self.hidden({**text, SOUNDS_4: 2, LKA_ICON: 2}))
+        self.assertEqual(self.hidden({**text, SOUNDS_4: s4}), s4 == 0, s4)
       # beside a hold prompt that goes too
       self.assertTrue(self.hidden({**text, ALERTS_5: 5}, cleared=(ALERTS_2, SOUNDS_2, SOUNDS_4, ALERTS_5)))
 
@@ -110,9 +108,9 @@ class TestNotices(unittest.TestCase):
 
   def test_whole_or_not_at_all(self):
     self.start(HDA_OFF | PRESS_OK)
-    text = {**TEXT_4, SOUNDS_4: 2}
     for cleared in itertools.chain.from_iterable(itertools.combinations((ALERTS_2, SOUNDS_2, SOUNDS_4), n) for n in range(4)):
-      self.assertEqual(self.hidden(text, cleared), len(cleared) in (0, 3), cleared)
+      self.assertEqual(self.hidden(TEXT_4, cleared), (ALERTS_2 in cleared) == (SOUNDS_2 in cleared), cleared)
+      self.assertEqual(self.hidden({**TEXT_4, SOUNDS_4: 2}, cleared), not cleared, cleared)  # a double chime stays, and the text with it
     for a2 in range(1, 32):  # another text in its place
       for text in (TEXT_4, TEXT_6):
         self.assertEqual(self.hidden(text, cleared=(), change={ALERTS_2: a2}), a2 == text[ALERTS_2], a2)
@@ -145,7 +143,8 @@ class TestNotices(unittest.TestCase):
       for _ in range(frames):
         t._real_mdps(lv2=1, angle=0)
       self.safety.set_controls_allowed(True)
-      self.assertEqual(self.hidden(TEXT_4), how == "steer" and frames < STEER, (how, frames))
+      for text in (TEXT_4, TEXT_6):
+        self.assertEqual(self.hidden(text), how == "steer" and frames < STEER, (how, frames, text))
 
   def test_stock_longitudinal(self):
     self.start(HDA_OFF | PRESS_OK, param=ANGLE)

@@ -219,14 +219,17 @@ static void hyundai_canfd_camera_main_rx(const CANPacket_t *msg) {
 // added, and the car never sees it. One press goes into frames in a row, ends when the camera has answered, and is followed by
 // a look (HYUNDAI_PRESS_*_US from its first frame) before the next, so the camera never takes one press for two.
 //   - MAIN on: openpilot asks with one exact frame (HYUNDAI_MAIN_REQUEST, held, never queued). Only with controls allowed, no
-//     pedal, the camera's MAIN known to be off and not on before in this engagement, HYUNDAI_PRESS_TRIES times at most.
+//     pedal and the camera's MAIN known to be off, in every frame of the press, and not on before in this engagement,
+//     HYUNDAI_PRESS_TRIES times at most.
 //   - MAIN off: controls gone for HYUNDAI_PRESS_QUIET_US and the camera's MAIN on, whoever turned it on. HYUNDAI_PRESS_TRIES
 //     times, then not again until the camera's MAIN is off or controls are back. No controls while one waits for its answer.
 //   - LFA off after it: the camera turns its LFA on with its MAIN and leaves it on without. Only if it was off before, and not
 //     once the driver has pressed LFA.
 // A button of the driver's ends a press on that frame and keeps the next away for HYUNDAI_PRESS_QUIET_US. So does a button frame
-// that is missing or invalid, and an unknown MAIN: no press then. HYUNDAI_HEARTBEAT_LOST heartbeat checks (1 Hz) without a
-// heartbeat end controls, and the take-back starts without the first wait: the panda closes the relay at 5.
+// that is missing, repeated or invalid. An unknown MAIN is not off: no press then, and what was ours before is ours after it.
+// The camera may take the driver's MAIN and ours for one press, so his ends controls by itself, whatever the camera's MAIN does.
+// HYUNDAI_HEARTBEAT_LOST heartbeat checks (1 Hz) without a heartbeat end controls, and the take-back starts without the first
+// wait: the panda closes the relay at 5.
 #define HYUNDAI_BUTTONS_ADDR 0x1CFU
 #define HYUNDAI_BUTTONS_LEN 8U
 #define HYUNDAI_BUTTONS_CRC_XOR 0x97U
@@ -278,7 +281,7 @@ static bool hyundai_canfd_press_wanted(uint8_t press) {
   const bool gone = hyundai_canfd_openpilot_gone();
   bool wanted = false;
   if (press == HYUNDAI_PRESS_MAIN_ON) {
-    wanted = !gone && hyundai_canfd_camera_main_off();
+    wanted = !gone && hyundai_canfd_camera_main_off() && !safety.gas_pressed && !safety.brake_pressed;
   } else if (press == HYUNDAI_PRESS_MAIN_OFF) {
     wanted = gone && safety.acc_main_on;
   } else {
@@ -312,7 +315,7 @@ static bool hyundai_canfd_main_request(const CANPacket_t *msg) {
   const bool ok = safety_setup.hyundai_canfd_hda_main && (msg->extended == 0U) &&
                   (GET_BYTES_64_LE(msg, 0, 8) == HYUNDAI_MAIN_REQUEST) && hyundai_canfd_press_ready() &&
                   hyundai_canfd_press_wanted(HYUNDAI_PRESS_MAIN_ON) && !safety.hyundai_press_main_seen &&
-                  (safety.hyundai_press_ons < HYUNDAI_PRESS_TRIES) && !safety.gas_pressed && !safety.brake_pressed;
+                  (safety.hyundai_press_ons < HYUNDAI_PRESS_TRIES);
   if (ok) {
     safety.hyundai_press_ons++;
     hyundai_canfd_press_begin(HYUNDAI_PRESS_MAIN_ON);
@@ -340,16 +343,24 @@ static void hyundai_canfd_camera_lfa_rx(const CANPacket_t *msg) {
   }
 }
 
+// the car's button counter runs 0-14 (never 15), so after 14 comes 0
+static bool hyundai_canfd_button_next(uint8_t counter, uint8_t last) {
+  return counter == ((last < HYUNDAI_STANDSTILL_MAX_COUNTER) ? (last + 1U) : 0U);
+}
+
 // the counts and times above, on every button frame
-static void hyundai_canfd_press_follow(bool valid, bool driver) {
+static void hyundai_canfd_press_follow(bool valid, bool driver, uint8_t counter) {
   if (safety.acc_main_on && !safety.hyundai_press_main_prev) {
     const bool just_on = (safety.hyundai_camera_lfa_before == 0U) &&
                          !hyundai_canfd_spas_expired(safety.hyundai_camera_lfa_change_ts, safety.hyundai_camera_lfa_change_tick,
                                                      HYUNDAI_CAMERA_LFA_LEAD_US);
-    safety.hyundai_camera_lfa_with_main = hyundai_canfd_camera_lfa_fresh() && ((safety.hyundai_camera_lfa == 0U) || just_on);
+    safety.hyundai_camera_lfa_with_main = safety.hyundai_camera_lfa_with_main ||
+                                          (hyundai_canfd_camera_lfa_fresh() && ((safety.hyundai_camera_lfa == 0U) || just_on));
     safety.hyundai_press_lfas = 0U;
   }
-  safety.hyundai_press_main_prev = safety.acc_main_on;
+  if (safety.hyundai_camera_main_known) {
+    safety.hyundai_press_main_prev = safety.acc_main_on;
+  }
 
   if (safety.controls_allowed) {
     safety.hyundai_press_controls_ts = safety_ts;
@@ -359,11 +370,12 @@ static void hyundai_canfd_press_follow(bool valid, bool driver) {
     safety.hyundai_press_main_seen = false;
     safety.hyundai_press_ons = 0U;
   }
-  if (!hyundai_canfd_press_wanted(HYUNDAI_PRESS_MAIN_OFF)) {
+  if (!hyundai_canfd_openpilot_gone() || hyundai_canfd_camera_main_off()) {
     safety.hyundai_press_offs = 0U;
   }
 
-  const bool gap = hyundai_canfd_spas_expired(safety.hyundai_press_rx_ts, safety.hyundai_press_rx_tick, HYUNDAI_BUTTONS_MAX_GAP_US);
+  const bool gap = !hyundai_canfd_button_next(counter, safety.hyundai_press_counter) ||
+                   hyundai_canfd_spas_expired(safety.hyundai_press_rx_ts, safety.hyundai_press_rx_tick, HYUNDAI_BUTTONS_MAX_GAP_US);
   if (!valid || gap || driver || !hyundai_canfd_press_wanted(safety.hyundai_press)) {
     safety.hyundai_press_frames = 0U;
   }
@@ -371,6 +383,7 @@ static void hyundai_canfd_press_follow(bool valid, bool driver) {
     safety.hyundai_press_driver_ts = safety_ts;
     safety.hyundai_press_driver_tick = safety.safety_mode_cnt;
   }
+  safety.hyundai_press_counter = counter;
   safety.hyundai_press_rx_ts = safety_ts;
   safety.hyundai_press_rx_tick = safety.safety_mode_cnt;
 }
@@ -391,7 +404,7 @@ static bool hyundai_canfd_press_rx(const CANPacket_t *msg, CANPacket_t *to_send)
     safety.hyundai_press = HYUNDAI_PRESS_NONE;
     safety.hyundai_press_frames = 0U;
   }
-  hyundai_canfd_press_follow(valid, driver);
+  hyundai_canfd_press_follow(valid, driver, hyundai_canfd_get_counter(msg));
 
   const bool waited = (safety.heartbeat_missed >= HYUNDAI_HEARTBEAT_LOST) ||
                       hyundai_canfd_spas_expired(safety.hyundai_press_controls_ts, safety.hyundai_press_controls_tick, HYUNDAI_PRESS_QUIET_US);
@@ -420,18 +433,15 @@ static bool hyundai_canfd_press_rx(const CANPacket_t *msg, CANPacket_t *to_send)
 
 // one button frame (0x1CF, bus 0) with the standstill engage on, after the common button check (which the camera's MAIN gates)
 static void hyundai_canfd_standstill_buttons(uint8_t cruise_button, bool main_button, uint8_t counter) {
-  // the car's button counter runs 0-14 (never 15), so after 14 comes 0
-  const uint8_t last = safety.hyundai_standstill_counter;
-  const bool next = counter == ((last < HYUNDAI_STANDSTILL_MAX_COUNTER) ? (last + 1U) : 0U);
-  const bool gap = !next || hyundai_canfd_spas_expired(safety.hyundai_standstill_ts, safety.hyundai_standstill_tick,
-                                                       HYUNDAI_STANDSTILL_MAX_GAP_US);
+  const bool gap = !hyundai_canfd_button_next(counter, safety.hyundai_standstill_counter) ||
+                   hyundai_canfd_spas_expired(safety.hyundai_standstill_ts, safety.hyundai_standstill_tick, HYUNDAI_STANDSTILL_MAX_GAP_US);
   const uint8_t before = gap ? HYUNDAI_STANDSTILL_NOT_READY : safety.hyundai_standstill_button;
   const bool ready = safety.hyundai_camera_main_known && !safety.acc_main_on;
   const bool enable_button = (cruise_button == HYUNDAI_BTN_RESUME) || (cruise_button == HYUNDAI_BTN_SET);
 
   uint8_t now = HYUNDAI_STANDSTILL_NOT_READY;
   if (main_button) {
-    if (safety.hyundai_driver_main) {
+    if (safety.hyundai_driver_main || safety_setup.hyundai_canfd_hda_main) {
       exit_controls();
     }
   } else if (cruise_button == 0U) {
@@ -725,11 +735,11 @@ static bool hyundai_canfd_spas_request_violation(const CANPacket_t *msg) {
 //     (openpilot does not steer at a stop, nor in the first 0.2 s after it). Wider than openpilot's own rule (25, 40 frames,
 //     0.3 m/s), so that a copy is not refused for it: the cluster would lose the frame;
 //   - ALERTS_2 4 (highway driving assist deactivated) in the same way, with the opt-in hyundai_canfd_hide_hda_off: only after an
-//     accepted steer request (hyundai_hda_off_fresh, 50 real MDPS frames), not at a stop, where openpilot does not steer.
-//     ALERTS_5 1 (no grasp, speed will be limited) comes 0.2 s after it each time and may stand beside it, without a
-//     double chime: that one stays;
-//   - ALERTS_2 6 (press OK to enable lane change assist), with the opt-in hyundai_canfd_hide_press_ok: only in a frame with no
-//     other alert, sound or collision icon. Nothing presses OK, so the camera's lane change stays off;
+//     accepted steer request (hyundai_hda_off_fresh, 50 real MDPS frames), not at a stop, where openpilot does not steer, and
+//     never in a frame with a double chime. ALERTS_5 1 (no grasp, speed will be limited) comes 0.2 s after it each time, may
+//     stand beside it and stays;
+//   - ALERTS_2 6 (press OK to enable lane change assist), with the opt-in hyundai_canfd_hide_press_ok: under the same steering
+//     rule, only in a frame with no other alert, sound or collision icon. Nothing presses OK, so the camera's lane change stays off;
 //   - SOUNDS_2 3 with ALERTS_2 0: the camera takes its red prompt down and lets that prompt's chime sound on without a text (up to
 //     26 s seen, whatever the hands do). Only in an unbroken run of such frames straight after a red one, at most
 //     HYUNDAI_CHIME_TAIL_FRAMES long, each with no other alert, sound or collision icon, so a warning ends the run at its first
@@ -946,18 +956,20 @@ static bool hyundai_canfd_cluster_prompts_violation(const uint8_t *dat, const ui
   const bool chime_tail_hidden = controls && safety.hyundai_chime_tail && ((cam_alerts_5 == 0U) || scc_hold_hidden) &&
                                  (hand || safety_setup.hyundai_canfd_watched_chime) && (sounds_2 == 0U);
 
-  // the camera's LFA cancel or HDA off: its text, beep and chime are all gone from the copy, and the frame says nothing else
+  // the camera's LFA cancel or HDA off: its text and beep are gone from the copy, and the frame says nothing else. A double chime
+  // goes with the first only
   const bool lfa_cancel = (cam_alerts_2 == HYUNDAI_CLUSTER_LFA_CANCEL) && (safety.hyundai_lfa_cancel_fresh > 0U);
   const bool hda_off = safety_setup.hyundai_canfd_hide_hda_off && (cam_alerts_2 == HYUNDAI_CLUSTER_HDA_OFF) &&
                        (safety.hyundai_hda_off_fresh > 0U);
   const bool alerts_5_beside = (cam_alerts_5 == 0U) || scc_hold_hidden ||
-                               (hda_off && (cam_alerts_5 == HYUNDAI_CLUSTER_NO_GRASP_PROMPT) && (cam_sounds_4 == 0U));
+                               (hda_off && (cam_alerts_5 == HYUNDAI_CLUSTER_NO_GRASP_PROMPT));
   const bool nothing_else = (sounds_1 == 0U) && (sounds_3 == 0U) && other_alerts_clear && alerts_5_beside && collision_clear;
   const bool lfa_cancel_hidden = controls && (lfa_cancel || hda_off) && nothing_else &&
-                                 (cam_sounds_2 == HYUNDAI_CLUSTER_LFA_CANCEL_BEEP) && ((cam_sounds_4 == 0U) || pause_chime) &&
-                                 (alerts_2 == 0U) && (sounds_2 == 0U) && (sounds_4 == 0U);
+                                 (cam_sounds_2 == HYUNDAI_CLUSTER_LFA_CANCEL_BEEP) &&
+                                 ((cam_sounds_4 == 0U) || (lfa_cancel && pause_chime)) && (alerts_2 == 0U) && (sounds_2 == 0U) && (sounds_4 == 0U);
   const bool press_ok_hidden = controls && safety_setup.hyundai_canfd_hide_press_ok && (cam_alerts_2 == HYUNDAI_CLUSTER_PRESS_OK) &&
-                               nothing_else && (cam_sounds_2 == 0U) && (cam_sounds_4 == 0U) && (alerts_2 == 0U);
+                               (safety.hyundai_hda_off_fresh > 0U) && nothing_else && (cam_sounds_2 == 0U) &&
+                               (cam_sounds_4 == 0U) && (alerts_2 == 0U);
 
   return ((sounds_2 != cam_sounds_2) && !sounds_2_hidden && !chime_tail_hidden && !lfa_cancel_hidden) ||
          ((alerts_2 != cam_alerts_2) && !alerts_2_hidden && !lfa_cancel_hidden && !press_ok_hidden) ||

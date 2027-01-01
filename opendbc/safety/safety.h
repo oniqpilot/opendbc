@@ -295,7 +295,8 @@ static void heartbeat_check_copy(void) {
   if (safety.heartbeat_missed < 255U) {
     safety.heartbeat_missed++;
   }
-  if (safety_setup.hyundai_canfd_hda_main && (safety.heartbeat_missed >= HYUNDAI_HEARTBEAT_LOST)) {
+  if ((safety_setup.current_safety_mode == SAFETY_HYUNDAI_CANFD) && safety_setup.hyundai_canfd_hda_main &&
+      (safety.heartbeat_missed >= HYUNDAI_HEARTBEAT_LOST)) {
     exit_controls();
   }
 

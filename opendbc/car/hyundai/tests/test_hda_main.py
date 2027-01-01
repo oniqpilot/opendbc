@@ -44,23 +44,20 @@ class HdaLoop(StopLoop):
       if self.now % 2 == 0:  # 50 Hz
         button = self.bench.values['CRUISE_BUTTONS']
         main_bit = 0x08 if button.get('ADAPTIVE_CRUISE_MAIN_BTN') else 0
-        dat = button_frame(self.now // 2 % 15, button['CRUISE_BUTTONS'] | main_bit | self.bits)
-        out.append(CanData(ADDRESS, dat, 0))
-        self.to_camera(dat)
-      for f in out:
-        if (f.address, f.src) == (0x1E0, 2):
-          assert not self.lib.safety_rx_tx_hook(libsafety_py.make_CANPacket(f.address, f.src, f.dat), libsafety_py.ffi.new("CANPacket_t *"))
+        out.append(CanData(ADDRESS, button_frame(self.now // 2 % 15, button['CRUISE_BUTTONS'] | main_bit | self.bits), 0))
       return out
     self.bench.frames = with_buttons
     self.set_speed(speed)
     self.run(60)
 
-  def to_camera(self, dat):
-    """as fdcan.h, but for the RX hook, which Loop runs with the others"""
-    msg, out = libsafety_py.make_CANPacket(ADDRESS, 0, dat), libsafety_py.ffi.new("CANPacket_t *")
-    assert self.lib.safety_fwd_hook(0, ADDRESS) == 2
-    sent = bytes(out.data[0:8]) if self.lib.safety_rx_tx_hook(msg, out) else dat
-    self.cam.buttons(self.now, sent)
+  def after_rx(self, pkt):
+    out = libsafety_py.ffi.new("CANPacket_t *")
+    if (pkt.addr, pkt.bus) in ((ADDRESS, 0), (0x1E0, 2)):
+      sent = self.lib.safety_rx_tx_hook(pkt, out)
+      if pkt.addr == ADDRESS:
+        self.cam.buttons(self.now, bytes((out if sent else pkt).data[0:8]))
+      else:
+        assert not sent
 
   def run(self, n=1, **kw):
     for _ in range(n):
@@ -126,6 +123,37 @@ class TestHdaMain(unittest.TestCase):
       count = len(loop.cam.main_presses)
       loop.run(500)
       self.assertEqual(count, len(loop.cam.main_presses), name)
+
+  def test_his_main_right_after_ours(self):
+    """The camera takes both for one press and its MAIN stays on: his still ends openpilot, here and in the panda, and MAIN goes off"""
+    merged = 0
+    for wait, held in itertools.product(range(12), (4, 20)):
+      loop = self.engaged()
+      while not loop.asked:
+        loop.run(1)
+      loop.run(wait)
+      loop.buttons(main=1)
+      loop.run(held)
+      merged += loop.cam.main == 1
+      self.assertEqual((False, False), (loop.on, loop.panda), (wait, held))
+      loop.buttons()
+      for _ in range(200):
+        self.assertFalse(loop.run(1).on)
+      self.assertEqual((0, 0), (loop.cam.main, loop.cam.lfa), (wait, held))
+    self.assertGreater(merged, 5)
+
+  def test_his_main_with_the_setting_off(self):
+    """as before: what the camera makes of it counts"""
+    for setting in (False, True):
+      loop = HdaLoop(main=setting)
+      loop.cam.main = 1
+      loop.run(20)
+      loop.press(SET)
+      self.assertTrue(loop.on and loop.panda)
+      loop.cam.deaf = 100
+      loop.buttons(main=1)
+      loop.run(10)
+      self.assertEqual((not setting, not setting), (loop.on, loop.panda))
 
   def test_set_at_any_moment_of_the_take_back(self):
     """A short SET while the camera has the press that turns its MAIN off: openpilot stays off, or comes on and stays"""
@@ -242,7 +270,7 @@ class TestHdaMain(unittest.TestCase):
       rule = hda or HdaMain()
       rule.enabled, rule.road = change.pop("main", True), change.pop("road", True)
       cs = NS(camera_main=change.pop("camera_main", False), cruise_buttons=[change.pop("button", 0)], main_buttons=[change.pop("main_button", 0)],
-              lda_button=change.pop("lda_button", 0),
+              lda_button=change.pop("lda_button", 0), lfahda_dat=b"",
               out=NS(**dict(canValid=True, gearShifter=drive, vEgoRaw=MIN_SPEED, brakePressed=False, gasPressed=False, steerFaultTemporary=False,
                             steerFaultPermanent=False) | change))
       return rule, [m for _ in range(frames) for m in rule.update(NS(enabled=enabled), cs, NS(ECAN=0))]
@@ -274,16 +302,86 @@ class TestHdaMain(unittest.TestCase):
     loop.cam.main = 0
     self.assertFalse(loop.run(2).hda.stuck)
 
-  def test_his_own_lfa_stays(self):
-    loop = HdaLoop()
-    loop.cam.lfa = 1
-    loop.run(20)
-    loop.press(SET)
-    loop.run(300)
-    self.assertEqual(1, loop.cam.main)
+  def test_lfa_that_stays(self):
+    """The camera answers the press for its MAIN and none of the three for its LFA"""
+    loop = self.with_main()
     loop.brake(True)
-    loop.run(300)
-    self.assertEqual((0, 1, []), (loop.cam.main, loop.cam.lfa, loop.cam.lfa_presses))
+    while loop.cam.main:
+      loop.run(1)
+    loop.cam.deaf = 100
+    first = next((i for i in range(2 * STUCK_FRAMES) if loop.run(1).hda.lfa_stuck), None)
+    self.assertLess(abs(first - STUCK_FRAMES), 15)
+    self.assertEqual((0, 2, 3, False), (loop.cam.main, loop.cam.lfa, len(loop.cam.lfa_presses), loop.hda.stuck))
+    loop.cam.lfa = 1  # gray
+    loop.brake(False)
+    loop.run(100)
+    self.assertTrue(loop.hda.lfa_stuck)
+    loop.press(SET)
+    self.assertEqual((True, False), (loop.on, loop.hda.lfa_stuck))
+    loop.brake(True)
+    loop.run(2 * STUCK_FRAMES)
+    self.assertTrue(loop.hda.lfa_stuck)
+    loop.cam.lfa = 0
+    self.assertFalse(loop.run(10).hda.lfa_stuck)
+
+  def test_lfa_that_came_just_before_main(self):
+    for lead, ours in ((1, True), (8, True), (15, False)):
+      loop = self.engaged(main_delay=20)
+      while not loop.cam.main:
+        if loop.cam.todo and loop.cam.todo[0][0] - loop.now == lead:
+          loop.cam.lfa = 2
+        loop.run(1)
+      loop.brake(True)
+      loop.run(100)
+      self.assertEqual(0, loop.cam.main)
+      loop.cam.deaf, loop.cam.lfa = 100, 2
+      self.assertEqual(ours, loop.run(STUCK_FRAMES + 50).hda.lfa_stuck, lead)
+
+  def test_both_on_from_the_start_are_his(self):
+    from types import SimpleNamespace as NS
+
+    from opendbc.car.hyundai.hda_main import HdaMain
+    hda = HdaMain()
+    hda.enabled = True
+    for main in (True, False):
+      for _ in range(2 * STUCK_FRAMES):
+        hda.update(NS(enabled=False), NS(camera_main=main, cruise_buttons=[0], main_buttons=[0], lda_button=0, lfahda_dat=bytes(6) + b"\x01" + bytes(9)), None)
+        self.assertFalse(hda.lfa_stuck)
+
+  def test_his_own_lfa_is_no_failure(self):
+    def drive(before=0, press=False, after=False):
+      loop = HdaLoop()
+      loop.cam.lfa = before
+      loop.run(20)
+      loop.press(SET)
+      loop.run(300)
+      self.assertEqual(1, loop.cam.main)
+      if press:  # off and on again
+        for bits in (LFA_BIT, 0, LFA_BIT, 0):
+          loop.bits = bits
+          loop.run(40)
+      loop.brake(True)
+      for i in range(3 * STUCK_FRAMES):
+        loop.bits = LFA_BIT if after and 200 <= i < 210 else 0  # both are off by then, and he wants LFA alone
+        loop.run(1)
+        self.assertFalse(loop.hda.stuck or loop.hda.lfa_stuck)
+      self.assertEqual(0, loop.cam.main)
+      return loop.cam
+    cam = drive(before=1)
+    self.assertEqual((1, []), (cam.lfa, cam.lfa_presses))
+    self.assertEqual(2, len(drive(press=True).lfa_presses))
+    self.assertEqual((1, 2), (drive(after=True).lfa, len(drive(after=True).lfa_presses)))
+
+  def test_lfa_after_pandad_started_again(self):
+    """The panda takes MAIN off again but no longer knows whose LFA it is: the line in the settings says that it stays"""
+    loop = self.with_main()
+    param = loop.CP.safetyConfigs[-1].safetyParam
+    assert loop.lib.set_safety_hooks(CarParams.SafetyModel.elm327, 1) == 0
+    loop.lib.safety_alternative_experience(OPT_INS)  # the loop's own start cleared it
+    assert loop.lib.set_safety_hooks(CarParams.SafetyModel.hyundaiCanfd, param) == 0
+    loop.run(2 * STUCK_FRAMES)
+    self.assertEqual((False, 0, 2), (loop.on, loop.cam.main, loop.cam.lfa))
+    self.assertEqual((False, True), (loop.hda.stuck, loop.hda.lfa_stuck))
 
 
 if __name__ == "__main__":
