@@ -281,6 +281,7 @@ typedef struct {
 } CurvatureSteeringState;
 
 #define HYUNDAI_MDPS_LEN 24U
+#define HYUNDAI_HEARTBEAT_LOST 2U  // heartbeat checks without a heartbeat before the camera's MAIN is taken back (hyundai_canfd.h)
 #define HYUNDAI_MDPS_RX_HISTORY 4U
 #define HYUNDAI_CAMERA_LV2_HISTORY 3U
 #define HYUNDAI_CLUSTER_LEN 32U
@@ -362,6 +363,32 @@ typedef struct {
   uint8_t hyundai_standstill_counter;       // counter of the last button frame
   uint32_t hyundai_standstill_ts;           // safety_ts of the last button frame
   uint32_t hyundai_standstill_tick;         // safety_mode_cnt then
+  // the camera's MAIN and LFA for the stock HDA (see hyundai_canfd.h)
+  uint8_t heartbeat_missed;                 // 1 Hz heartbeat checks since openpilot's last heartbeat, capped
+  uint8_t hyundai_press;                    // HYUNDAI_PRESS_*: the press going out, or whose answer the panda waits for
+  uint8_t hyundai_press_frames;             // button frames it may still go into
+  uint32_t hyundai_press_ts;                // safety_ts and safety_mode_cnt when it began
+  uint32_t hyundai_press_tick;
+  uint8_t hyundai_press_ons;                // MAIN on presses in this engagement
+  uint8_t hyundai_press_offs;               // MAIN off presses since the camera's MAIN was last seen off or controls were allowed
+  uint8_t hyundai_press_lfas;               // LFA presses since the camera's MAIN came on
+  bool hyundai_press_main_seen;             // the camera's MAIN has been on in this engagement: no MAIN on press in the rest of it
+  bool hyundai_press_main_prev;             // acc_main_on at the last button frame
+  uint32_t hyundai_press_rx_ts;             // the last button frame
+  uint32_t hyundai_press_rx_tick;
+  uint32_t hyundai_press_driver_ts;         // the last button frame with a button of the driver's
+  uint32_t hyundai_press_driver_tick;
+  uint32_t hyundai_press_controls_ts;       // the last button frame with controls allowed
+  uint32_t hyundai_press_controls_tick;
+  bool hyundai_camera_lfa_seen;             // a valid 0x1E0 of the camera came
+  uint8_t hyundai_camera_lfa;               // the camera's LFA_ICON in its last valid 0x1E0
+  uint8_t hyundai_camera_lfa_before;        // and before its last change
+  uint32_t hyundai_camera_lfa_ts;           // that frame
+  uint32_t hyundai_camera_lfa_tick;
+  uint32_t hyundai_camera_lfa_change_ts;    // that change
+  uint32_t hyundai_camera_lfa_change_tick;
+  bool hyundai_camera_lfa_with_main;        // it was off when the camera's MAIN came on, and the driver has not pressed LFA since
+  uint8_t hyundai_hda_off_fresh;            // real MDPS frames for which a cluster copy may still hide the camera's HDA off message
   // SPAS2 blinker piggyback (0x16A on bus 0, see hyundai_canfd.h): openpilot's request and the parking ECU's stock stream
   uint8_t hyundai_spas_request;            // BLINKER_CONTROL openpilot asked for and is not yet sent: 0 none, 3 left, 4 right
   uint8_t hyundai_spas_stock_counter;      // counter of the last valid stock SPAS2
@@ -465,6 +492,10 @@ typedef struct {
   bool hyundai_canfd_lead_smooth;     // a lead that comes or goes for a moment does not blink on the cluster
   bool hyundai_canfd_lca_icon;        // openpilot's cluster copy may set the lane change icons
   bool hyundai_canfd_watched_chime;   // the bare hands-off chime may go without a hand on the wheel: openpilot watches the driver
+  bool hyundai_canfd_hda_main;        // the panda presses the camera's MAIN on for openpilot and off without it (opt-in)
+  bool hyundai_canfd_hide_hda_off;    // openpilot's cluster copy may hide the camera's HDA off message
+  bool hyundai_canfd_hide_press_ok;   // and its text asking for OK before the stock lane change
+  bool hyundai_canfd_big_lead;        // the car ahead is drawn on the cluster with the camera's MAIN off too
   bool hyundai_canfd_cluster_copy;    // openpilot's CCNC_0x161 display copy, angle steering
 
   bool nissan_alt_eps;

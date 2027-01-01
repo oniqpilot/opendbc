@@ -291,6 +291,14 @@ static void tick_copy(void) {
 }
 
 static void heartbeat_check_copy(void) {
+  // the same count as the panda's heartbeat_counter, which ends the mode and closes the relay at 5
+  if (safety.heartbeat_missed < 255U) {
+    safety.heartbeat_missed++;
+  }
+  if (safety_setup.hyundai_canfd_hda_main && (safety.heartbeat_missed >= HYUNDAI_HEARTBEAT_LOST)) {
+    exit_controls();
+  }
+
   // exit controls allowed if unused by openpilot for a few seconds
   if (safety.controls_allowed && !safety.heartbeat_engaged) {
     safety.heartbeat_engaged_mismatches += 1U;
@@ -500,6 +508,8 @@ void safety_tick(void) {
 void safety_heartbeat(bool engaged) {
   safety_a.state.heartbeat_engaged = engaged;
   safety_b.state.heartbeat_engaged = engaged;
+  safety_a.state.heartbeat_missed = 0U;
+  safety_b.state.heartbeat_missed = 0U;
 }
 
 void safety_alternative_experience(int alt_exp) {
