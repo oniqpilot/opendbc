@@ -17,7 +17,9 @@ HAND_FRAMES of them without a gap), if the wheel is past the panda's angle limit
 does not come (STILL_FRAMES).
 
 A hand may hold the wheel, or let it come slowly, so lightly that the torque does not tell. What tells is how the wheel comes: the gain is never more than the
-wheel's own pace accounts for (PULL).
+wheel's own pace accounts for (PULL). Only a new MDPS frame tells anything, of the pace, of an arrival and of a wheel that does not come. And only new ground
+is pace: nearer to the request than the wheel has been since the request is on that side, kept up over the window, with the command on that side too, and not
+while a hand on the sensor turns it there (HELP). In a frame without all that the gain does not rise.
 
 Its soft start is its own: steering that ends before that is over takes it along, unless a hard hand or an MDPS fault has asked for one too.
 
@@ -49,7 +51,8 @@ STILL_MOVE = 1.  # deg
 # s: gain times how far the command is from the wheel, at most this times the wheel's pace toward the request. A wheel nobody holds comes at 6 times that
 # product a second and more (1 in 10 slower; gain .08 to .35), so for it this is no limit; one that a hand lets come at 5 deg/s gets hardly more than the least
 PULL = 0.5
-PACE_FRAMES = 10
+PACE_FRAMES = 10  # new MDPS frames. Each half of them has at least half of its share of the way, so one jump is no pace
+HELP = 50.  # torque sensor counts toward the request, in the newest torque or in the mean. A wheel that the motor turns reads the other way
 
 
 class TrackReturn:
@@ -62,12 +65,15 @@ class TrackReturn:
     self.active = False  # steering again after one, not on the request yet
     self.soft = False  # the soft start under way is for this alone
     self.deadline = 0  # ns
-    self.near_frames = 0  # the wheel within DONE of the request
+    self.near_frames = 0  # new MDPS frames in a row with the wheel where it is to come
     self.sent: deque[float] = deque(maxlen=STAND_FRAMES + 1)  # its last commands, as on the bus
-    self.left = False  # the request is to the left of the wheel
+    self.left: bool | None = None  # the request is to the left of the wheel
     self.still_from = 0.  # the wheel angle from which it has not come STILL_MOVE closer
-    self.still_frames = 0  # since then
-    self.came: deque[tuple[int, float]] = deque(maxlen=PACE_FRAMES + 1)  # when the wheel was where, ns and deg
+    self.still_frames = 0  # new MDPS frames since then
+    self.nearest = 0.  # the wheel angle closest to the request since it is on that side
+    self.ground = 0.  # deg of new ground, those with a hand's help left out
+    self.came: deque[tuple[int, float]] = deque(maxlen=PACE_FRAMES + 1)  # the ground at each new MDPS frame, ns and deg
+    self.rises = False  # this frame tells something, the gain may rise
 
   def see(self, new: bool, torque: float) -> None:
     """One frame of the hand. new: the torque came with this frame, it is not the one from before"""
@@ -95,7 +101,7 @@ class TrackReturn:
 
   def begin(self, now: int) -> None:
     self.reset()
-    self.active, self.deadline, self.near_frames = True, now + CLOCK, 0
+    self.active, self.deadline, self.near_frames, self.left = True, now + CLOCK, 0, None
     self.sent.clear()
     self.came.clear()
 
@@ -110,27 +116,51 @@ class TrackReturn:
     """One frame of the way back. sent: the last command, as on the bus. soft: the gain still waits at its least, as it does when the way back
     begins"""
     self.sent.append(sent)
-    self.came.append((now, measured))
-    self.near_frames = self.near_frames + 1 if abs(behind) < DONE else 0
+    new, side = self.unseen == 0, 1 if behind > 0 else -1
     if self.left != (behind > 0):  # what it came closer to the other side counts for nothing, and the frames stay
-      self.left, self.still_from = behind > 0, measured
-    if soft or (measured - self.still_from) * (1 if behind > 0 else -1) >= STILL_MOVE:
+      self.left, self.still_from, self.nearest = behind > 0, measured, measured
+      self.came.clear()
+    across = (sent - measured) * side < 0  # the command is still on the other side
+    if across:
+      self.came.clear()
+    # at the request, or at a command that goes no farther
+    stands = len(self.sent) > STAND_FRAMES and max(self.sent) - min(self.sent) < .05
+    if not (abs(behind) < DONE or (stands and abs(sent - measured) < DONE)):
+      self.near_frames = 0
+    elif new:
+      self.near_frames += 1
+    helped = self.helps(side)
+    self.rises = new and not across and not helped
+    if not new:
+      return
+    further = (measured - self.nearest) * side
+    if further > 0:
+      self.nearest = measured
+      self.ground += 0. if helped else further
+    if not across:
+      self.came.append((now, self.ground))
+    if soft or (measured - self.still_from) * side >= STILL_MOVE:
       self.still_from, self.still_frames = measured, 0
     else:
       self.still_frames += 1
 
-  def finished(self, measured: float) -> bool:
+  def helps(self, side: int) -> bool:
+    """A hand on the sensor turns the wheel toward the request"""
+    return bool(self.torques) and max(self.torques[-1] * side, sum(self.torques) * side / len(self.torques)) >= HELP
+
+  def finished(self) -> bool:
     """The wheel stays on the request, or at a command that goes no farther"""
-    stands = len(self.sent) > STAND_FRAMES and max(self.sent) - min(self.sent) < .05
-    return self.near_frames >= NEAR_FRAMES or (stands and abs(self.sent[-1] - measured) < DONE)
+    return self.near_frames >= NEAR_FRAMES
 
   def over(self, behind: float) -> bool:
     return self.still_frames >= STILL_FRAMES or not self.torques or self.away(behind) >= AGAIN
 
   def most_gain(self, off: float) -> float:
     """The share of the full gain that the wheel's pace toward the request accounts for. off: how far the command is from the wheel, deg"""
-    (since, at), (now, measured) = (self.came[0], self.came[-1]) if self.came else ((0, 0.), (0, 0.))
-    pace = max((measured - at) * (1 if self.left else -1), 0.) / ((now - since) * 1e-9) if now > since else 0.
+    if len(self.came) <= PACE_FRAMES:
+      return 0.
+    (t0, a), (t1, b), (t2, c) = (self.came[k] for k in (0, PACE_FRAMES // 2, PACE_FRAMES))
+    pace = min((c - a) / (t2 - t0), 2 * (b - a) / (t1 - t0), 2 * (c - b) / (t2 - t1)) * 1e9
     return PULL * pace / max(off, 1.)
 
   def light(self, behind: float) -> bool:

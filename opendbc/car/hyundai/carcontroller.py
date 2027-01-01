@@ -501,7 +501,7 @@ class CarController(CarControllerBase):
         self.begin_start()
         back.reset()
         self.end_own_soft_start()
-      elif back.finished(measured):
+      elif back.finished():
         back.active = False
 
   def end_own_soft_start(self):
@@ -610,7 +610,7 @@ class CarController(CarControllerBase):
       target = self.params.ANGLE_GAIN_MIN if driver else self.params.ANGLE_GAIN_MAX
       if self.track_return.active:
         most = int(self.params.ANGLE_GAIN_MAX * self.track_return.most_gain(abs(self.apply_angle_last - CS.out.steeringAngleDeg)))
-        target = min(target, max(most, self.params.ANGLE_GAIN_MIN))
+        target = min(target, max(most, self.params.ANGLE_GAIN_MIN), self.params.ANGLE_GAIN_MAX if self.track_return.rises else self.angle_gain)
       self.angle_gain = min(max(target, self.angle_gain - self.params.ANGLE_GAIN_STEP_DOWN),
                             self.angle_gain + self.params.ANGLE_GAIN_STEP_UP)
 

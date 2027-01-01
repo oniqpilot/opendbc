@@ -26,9 +26,12 @@ FIRM = 200.  # leans against the request, under the threshold of steeringPressed
 OFF = 45.  # deg the wheel is held from the request
 STILL = 75  # frames without the wheel coming 1 deg closer
 
+NEAR = 5  # new wheel angles in a row at the request: an arrival
 CLOCK, WALL_KPH = 300, 19  # frames of 10 ms a way back lasts at most; none from that speed on
 FRESH_NS, CLOCK_NS = 50_000_000, 3_000_000_000
 SPEEDS, GEAR = 0xA0, 0x35
+HELP = 50.  # the sensor reads a hand that turns the wheel toward the request
+PACE_FRAMES = 10  # of new wheel angles the gain goes by
 
 
 class RandomDrive:
@@ -45,6 +48,7 @@ class RandomDrive:
     self.lossy = rng.choice((.0003, .001, .005))
     self.past_limit = False
     self.walls = set()  # the ones a way back came to
+    self.side, self.nearest, self.news, self.rises = 0, 0., [], 0  # the wheel on the bus: how near it came, and whether each new frame was nearer
     self.returns, self.near, self.agreed, self.begun, self.handing = 0, 0, True, None, False  # the loop comes here steering on its request
     self.left_out = {MDPS: 0, SPEEDS: 0, GEAR: 0}
     self.at = dict.fromkeys(self.left_out, self.loop.bench.t)  # when the last of each was on the bus
@@ -151,7 +155,26 @@ class RandomDrive:
           return i, 'a step of the gain'
       elif last and level == 2 and gain != P.ANGLE_GAIN_MIN:
         return i, 'not from the least gain'
+      self.side = self.side if was else 0  # what came before it is no measure
+      if wrong := self.rise(was and back.active and last and gain > last[2], cmd, wheel, now):
+        return i, wrong
       last = cmd, level, gain
+    return None
+
+  def rise(self, rises, cmd, wheel, now):
+    """the gain of a way back rises only on ground that is new since it began, by a new frame, without a hand that helps and not across the request"""
+    side, new = math.copysign(1, self.request - wheel), self.at[MDPS] == now
+    if side != self.side:
+      self.side, self.nearest, self.news = side, wheel, []
+    if new:
+      self.news = [*self.news, (wheel - self.nearest) * side > 0][-PACE_FRAMES:]
+      self.nearest = max(self.nearest * side, wheel * side) * side
+    self.rises += bool(rises)
+    if rises:
+      half = PACE_FRAMES // 2
+      wrong = {'no new angle': not new, 'a hand that helps': self.loop.torque * side >= HELP, 'a command across': (cmd - wheel) * side < -5,
+               'no ground': len(self.news) < PACE_FRAMES or not (any(self.news[:half]) and any(self.news[half:]))}
+      return next((f'the gain rises on {name}' for name, there in wrong.items() if there), None)
     return None
 
 
@@ -515,6 +538,15 @@ class TestTrackReturn(unittest.TestCase):
         self.assertEqual([x[1:3] for x in loop.log[-4:]], [(1, 1)] * 4)
         self.assertFalse(loop.CI.CC.track_return.active)
 
+  def test_a_brake_between_two_frames_at_a_high_gain(self):
+    # a gain that is let down step by step would still be there
+    loop = self.coming()
+    self.assertGreater(loop.CI.CC.angle_gain, 2 * P.ANGLE_GAIN_STEP_DOWN + P.ANGLE_GAIN_MIN)
+    bench, rest = loop.bench, loop.bench.frames
+    bench.frames = lambda: [CanData(*bench.pt.make_can_msg('TCS', E, bench.values['TCS'] | {'DriverBraking': 1})), *rest()]
+    self.run_frames(loop, 1)
+    self.assertEqual((loop.log[-1][1:3], loop.CI.CC.angle_gain), ((1, 1), 0))
+
   def pull(self, rate, hand, early, kph=8):
     """gain times how far the command is from a wheel that a light hand lets come at `rate` deg/s, over 5 and over 10 s"""
     loop = self.held(kph, off=60.)
@@ -555,14 +587,172 @@ class TestTrackReturn(unittest.TestCase):
       d.frame()
     self.assertEqual(d.CC.angle_gain, P.ANGLE_GAIN_MIN)
 
+  def waiting(self, side=1):
+    """on the way back, past the soft start, the wheel still and the request far off: the least gain"""
+    loop = self.back_at(8, side)
+    self.request = side * 200.
+    self.run_frames(loop, 30)
+    self.assertTrue(loop.CI.CC.track_return.active)
+    self.assertFalse(loop.CI.CC.soft_start)
+    self.assertEqual(loop.CI.CC.angle_gain, P.ANGLE_GAIN_MIN)
+    return loop
+
+  def coming(self, side=1, n=30):
+    """waiting(), and then the wheel comes at 30 deg/s: a gain well over the least one, and it rises"""
+    loop = self.waiting(side)
+    gains = [x[2] for x in self.run_frames(loop, n, come=.3)]
+    self.assertGreater(gains[-1], gains[-2])
+    self.assertTrue(loop.CI.CC.track_return.active)
+    return loop
+
+  def assert_least(self, loop, n, **kw):
+    for x in self.run_frames(loop, n, **kw):
+      self.assertEqual(x[1:3], (2, P.ANGLE_GAIN_MIN))
+    self.assertTrue(loop.CI.CC.track_return.active)
+
+  def test_the_gain_rises_on_a_new_wheel_angle_only(self):
+    for side in (1, -1):
+      with self.subTest('one jump, then nothing new', side=side):
+        loop = self.waiting(side)
+        self.assert_least(loop, 1, come=1.2)
+        self.without(loop, MDPS)
+        self.assert_least(loop, 4)
+      with self.subTest('one jump, then it stands', side=side):
+        loop = self.waiting(side)
+        self.assert_least(loop, 1, come=1.2)
+        self.assert_least(loop, 20)
+      with self.subTest('it comes, then nothing new', side=side):
+        loop = self.coming(side)
+        last = loop.CI.CC.angle_gain
+        self.without(loop, MDPS)
+        self.assertEqual([x[2] for x in self.run_frames(loop, 4, come=.3)], [last] * 4)
+      with self.subTest('one in three is lost', side=side):  # of more the panda would think the MDPS gone
+        loop = self.waiting(side)
+        self.drop_mdps(loop, lambda i: i % 3 == 2)
+        gains = [x[2] for x in self.run_frames(loop, 60, come=.3)]
+        self.assertGreater(gains[-1], gains[0] + 40)
+        self.assertTrue(all(b <= a for a, b in zip(gains[1::3], gains[2::3], strict=True)))
+
+  def test_a_wheel_that_wobbles_about_one_place_gets_the_least_gain(self):
+    for side in (1, -1):
+      for swing in (.1, .4, .8):
+        for half in (1, 2, 3, 7, 10):  # frames
+          with self.subTest(side=side, swing=swing, half=half):
+            loop = self.waiting(side)
+            place = loop.driver_wheel
+            for i in range(40):  # before it counts as still
+              loop.driver_wheel = place + swing * (1 if (i + i // 13) // half % 2 else -1)  # out of step with any window now and then
+              self.assert_least(loop, 1)
+
+  def test_a_wheel_that_goes_away_gets_the_least_gain(self):
+    for side in (1, -1):
+      loop = self.waiting(side)
+      for _ in range(40):
+        loop.driver_wheel -= side * .3
+        self.assert_least(loop, 1)
+      # and what it comes back over is no new ground
+      loop = self.waiting(side)
+      for _ in range(10):
+        loop.driver_wheel -= side * .5
+        self.assert_least(loop, 1)
+      self.assert_least(loop, 15, come=.3)
+
+  def test_what_a_request_that_changes_sides_leaves_gives_no_gain(self):
+    for side in (1, -1):
+      with self.subTest('the wheel stands from then on', side=side):
+        loop = self.coming(side, 20)
+        before = loop.CI.CC.angle_gain
+        self.request = -self.request
+        gains = [x[2] for x in self.run_frames(loop, 40)]
+        self.assertEqual(gains, sorted(gains, reverse=True))
+        self.assertEqual(gains[0], max(before - P.ANGLE_GAIN_STEP_DOWN, P.ANGLE_GAIN_MIN))
+        self.assertEqual(gains[-1], P.ANGLE_GAIN_MIN)
+      with self.subTest('the wheel comes at once, the command is late', side=side):
+        loop = self.coming(side, 20)
+        self.request = -self.request
+        across = there = 0
+        for _ in range(60):
+          last = loop.CI.CC.angle_gain
+          x = self.run_frames(loop, 1, come=.3)[0]
+          behind = (x[0] - x[3]) * -side < 0
+          across += behind
+          there = 0 if behind else there + 1
+          if there <= PACE_FRAMES:
+            self.assertEqual(x[2], max(last - P.ANGLE_GAIN_STEP_DOWN, P.ANGLE_GAIN_MIN))
+        self.assertGreater(across, 3)
+        self.assertGreater(x[2], P.ANGLE_GAIN_MIN)
+
+  def test_a_hand_that_turns_the_wheel_to_the_request_gives_no_gain(self):
+    for side in (1, -1):
+      for hand in (HELP, 100., 240.):
+        with self.subTest('from the beginning', side=side, hand=hand):
+          loop = self.waiting(side)
+          loop.torque = side * hand
+          self.assert_least(loop, 60, come=.3)
+          loop.torque = 0.  # what it came by then counts for nothing
+          self.assert_least(loop, PACE_FRAMES // 2, come=.3)
+        with self.subTest('later', side=side, hand=hand):
+          loop = self.coming(side)
+          last = loop.CI.CC.angle_gain
+          loop.torque = side * hand
+          gains = [last, *(x[2] for x in self.run_frames(loop, 40, come=.3))]
+          self.assertEqual(gains, sorted(gains, reverse=True))
+          self.assertEqual(gains[-1], P.ANGLE_GAIN_MIN)
+      loop = self.waiting(side)  # less is the shaking of the wheel
+      loop.torque = side * (HELP - 10)
+      self.assertGreater(self.run_frames(loop, 30, come=.3)[-1][2], P.ANGLE_GAIN_MIN + 40)
+
+  def test_an_arrival_takes_new_wheel_angles(self):
+    # one near the request, then none at all
+    for side in (1, -1):
+      for seen in (1, NEAR - 1):
+        with self.subTest(side=side, seen=seen):
+          loop = self.waiting(side)
+          self.request = loop.driver_wheel + side * 4
+          self.run_frames(loop, seen)
+          self.without(loop, MDPS)
+          self.run_frames(loop, 4)
+          self.assertTrue(loop.CI.CC.track_return.active)
+          last = loop.CI.CC.angle_gain
+          self.request = loop.driver_wheel + side * 60
+          self.run_frames(loop, 1)
+          self.assertFalse(loop.CI.CC.track_return.active)
+          self.assertTrue(loop.CI.CC.start_held)
+          self.assertLessEqual(loop.CI.CC.angle_gain, last)
+    # the same at a command that stands: the wheel near it once, and not seen again
+    for seen, there in ((1, False), (NEAR - 1, False), (NEAR, True)):
+      back = TrackReturn()
+      back.begin(0)
+      for i in range(40):
+        back.see(True, 0.)
+        back.come(i, 60., 40., 55., False)
+        self.assertFalse(back.finished())
+      for i in range(NEAR + 3):
+        back.see(i < seen, 0.)
+        back.come(40 + i, 60., 52., 55., False)
+      self.assertEqual(back.finished(), there)
+
+  def test_a_wheel_is_still_by_new_wheel_angles(self):
+    # with one in three lost it takes half as long again to say so
+    loop = self.waiting()
+    self.drop_mdps(loop, lambda i: i % 3 == 0)
+    back = loop.CI.CC.track_return
+    for left in range(STILL - back.still_frames - 1, -1, -1):
+      self.assertTrue(back.active)
+      self.run_frames(loop, 1 if left % 2 else 2)
+    self.assertFalse(back.active)
+
   def test_a_command_that_only_passes_the_wheel_is_no_arrival(self):
     back = TrackReturn()
     for falls, there in ((0., True), (.1, False), (-.1, False)):
       back.begin(0)
       for i in range(21):
-        self.assertFalse(back.finished(52.))
+        self.assertFalse(back.finished())
         back.come(i, 60., 52., 55. - (falls if i == 20 else 0.), False)
-      self.assertEqual(back.finished(52.), there)
+      for i in range(NEAR - 1):
+        self.assertFalse(back.finished())
+        back.come(21 + i, 60., 52., 55. - (falls if i % 2 == 0 else 0.), False)
+      self.assertEqual(back.finished(), there)
 
   def test_which_way_the_light_hand_leans(self):
     for side in (1, -1):
@@ -810,14 +1000,16 @@ class TestTrackReturn(unittest.TestCase):
         self.assertFalse(loop.CI.CC.track_return.active)
 
   def test_nothing_that_comes_by_chance_passes_the_walls(self):
-    returns, walls = 0, []
+    returns, rises, walls = 0, 0, []
     for seed in range(1000, 1040):
       with self.subTest(seed=seed):
         drive = RandomDrive(seed)
         self.assertIsNone(drive.run(), f'seed {seed}')
         returns += drive.returns
+        rises += drive.rises
         walls += drive.walls
     self.assertGreater(returns, 25)
+    self.assertGreater(rises, 200)
     self.assertGreater(min(walls.count(w) for w in ('clock', 'speed')), 1, 'it has to come to the walls to say anything of them')
 
   def test_an_agreement_of_the_way_back_itself_is_none(self):
