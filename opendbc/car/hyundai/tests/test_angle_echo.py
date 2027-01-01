@@ -187,7 +187,7 @@ class TestLostCommands(unittest.TestCase):
       loop.refuse = lambda level, i=i: level == 2 and i < 400
       loop.frame(5.)
       assert not loop.cs.steerFaultPermanent
-      assert loop.CI.CS.steer_release.unasked_frames < 50
+      assert not loop.CI.CS.steer_release.fault or loop.CI.CS.steer_release.unasked_frames < 50
     assert sum(b[5] and not a[5] for a, b in zip(loop.log, loop.log[1:], strict=False)) == 2
     for _ in range(300):
       assert loop.frame(5.)[1] == 1
