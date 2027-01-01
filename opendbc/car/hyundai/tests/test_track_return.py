@@ -582,6 +582,26 @@ class TestTrackReturn(unittest.TestCase):
     self.assertGreater(returns, 30)
     self.assertGreater(min(walls.count('clock'), walls.count('speed')), 1, 'it has to come to both walls to say anything of them')
 
+  def test_an_agreement_of_the_way_back_itself_is_none(self):
+    # the wheel was near the request for long while it came back. It is there, and at once the request is far off again
+    for side in (1, -1):
+      with self.subTest(side=side):
+        loop = self.light(side=side)
+        back, near = loop.CI.CC.track_return, 0
+        for _ in range(HAND_FRAMES + CLOCK):
+          self.run_frames(loop, 1, come=.2 if back.active else 0.)
+          near += back.active and abs(self.request - loop.driver_wheel) < P.START_AGREE_EXIT
+          if near and not back.active:
+            break
+        self.assertEqual((back.active, loop.log[-1][1]), (False, 2))
+        self.assertGreater(near, P.START_AGREE_FRAMES)
+        self.request -= side * 100
+        levels = []
+        for _ in range(P.START_HOLD_MAX_FRAMES):
+          levels.append(self.run_frames(loop, 1)[0][1])
+          self.assertFalse(back.active)
+        self.assertIn(1, levels)  # an ordinary hold
+
   def test_a_request_that_changes_sides_keeps_no_still_wheel(self):
     # the request swings over a wheel that creeps to and fro by 2 deg, always away from it
     loop = self.light(14, frames=30)
