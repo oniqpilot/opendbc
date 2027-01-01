@@ -155,8 +155,9 @@ class RandomDrive:
           return i, 'a step of the gain'
       elif last and level == 2 and gain != P.ANGLE_GAIN_MIN:
         return i, 'not from the least gain'
-      self.side = self.side if was else 0  # what came before it is no measure
-      if wrong := self.rise(was and back.active and last and gain > last[2], cmd, wheel, now):
+      if not was:
+        self.side = 0  # what came before it is no measure, nor is the frame in which it begins
+      elif wrong := self.rise(was and back.active and last and gain > last[2], cmd, wheel, now):
         return i, wrong
       last = cmd, level, gain
     return None
