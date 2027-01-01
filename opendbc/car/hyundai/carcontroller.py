@@ -14,7 +14,7 @@ from opendbc.car.hyundai.smooth_stop import SmoothStop
 from opendbc.car.hyundai.standstill_steer_test import StandstillSteerTest
 from opendbc.car.hyundai.steady_hand import SteadyHand
 from opendbc.car.hyundai.steer_watch import SteerWatch
-from opendbc.car.hyundai.track_return import AHEAD, AGAIN, HOLD_FRAMES, JERK, SPEED, TrackReturn
+from opendbc.car.hyundai.track_return import AHEAD, HOLD_FRAMES, JERK, SPEED, TrackReturn
 from opendbc.car.hyundai.values import HyundaiFlags, HyundaiSafetyFlags, Buttons, CarControllerParams, CAR
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.vehicle_model import VehicleModel
@@ -480,37 +480,29 @@ class CarController(CarControllerBase):
     back = self.track_return
     if not allowed:
       if back.active:
-        self.end_return()
+        self.begin_start()
       back.reset()
-    else:
+    elif not back.active:
       # not in the creep: a request that comes by the wheel there has the command still elsewhere
       back.agree(abs(behind) < self.params.START_AGREE_EXIT and not self.start_slow, self.params.START_AGREE_FRAMES)
-    if not allowed or self.start_held:
+    if self.start_held:
       back.active = False
       self.end_own_soft_start()
       if back.held and self.start_frames >= HOLD_FRAMES and v_ego < SPEED and in_reach and back.light(behind):
         # past the start's deadline, so that its window does not hold it again
         self.start_held, self.start_frames = False, self.params.START_HOLD_MAX_FRAMES
-        back.held, back.active, back.soft, self.soft_start = False, True, not self.soft_start, True
+        back.begin()
+        back.soft, self.soft_start = not self.soft_start, True
       return
     back.held = False
-    if not back.active:
-      return
-    back.come(behind, measured, packed_angle(self.apply_angle_last), self.soft_start)
-    if not in_reach or not back.torques or back.away(behind) >= AGAIN:
-      self.end_return()
-      back.held = True
-    elif back.there(behind, measured):
-      back.active = False
-    elif back.stuck():
-      self.end_return()
-      back.reset()
-
-  def end_return(self):
-    """Hand the wheel back on the way back."""
-    self.begin_start()
-    self.track_return.active = False
-    self.end_own_soft_start()
+    if back.active:
+      back.come(behind, measured, packed_angle(self.apply_angle_last), self.soft_start)
+      if back.finished(behind, measured):
+        back.active = False
+      elif back.over(behind, v_ego) or not in_reach:
+        self.begin_start()
+        back.reset()
+        self.end_own_soft_start()
 
   def end_own_soft_start(self):
     if self.track_return.soft:
