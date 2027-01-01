@@ -2,19 +2,58 @@
 safety."""
 import math
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
-from opendbc.car.hyundai.carcontroller import get_safety_CP
+from opendbc.car.hyundai import carcontroller
+from opendbc.car.hyundai.carcontroller import CarController, get_safety_CP
 from opendbc.car.hyundai.tests.test_angle_echo import LossyLoop
-from opendbc.car.hyundai.tests.test_hyundai_ioniq9_controller import KPH, MDPS
-from opendbc.car.hyundai.values import CarControllerParams as P
-from opendbc.car.lateral import get_max_angle_delta_vm
+from opendbc.car.hyundai.tests.test_hyundai_ioniq9_controller import KPH, MDPS, Bench
+from opendbc.car.hyundai.values import DBC, CarControllerParams as P
+from opendbc.car.lateral import get_max_angle_delta_vm, get_max_angle_vm
 from opendbc.car.vehicle_model import VehicleModel
 
 # the accepted rule, written out rather than read from track_return.py, so a changed constant fails here
 LIGHT, LEAN, AGAIN, AHEAD, JERK, HAND_FRAMES, HOLD_FRAMES, SPEED_KPH = 150, 75, 150, 20., .5, 30, 20, 15
 FIRM = 200.  # leans against the request, under the threshold of steeringPressed
 OFF = 45.  # deg the wheel is held from the request
+STUCK, LAST = 50, 200  # frames without the wheel coming 1 deg closer: with the command far off or standing, and in any case
+STANDS = 20  # frames in which the command gains no .1 deg
+
+
+class Return:
+  """The controller alone on a way back that has just begun, at any speed: the sweeps have thousands of them. Every command is taken"""
+  CP = None
+
+  def __init__(self, kph, wheel, request):
+    Return.CP = Return.CP or Bench().CP
+    self.CC = CarController(DBC[self.CP.carFingerprint], self.CP)
+    out = SimpleNamespace(cruiseState=SimpleNamespace(enabled=True), steerFaultTemporary=False, steerFaultPermanent=False, steeringDisengage=False,
+                          brakePressed=False, standstill=False, vEgoRaw=kph * KPH, vEgo=kph * KPH, steeringTorque=0., steeringPressed=False)
+    self.CS = SimpleNamespace(out=out, lfa_alt_echoes=[], mdps_dat=b'', camera_lfa_alt_dat=b'', mdps_steers=True, steer_release=SimpleNamespace(enabled=False))
+    self.ctl = SimpleNamespace(actuators=SimpleNamespace(steeringAngleDeg=request), latActive=True, enabled=True)
+    self.wheel, self.request = wheel, wheel + math.copysign(40, request - wheel)  # too far to begin by agreeing
+    self.back = self.CC.track_return
+    with mock.patch.object(carcontroller, 'SPEED', 1e9):  # only when it begins
+      self.frame()
+      self.back.agreed = self.back.held = True
+      for _ in range(HAND_FRAMES):
+        self.frame()
+        if self.back.active:
+          break
+    self.request = request
+
+  def frame(self):
+    self.CS.out.steeringAngleDeg, self.CS.mdps_pending = round(self.wheel, 1), True
+    self.ctl.actuators.steeringAngleDeg = self.request
+    msg = self.CC.create_angle_steering_msgs(self.ctl, self.CS, 0)[0]
+    self.CS.lfa_alt_echoes = [(msg[1][2], False)]
+    return self.CC.lat_active_sent
+
+  def follow(self, rate):
+    """the wheel goes to the command as the gain lets it, at most `rate` deg/s"""
+    step = (self.CC.apply_angle_last - self.wheel) * self.CC.angle_gain / P.ANGLE_GAIN_MAX * .01 / .1 if self.CC.lat_active_sent else 0.
+    self.wheel += min(max(step, -rate * .01), rate * .01)
 
 
 class TestTrackReturn(unittest.TestCase):
@@ -390,6 +429,130 @@ class TestTrackReturn(unittest.TestCase):
         self.request = loop.wheel + off
         self.assertIn(1, {x[1] for x in self.run_frames(loop, P.SOFT_START_FRAMES + 50 + 25)})
         self.assertFalse(loop.CI.CC.track_return.active)
+
+  def test_a_wheel_held_near_the_cap_of_a_higher_speed(self):
+    # begun at 14 km/h, at 50 the command stands at 59 deg although the panda would take 67.6: judged from the command, not from a limit
+    for side in (1, -1):
+      for wheel in (40., 46., 52.):
+        with self.subTest(side=side, wheel=wheel):
+          loop = self.held(14, side)
+          loop.torque = 0.
+          self.request = 120. * side
+          self.run_frames(loop, 30)
+          for i in range(720):
+            loop.set_speed((14 + i * .05) * KPH)
+            self.run_frames(loop, 1, come=min(max(wheel - abs(loop.driver_wheel), 0), (wheel - 15.) / 700))
+          self.assertTrue(loop.CI.CC.track_return.active)
+          levels = [x[1] for x in self.run_frames(loop, 400)]
+          self.assertLess(levels.index(1), LAST + 20)
+          self.assertFalse(loop.CI.CC.track_return.active)
+
+  def cells(self):
+    """speed, wheel and request, both sides"""
+    for kph in (5, 10, 14, 20, 30, 40, 50, 65, 80):
+      for wheel in (-150, -90, -45, -20, -5, 5, 20, 45, 52, 57, 90, 150, 170):
+        for request in (-210, -120, -60, -25, 0, 25, 60, 120, 210):
+          if abs(request - wheel) > 5:
+            for side in (1, -1):
+              yield kph, side * wheel, side * request
+
+  def test_a_still_wheel_is_never_pulled_at_for_long(self):
+    """Whatever keeps the command from going on. It is handed back, or the way back is over as the wheel is where the command can go"""
+    ends = {'handed back': 0, 'there': 0}
+    for kph, wheel, request in self.cells():
+      with self.subTest(kph=kph, wheel=wheel, request=request):
+        d = Return(kph, float(wheel), float(request))
+        if not d.back.active:  # the wheel is past the angle the panda takes at this speed
+          self.assertGreater(abs(wheel), get_max_angle_vm(max(kph * KPH - 1, 1), d.CC.VM, d.CC.params))
+          continue
+        commands = []
+        while d.back.active:
+          self.assertTrue(d.frame())
+          commands.append(d.CC.apply_angle_last)
+          self.assertLessEqual(len(commands), P.SOFT_START_FRAMES + LAST + 5)
+        if d.CC.start_held:
+          ends['handed back'] += 1
+          self.assertGreaterEqual(len(commands), P.SOFT_START_FRAMES + STUCK)
+          self.assertIn(False, [d.frame() for _ in range(15)])
+        else:
+          ends['there'] += 1
+          self.assertLess(abs(commands[-2] - wheel), 5)
+          self.assertLess(abs(commands[-2] - commands[-2 - STANDS]), .1)
+    self.assertGreater(ends['handed back'], 800)
+    self.assertGreater(ends['there'], 0)
+
+  def test_a_command_far_from_a_still_wheel_need_not_stand(self):
+    # at 40 km/h it takes more than a second to 15 deg, and goes on
+    for side in (1, -1):
+      d, far = Return(40, 0., 60. * side), 0
+      while d.back.active:
+        d.frame()
+        far += abs(d.CC.apply_angle_last) >= 15
+      self.assertTrue(d.CC.start_held)
+      self.assertAlmostEqual(far, STUCK, delta=2)
+
+  def test_a_wheel_that_comes_slowly_keeps_its_steering(self):
+    """3 deg/s, or as slow as the command itself where that is slower: all the way, until the wheel is on the request or where the command can go"""
+    CC = Return(5, 0., 25.).CC
+    for kph, wheel, request in self.cells():
+      cap = min(get_max_angle_vm(kph * KPH, CC.VM, CC.params), P.ANGLE_LIMITS.STEER_ANGLE_MAX)
+      creep = 100 * get_max_angle_delta_vm(kph * KPH, CC.VM, CC.params) * JERK / P.ANGLE_LIMITS.MAX_LATERAL_JERK  # deg/s of the command
+      if abs(wheel) > cap:  # the next test
+        continue
+      for rate in (3., 30.) if abs(max(min(request, cap), -cap) - wheel) < 50 else (30.,):  # farther is only longer
+        with self.subTest(kph=kph, wheel=wheel, request=request, rate=rate):
+          d = Return(kph, float(wheel), float(request))
+          self.assertTrue(d.back.active)
+          still = 0
+          end = max(min(request, cap), -cap)
+          for _ in range(int(abs(end - wheel) / min(rate, creep) * 100) + P.SOFT_START_FRAMES + 400):
+            self.assertTrue(d.frame() and not d.CC.start_held)
+            d.follow(rate)
+            still = max(still, d.back.still_frames)
+            if not d.back.active:
+              break
+          self.assertFalse(d.back.active)
+          self.assertLess(abs(d.wheel - end), 5.2)
+          self.assertLess(still, LAST / 2)  # the last bound is far from the slowest honest one
+
+  def test_a_wheel_past_where_the_command_can_go_is_never_pulled_back_for_long(self):
+    # the controller caps the command at a slightly smaller angle than the panda would take. A wheel between the two has the command behind it: it cannot come
+    # closer to the request, so it is handed back or is at the command soon, still or following, as it would be past the panda's limit
+    CC = Return(5, 0., 25.).CC
+    for kph in (30, 40, 50, 65, 80):
+      cap = min(get_max_angle_vm(kph * KPH, CC.VM, CC.params), P.ANGLE_LIMITS.STEER_ANGLE_MAX)
+      limit = min(get_max_angle_vm(kph * KPH - 1, CC.VM, CC.params), P.ANGLE_LIMITS.STEER_ANGLE_MAX)
+      for part in (.05, .5, .95):
+        for side in (1, -1):
+          for rate in (0., 3., 30.):
+            with self.subTest(kph=kph, part=part, side=side, rate=rate):
+              d = Return(kph, side * (cap + part * (limit - cap)), side * 210.)
+              self.assertTrue(d.back.active)
+              for _ in range(P.SOFT_START_FRAMES + LAST + 5):
+                d.frame()
+                d.follow(rate)
+                if not d.back.active:
+                  break
+              self.assertFalse(d.back.active)
+              self.assertTrue(d.CC.start_held or abs(d.CC.apply_angle_last - d.wheel) < 5.2)
+
+  def test_a_wheel_that_comes_while_the_speed_changes_keeps_its_steering(self):
+    # the angle the command may reach falls below the wheel, or grows, and the wheel goes with the command
+    for first, last in ((14, 80), (30, 60), (80, 14), (50, 20)):
+      for accel in (1., 3.):
+        for side in (1, -1):
+          for request in (25., 60., 120., 210.):
+            with self.subTest(first=first, last=last, accel=accel, side=side, request=request):
+              d = Return(first, 5. * side, request * side)
+              self.assertTrue(d.back.active)
+              for i in range(2500):
+                v = min(first * KPH + accel * i / 100, last * KPH) if last > first else max(first * KPH - accel * i / 100, last * KPH)
+                d.CS.out.vEgo = d.CS.out.vEgoRaw = v
+                self.assertTrue(d.frame() and not d.CC.start_held)
+                d.follow(40.)
+              self.assertFalse(d.back.active)
+              cap = min(get_max_angle_vm(v, d.CC.VM, d.CC.params), P.ANGLE_LIMITS.STEER_ANGLE_MAX)
+              self.assertAlmostEqual(abs(d.wheel), min(request, cap), delta=1)
 
   def test_a_wheel_that_passes_the_limit_on_the_way_back(self):
     loop = self.light(side=-1, frames=45)

@@ -14,7 +14,7 @@ from opendbc.car.hyundai.smooth_stop import SmoothStop
 from opendbc.car.hyundai.standstill_steer_test import StandstillSteerTest
 from opendbc.car.hyundai.steady_hand import SteadyHand
 from opendbc.car.hyundai.steer_watch import SteerWatch
-from opendbc.car.hyundai.track_return import AHEAD, AGAIN, DONE, HOLD_FRAMES, JERK, SPEED, TrackReturn
+from opendbc.car.hyundai.track_return import AHEAD, AGAIN, HOLD_FRAMES, JERK, SPEED, TrackReturn
 from opendbc.car.hyundai.values import HyundaiFlags, HyundaiSafetyFlags, Buttons, CarControllerParams, CAR
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.vehicle_model import VehicleModel
@@ -474,10 +474,9 @@ class CarController(CarControllerBase):
       self.begin_start()
       self.track_return.held = self.track_return.agreed
 
-  def update_track_return(self, allowed, behind, gap, v_ego, measured, in_reach):
+  def update_track_return(self, allowed, behind, v_ego, measured, in_reach):
     """One frame of the early end of a tracking hold (track_return.py), between the tracking hold and the start check. allowed: it may steer this frame and
-    the MDPS has no fault. behind: the request less the wheel. gap: the same, the request no farther than the panda takes a command. in_reach: the panda
-    would take a command at the wheel's own angle"""
+    the MDPS has no fault. behind: the request less the wheel. in_reach: the panda would take a command at the wheel's own angle"""
     back = self.track_return
     if not allowed:
       if back.active:
@@ -493,19 +492,19 @@ class CarController(CarControllerBase):
         # past the start's deadline, so that its window does not hold it again
         self.start_held, self.start_frames = False, self.params.START_HOLD_MAX_FRAMES
         back.held, back.active, back.soft, self.soft_start = False, True, not self.soft_start, True
-        back.stuck_from, back.stuck_frames = measured, 0
       return
     back.held = False
     if not back.active:
       return
-    if back.stuck(gap, measured, (self.apply_angle_last - measured) * (1 if gap > 0 else -1), self.soft_start):
-      self.end_return()
-      back.reset()
-    elif not in_reach or not back.torques or back.away(behind) >= AGAIN:
+    back.come(behind, measured, packed_angle(self.apply_angle_last), self.soft_start)
+    if not in_reach or not back.torques or back.away(behind) >= AGAIN:
       self.end_return()
       back.held = True
-    elif abs(gap) < DONE:
+    elif back.there(behind, measured):
       back.active = False
+    elif back.stuck():
+      self.end_return()
+      back.reset()
 
   def end_return(self):
     """Hand the wheel back on the way back."""
@@ -542,9 +541,8 @@ class CarController(CarControllerBase):
     # a wheel held against the command hands it back (CarControllerParams.TRACK_HOLD_*), then the start check below
     self.update_track(lat_active and not self.start_held and self.angle_gain > 0, CS.out.steeringAngleDeg)
     behind = CC.actuators.steeringAngleDeg - CS.out.steeringAngleDeg
-    gap = float(np.clip(CC.actuators.steeringAngleDeg, -panda_limit, panda_limit)) - CS.out.steeringAngleDeg
     self.track_return.see(CS.mdps_pending, CS.out.steeringTorque)
-    self.update_track_return(lat_active and not (CS.out.steerFaultTemporary or CS.out.steerFaultPermanent), behind, gap, CS.out.vEgoRaw,
+    self.update_track_return(lat_active and not (CS.out.steerFaultTemporary or CS.out.steerFaultPermanent), behind, CS.out.vEgoRaw,
                              CS.out.steeringAngleDeg, abs(CS.out.steeringAngleDeg) <= panda_limit)
     # agree before steering: every start is held until openpilot's request agrees with the wheel (CarControllerParams.START_*)
     self.update_start(lat_active, CC.actuators.steeringAngleDeg, CS.out.steeringAngleDeg)
