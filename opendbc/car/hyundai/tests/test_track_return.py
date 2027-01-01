@@ -743,6 +743,58 @@ class TestTrackReturn(unittest.TestCase):
           self.assertEqual({x[1] for x in self.run_frames(loop, P.SOFT_START_FRAMES + STILL // 2)}, {2})
           self.assertTrue(back.active)
 
+  def test_how_far_the_wheel_came_the_last_time_is_no_measure(self):
+    for side in (1, -1):
+      with self.subTest(side=side):
+        loop = self.coming(side)
+        back = loop.CI.CC.track_return
+        loop.torque = -side * FIRM
+        while back.active:
+          self.run_frames(loop, 1)
+        self.request = loop.driver_wheel
+        self.run_frames(loop, P.START_HOLD_MAX_FRAMES + 50)  # they agree
+        for _ in range(80):  # and go back together, well behind where it was
+          loop.driver_wheel -= side * .5
+          self.request = loop.driver_wheel
+          self.run_frames(loop, 1)
+        self.run_frames(loop, 2 * P.START_AGREE_FRAMES)
+        self.request = loop.driver_wheel + side * 200.
+        while self.run_frames(loop, 1)[-1][1] == 2:
+          pass
+        loop.torque = 0.
+        while not back.active:
+          self.run_frames(loop, 1)
+        self.run_frames(loop, P.SOFT_START_FRAMES + 2)
+        self.assertGreater(self.run_frames(loop, 30, come=.3)[-1][2], P.ANGLE_GAIN_MIN + 40)
+        self.assertTrue(back.active)
+
+  def test_a_torque_away_from_the_request_is_no_help(self):
+    # as the sensor reads when the motor turns the wheel
+    for side in (1, -1):
+      with self.subTest(side=side):
+        loop = self.waiting(side)
+        loop.torque = -side * (HELP + 20)
+        self.assertGreater(self.run_frames(loop, 30, come=.3)[-1][2], P.ANGLE_GAIN_MIN + 40)
+        self.assertTrue(loop.CI.CC.track_return.active)
+
+  def test_an_arrival_overrules_no_hand_that_leans_away(self):
+    def leans(side, near_from):
+      """the frames until the way back is over, the request at the wheel from that frame on"""
+      loop = self.back_at(8, side)
+      loop.torque = -side * (AGAIN + 20)
+      for i in range(HAND_FRAMES + 2):
+        self.request = loop.driver_wheel + side * (4. if i >= near_from else 60.)
+        self.run_frames(loop, 1)
+        if not loop.CI.CC.track_return.active:
+          return i, loop.CI.CC.start_held
+      self.fail('never over')
+    for side in (1, -1):
+      with self.subTest(side=side):
+        end, held = leans(side, 1000)
+        self.assertTrue(held)
+        self.assertEqual(leans(side, end - NEAR + 1), (end, True))  # both in the same frame
+        self.assertEqual(leans(side, end - NEAR), (end - 1, False))  # there a frame sooner
+
   def test_an_arrival_takes_new_wheel_angles(self):
     # one near the request, then none at all
     for side in (1, -1):
