@@ -284,7 +284,7 @@ class CarController(CarControllerBase):
                                           CC.cruiseControl.override or CS.out.gasPressed, hud_control.leadVisible)
     # nor while the MDPS has let go, until it steers again: then the camera's prompts are true
     hide_hands_off = engaged and self.driver_watched and hud_control.visualAlert != VisualAlert.steerRequired and \
-                     not CS.out.steerFaultTemporary and not self.steer_watch.returning
+                     not CS.out.steerFaultTemporary and not (self.angle_control and self.steer_watch.returning)
     self.hands_chime_sounds = engaged and CS.hands_chime.sounds(now_nanos) and not CS.hands_chime.vouched(self.driver_attentive)
     if (self.CP.safetyConfigs[-1].safetyParam & HyundaiSafetyFlags.CANFD_CLUSTER_CARS and
         CS.cluster_cars_ts != self.cluster_cars_ts and len(CS.cluster_cars_dat) == hyundaicanfd.CLUSTER_LEN):
