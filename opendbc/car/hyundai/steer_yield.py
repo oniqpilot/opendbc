@@ -9,7 +9,8 @@ Only a hard hand beside a request counts: one while openpilot is off, stands or 
 start from steering. Switching openpilot off ends it.
 
 A push that begins a lane change must not end it: one toward a change that is asked for and has not begun does not count, nor as long as that same
-push goes on into the change, until it is light. One that comes later, in the middle of a change, counts as anywhere else.
+push goes on into the change, however hard it gets, until it falls below CHANGE_PUSH or the change is over: from there it is counted from the
+beginning. One that comes later, in the middle of a change, counts as anywhere else.
 
 That this keeps the MDPS from letting go is NOT proved: what makes it do so is not known, only that such a hand came before. If it lets go all the
 same, steer_release.py has it. An ordinary override never gets here: it is shorter or lighter, and the gain alone gives way to it."""
@@ -17,6 +18,7 @@ from opendbc.car.hyundai.steer_release import GAP_FRAMES, LIGHT_HAND, LIGHT_HAND
 
 HARD_HAND = 700  # torque sensor counts
 HARD_FRAMES = 100  # 1 s without a break
+CHANGE_PUSH = 250  # what begins a lane change: steeringPressed (CarControllerParams.STEER_THRESHOLD)
 
 
 class SteerYield:
@@ -24,7 +26,8 @@ class SteerYield:
     self.active = False
     self.side = 0  # of the hard hand: 1 left, -1 right
     self.change_side = 0  # a lane change to this side is asked for and has not begun: card's
-    self.change_push = 0  # the side of a push that began a change, until it is light
+    self.changing = False  # a lane change is asked for or under way: card's
+    self.change_push = 0  # the side of a push that began a change, until it falls below CHANGE_PUSH or the change is over
     self.hard_frames = self.light_frames = self.missing_frames = 0
 
   def update(self, torques: list[float], asked: bool, enabled: bool) -> bool:
@@ -33,10 +36,10 @@ class SteerYield:
     if torques:
       self.missing_frames = 0
       side = 0 if not asked else 1 if min(torques) > HARD_HAND else -1 if max(torques) < -HARD_HAND else 0
-      if side and side == self.change_side:
-        self.change_push = side
-      elif any(t * self.change_push < LIGHT_HAND for t in torques):
+      if not self.changing or any(t * self.change_push < CHANGE_PUSH for t in torques):
         self.change_push = 0
+      if self.change_side and all(t * self.change_side > CHANGE_PUSH for t in torques):
+        self.change_push = self.change_side
       if self.change_push and side == self.change_push:
         self.hard_frames = 0
       else:
