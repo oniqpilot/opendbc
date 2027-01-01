@@ -15,6 +15,7 @@ from opendbc.car.hyundai.smooth_stop import SmoothStop
 from opendbc.car.hyundai.standstill_steer_test import StandstillSteerTest
 from opendbc.car.hyundai.steady_hand import SteadyHand
 from opendbc.car.hyundai.steer_watch import SteerWatch
+from opendbc.car.hyundai.track_return import AHEAD, HOLD_FRAMES, JERK, SPEED, TrackReturn
 from opendbc.car.hyundai.values import HyundaiFlags, HyundaiSafetyFlags, Buttons, CarControllerParams, CAR
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.vehicle_model import VehicleModel
@@ -123,6 +124,7 @@ class CarController(CarControllerBase):
       self.soft_start = False  # the next start is the one after a hard hand or an MDPS fault (CarControllerParams.SOFT_START_FRAMES)
       self.soft_frames = 0  # frames left of it with the gain at its least
       self.track_frames = 0  # steering frames in a row with the previous command more than TRACK_HOLD_ERROR from the wheel
+      self.track_return = TrackReturn()  # steering again once the hand that caused a tracking hold is light
       self.restart_newest = False  # which of the last two measured angles a restart begins at
       self.restarted = False  # since the last command the panda took
       self.echo = AngleEcho()  # which commands the panda took
@@ -441,10 +443,13 @@ class CarController(CarControllerBase):
     else:
       self.accel_last, self.accel_recovering = accel, False
 
+  def begin_start(self):
+    self.start_held, self.start_frames, self.start_agree_frames, self.start_window, self.start_slow = True, 0, 0, 0, False
+
   def update_start(self, allowed, request, measured):
     """One frame of the start check. allowed: everything else lets it steer this frame; any frame it does not ends the start."""
     if not allowed:
-      self.start_held, self.start_frames, self.start_agree_frames, self.start_window, self.start_slow = True, 0, 0, 0, False
+      self.begin_start()
       return
     self.start_frames += 1
     if self.start_frames >= self.params.START_HOLD_MAX_FRAMES:
@@ -478,7 +483,42 @@ class CarController(CarControllerBase):
     self.track_frames += 1
     if self.track_frames >= self.params.TRACK_HOLD_FRAMES:
       self.track_frames = 0
-      self.start_held, self.start_frames, self.start_agree_frames, self.start_window, self.start_slow = True, 0, 0, 0, False
+      self.begin_start()
+      self.track_return.held = self.track_return.agreed
+
+  def update_track_return(self, allowed, now_nanos, behind, v_ego, measured, in_reach):
+    """One frame of the early end of a tracking hold (track_return.py), between the tracking hold and the start check. allowed: it may steer this frame, the
+    MDPS has no fault and TrackReturn.may(). behind: the request less the wheel. in_reach: the panda would take a command at the wheel's own angle"""
+    back = self.track_return
+    if not allowed:
+      if back.active:
+        self.begin_start()
+      back.reset()
+    elif not back.active:
+      # not in the creep: a request that comes by the wheel there has the command still elsewhere
+      back.agree(abs(behind) < self.params.START_AGREE_EXIT and not self.start_slow, self.params.START_AGREE_FRAMES)
+    if self.start_held:
+      back.active = False
+      self.end_own_soft_start()
+      if back.held and self.start_frames >= HOLD_FRAMES and v_ego < SPEED and in_reach and back.light(behind):
+        # past the start's deadline, so that its window does not hold it again
+        self.start_held, self.start_frames = False, self.params.START_HOLD_MAX_FRAMES
+        back.begin(now_nanos)
+        back.soft, self.soft_start = not self.soft_start, True
+      return
+    back.held = False
+    if back.active:
+      back.come(now_nanos, behind, measured, packed_angle(self.apply_angle_last), self.soft_start)
+      if back.over(behind) or not in_reach:
+        self.begin_start()
+        back.reset()
+        self.end_own_soft_start()
+      elif back.finished():
+        back.active = False
+
+  def end_own_soft_start(self):
+    if self.track_return.soft:
+      self.track_return.soft = self.soft_start = False
 
   def create_angle_steering_msgs(self, CC, CS, now_nanos):
     # steer only while the panda allows it: openpilot engaged and, this frame, no brake (the panda exits on it) and the
@@ -490,12 +530,16 @@ class CarController(CarControllerBase):
     # A hard hand ends the request at once too (steer_yield.py), and CC.latActive follows.
     lat_active = CC.latActive and CC.enabled and cruise_on and not CS.out.brakePressed and not CS.out.standstill and \
                  not CS.out.steeringDisengage and not self.standstill_steer.armed
+    way_back = self.track_return.may(now_nanos, CS.drive_ts, CS.out.vEgoRaw, CS.out.gearShifter == structs.CarState.GearShifter.drive, CS.brake_exit)
+    if CS.brake_exit and self.track_return.active:  # pressed and let go since the last frame: the panda has exited
+      lat_active = False
     panda_limit = min(get_max_angle_vm(max(CS.out.vEgoRaw - 1, 1), self.VM, self.params), self.params.ANGLE_LIMITS.STEER_ANGLE_MAX)
     self.steer_watch.update(CS.lfa_alt_echoes, lat_active, abs(CS.out.steeringAngleDeg) > panda_limit, CS.out.steeringPressed,
                             CC.actuators.steeringAngleDeg - CS.out.steeringAngleDeg, CS.out.steeringTorque,
                             CC.enabled and CS.out.steerFaultTemporary, CC.enabled and not CS.out.standstill and not CS.mdps_steers)
     CS.steer_release.enabled = CC.enabled
-    self.soft_start = self.soft_start or CS.out.steeringDisengage or CS.out.steerFaultTemporary
+    if CS.out.steeringDisengage or CS.out.steerFaultTemporary:
+      self.soft_start, self.track_return.soft = True, False
     steady_hand = self.steady_hand.update(CS.out.steeringTorque)
     driver = steady_hand if self.steady_hand.enabled else CS.out.steeringPressed
     self.lfa_cancel.update(CS.lfa_alt_echoes, CC.enabled and (CS.out.standstill or abs(CS.out.vEgoRaw) <= STOPPED_SPEED))
@@ -503,6 +547,10 @@ class CarController(CarControllerBase):
     CS.lfa_alt_echoes = []
     # a wheel held against the command hands it back (CarControllerParams.TRACK_HOLD_*), then the start check below
     self.update_track(lat_active and not self.start_held and self.angle_gain > 0, CS.out.steeringAngleDeg)
+    behind = CC.actuators.steeringAngleDeg - CS.out.steeringAngleDeg
+    self.track_return.see(CS.mdps_pending, CS.out.steeringTorque)
+    self.update_track_return(lat_active and way_back and not (CS.out.steerFaultTemporary or CS.out.steerFaultPermanent), now_nanos, behind,
+                             CS.out.vEgoRaw, CS.out.steeringAngleDeg, abs(CS.out.steeringAngleDeg) <= panda_limit)
     # agree before steering: every start is held until openpilot's request agrees with the wheel (CarControllerParams.START_*)
     self.update_start(lat_active, CC.actuators.steeringAngleDeg, CS.out.steeringAngleDeg)
     # held: hand the wheel back when steering (the command to the measured angle, the gain down ANGLE_GAIN_STEP_DOWN a frame
@@ -518,6 +566,11 @@ class CarController(CarControllerBase):
     # the rate falls with speed below 15 km/h (CarControllerParams.ANGLE_RATE_*), and to START_SLOW_RATE on a capped start
     rate = self.params.START_SLOW_RATE if lat_active and self.start_slow else \
       float(np.interp(CS.out.vEgoRaw, self.params.ANGLE_RATE_BP, self.params.ANGLE_RATE_V))
+    if self.track_return.active:
+      target_angle = CS.out.steeringAngleDeg + float(np.clip(behind, -AHEAD, AHEAD))
+      if abs(self.apply_angle_last - CS.out.steeringAngleDeg) <= AHEAD:  # farther only when the wheel was pulled away: back to it at the usual rate
+        by_jerk = get_max_angle_delta_vm(max(CS.out.vEgoRaw, 1), self.VM, self.params) * JERK / self.params.ANGLE_LIMITS.MAX_LATERAL_JERK
+        rate = min(rate, by_jerk)
     # the speed the panda uses is the wheel speed mean (vEgoRaw), filtered down by 1 m/s: this stays inside its limits
 
     def limited(target, last):
@@ -564,8 +617,12 @@ class CarController(CarControllerBase):
       # while the panda refuses, the MDPS has not begun: the wait begins with the first one it takes
       self.soft_frames = self.params.SOFT_START_FRAMES if self.echo.refused else self.soft_frames - 1
       self.soft_start = self.soft_frames > 0
+      self.track_return.soft = self.track_return.soft and self.soft_start
     else:
       target = self.params.ANGLE_GAIN_MIN if driver else self.params.ANGLE_GAIN_MAX
+      if self.track_return.active:
+        most = int(self.params.ANGLE_GAIN_MAX * self.track_return.most_gain(abs(self.apply_angle_last - CS.out.steeringAngleDeg)))
+        target = min(target, max(most, self.params.ANGLE_GAIN_MIN), self.params.ANGLE_GAIN_MAX if self.track_return.rises else self.angle_gain)
       self.angle_gain = min(max(target, self.angle_gain - self.params.ANGLE_GAIN_STEP_DOWN),
                             self.angle_gain + self.params.ANGLE_GAIN_STEP_UP)
 
