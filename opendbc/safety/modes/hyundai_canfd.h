@@ -221,7 +221,7 @@ static void hyundai_canfd_camera_main_rx(const CANPacket_t *msg) {
 //   - MAIN on: openpilot asks with one exact frame (HYUNDAI_MAIN_REQUEST, held, never queued). Only with controls allowed, no
 //     pedal, the camera's MAIN known to be off and not on before in this engagement, HYUNDAI_PRESS_TRIES times at most.
 //   - MAIN off: controls gone for HYUNDAI_PRESS_QUIET_US and the camera's MAIN on, whoever turned it on. HYUNDAI_PRESS_TRIES
-//     times, then not again until the camera's MAIN is off or controls are back.
+//     times, then not again until the camera's MAIN is off or controls are back. No controls while one waits for its answer.
 //   - LFA off after it: the camera turns its LFA on with its MAIN and leaves it on without. Only if it was off before, and not
 //     once the driver has pressed LFA.
 // A button of the driver's ends a press on that frame and keeps the next away for HYUNDAI_PRESS_QUIET_US. So does a button frame
@@ -286,6 +286,11 @@ static bool hyundai_canfd_press_wanted(uint8_t press) {
              ((safety.hyundai_camera_lfa == 1U) || (safety.hyundai_camera_lfa == 2U)) && hyundai_canfd_camera_lfa_fresh();
   }
   return wanted;
+}
+
+// a MAIN off press the camera has not answered: SET / RES would engage on a MAIN that is about to go off, and end at once
+static bool hyundai_canfd_taking_main(void) {
+  return (safety.hyundai_press == HYUNDAI_PRESS_MAIN_OFF) && safety.acc_main_on;
 }
 
 static void hyundai_canfd_press_begin(uint8_t press) {
@@ -532,6 +537,9 @@ static void hyundai_canfd_rx_hook(const CANPacket_t *msg) {
     hyundai_common_cruise_buttons_check(cruise_button, main_button);
     if (safety_setup.hyundai_canfd_standstill_engage) {
       hyundai_canfd_standstill_buttons(cruise_button, main_button, hyundai_canfd_get_counter(msg));
+    }
+    if (hyundai_canfd_taking_main()) {
+      exit_controls();
     }
   }
 

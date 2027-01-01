@@ -423,6 +423,30 @@ class TestHdaMain(unittest.TestCase):
         self.assertTrue(c.on, wait)
       self.assertLessEqual(len(c.cam.main_presses), 2)
 
+  def test_no_controls_while_a_take_back_press_is_out(self):
+    """SET let go while the camera has the press and has not answered would engage and end at once. Once its MAIN is off, or the
+    three tries are over, SET engages"""
+    for deaf in (0, 9):
+      c = with_main(main_delay=10)
+      c.brake = 1
+      c.step(4)
+      c.brake = 0
+      c.cam.deaf = deaf
+      c.pressing()
+      c.step(3)
+      c.button = Buttons.SET
+      c.step(2)
+      self.assertEqual(1, c.cam.main)
+      c.button = 0
+      while c.state("hyundai_press") == MAIN_OFF and c.cam.main:
+        c.step(1)
+        self.assertFalse(c.on)
+      c.step(150 if deaf else 4)
+      self.assertEqual(int(deaf > 0), c.cam.main)
+      c.press(Buttons.SET)
+      for _ in range(60):
+        self.assertTrue(c.step(1).on)
+
   def test_unknown_camera_state_is_no_press(self):
     c = with_main()
     c.off.add("scc")

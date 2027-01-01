@@ -5,6 +5,7 @@ import unittest
 
 from opendbc.car.can_definitions import CanData
 from opendbc.car.hyundai.hda_main import ADDRESS, BETWEEN_FRAMES, ENGAGED_FRAMES, REQUEST, STUCK_FRAMES
+from opendbc.car.hyundai.standstill_engage import StandstillEngage
 from opendbc.car.hyundai.tests.test_standstill_engage import CANCEL, RES, SET, StopLoop
 from opendbc.car.structs import CarParams
 from opendbc.safety import ALTERNATIVE_EXPERIENCE
@@ -27,6 +28,7 @@ class HdaLoop(StopLoop):
     super().__init__()
     self.hda = self.CI.CC.hda_main
     self.hda.enabled, self.hda.road = main, road
+    self.engage_state.ask_with_main = main
     self.lib.safety_alternative_experience(OPT_INS if main else OPT_INS & ~ALTERNATIVE_EXPERIENCE.HYUNDAI_CANFD_HDA_MAIN)
     assert self.lib.set_safety_hooks(CarParams.SafetyModel.hyundaiCanfd, self.CP.safetyConfigs[-1].safetyParam) == 0
     self.lib.init_tests()
@@ -124,6 +126,64 @@ class TestHdaMain(unittest.TestCase):
       count = len(loop.cam.main_presses)
       loop.run(500)
       self.assertEqual(count, len(loop.cam.main_presses), name)
+
+  def test_set_at_any_moment_of_the_take_back(self):
+    """A short SET while the camera has the press that turns its MAIN off: openpilot stays off, or comes on and stays"""
+    counts = {True: 0, False: 0}
+    for held, wait in itertools.product((2, 4), range(18, 34)):
+      loop = self.with_main(main_delay=8)
+      loop.brake(True)
+      loop.run(6)
+      loop.brake(False)
+      loop.run(wait)
+      loop.buttons(SET)
+      loop.run(held)
+      loop.buttons()
+      states = [(loop.run(1).on, loop.panda) for _ in range(60)]
+      for side in zip(*states, strict=True):
+        self.assertEqual(sorted(side), list(side), (held, wait))  # never on and then off
+      self.assertEqual(*states[-1])
+      counts[loop.on] += 1
+    self.assertTrue(all(counts.values()), counts)
+
+  def test_set_with_main_on_waits_for_the_panda(self):
+    loop = self.with_main()
+    speed_changes = 0
+    for _ in range(3):  # with openpilot on it is not held back
+      loop.buttons(SET)
+      loop.run(6)
+      loop.buttons()
+      for _ in range(3):
+        speed_changes += sum(not b.pressed for b in loop.run(1).cs.buttonEvents)
+    self.assertEqual((3, True), (speed_changes, loop.on))
+    loop.cam.deaf = 100
+    loop.brake(True)
+    loop.run(10)
+    loop.brake(False)
+    loop.run(300)  # the three presses are over
+    self.assertEqual(1, loop.cam.main)
+    loop.buttons(SET)
+    loop.run(6)
+    loop.buttons()
+    waited = next(i for i in range(50) if loop.run(1).on)
+    self.assertLessEqual(waited, loop.ANSWER)
+    self.assertTrue(loop.run(100).on and loop.panda)
+
+  def test_what_the_panda_says_to_a_set_with_main_on(self):
+    """The panda's word counts only if the camera's MAIN is as it was at the release. Without ask_with_main nobody is asked"""
+    def answer(ask, allowed, main_after):
+      rule = StandstillEngage(True)
+      rule.ask_with_main = ask
+      for i, button in enumerate((0, SET, 0)):
+        rule.update(True, [False], [False], [button], [0], i + 1)
+      waited = bool(rule._waiting)
+      rule.panda_state(allowed, 10)
+      rule.update(main_after, [False], [False], [0], [0], 11)
+      return waited, rule.active, rule.refused
+    self.assertEqual((True, False, False), answer(True, True, True))  # cruise is available by the camera's MAIN
+    self.assertEqual((True, False, True), answer(True, False, True))
+    self.assertEqual((True, False, True), answer(True, True, False))
+    self.assertEqual((False, False, False), answer(False, True, True))
 
   def test_the_next_engagement_has_its_own(self):
     loop = self.with_main()

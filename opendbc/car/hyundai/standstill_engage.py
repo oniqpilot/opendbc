@@ -9,6 +9,8 @@ again. Following the panda from the frames alone is not enough: it also exits wh
 still counts: the brake, CANCEL or MAIN with the release or after it refuses the press, and so does an open door, an open belt or
 another gear seen meanwhile (selfdrived refuses one that is still there, and says which).
 
+With ask_with_main a release with the camera's MAIN on asks the panda as well: it may be turning that MAIN off just then (hda_main.py).
+
 While engaged the same reports tell whether the panda is still on (panda_off); pandad publishes the frames it has read before it
 asks for that state, so an exit that is in the frames, such as the brake's, is always seen there first.
 """
@@ -26,12 +28,14 @@ STANDSTILL_KPH = 12 * 0.03125  # as in carState and the panda
 class StandstillEngage:
   def __init__(self, enabled: bool = False):
     self.enabled = enabled
+    self.ask_with_main = False
     self.active = False   # cruise is available on the driver's press, not the camera's MAIN
     self.started = False  # active began on this update
     self.refused = False  # the panda said no on this update
     self._waiting = 0     # updates since a release whose answer is not here yet, 0: none
     self._release = None  # its button event
     self._release_ns = 0
+    self._release_main = False  # the camera's MAIN then
     self._blocked = False  # a door, the belt or the gear was in the way since the release
     self._newest = Buttons.NONE  # the button carState last saw
     self._ns = 0  # the newest CAN batch
@@ -76,21 +80,22 @@ class StandstillEngage:
     if camera_main or exits:
       self.active = False  # the camera's MAIN is the gate again, or the panda has exited
 
+    with_main = camera_main and self._camera_main
     self._blocked = blocked or (self._blocked and self._waiting > 0)
     if self._waiting:
       if exits or any(b != Buttons.NONE for b in buttons) or self._waiting >= MAX_WAIT_FRAMES:
         self._answer(False, camera_main)
       elif self._panda_ns > self._release_ns:
-        self._answer(self._panda_allowed and (blocked or not self._blocked), camera_main)
+        self._answer(self._panda_allowed and (blocked or not self._blocked) and (camera_main or not self._release_main), camera_main)
       else:
         self._waiting += 1
     # with openpilot on, a release changes the set speed; with the camera's MAIN on before and after it, it engages by itself
     elif len(buttons) and buttons[-1] == Buttons.NONE and self._newest in ENGAGE_BUTTONS and \
-         not (self.active and self._engaged) and not (camera_main and self._camera_main):
+         not (self._engaged and (self.active or with_main)) and (self.ask_with_main or not with_main):
       if exits:  # before or after the release, whatever the panda reports: this press does not engage
         self.refused = True
       else:
-        self._waiting, self._release_ns = 1, now_ns
+        self._waiting, self._release_ns, self._release_main = 1, now_ns, camera_main
 
     if len(buttons):
       self._newest = buttons[-1]
