@@ -74,6 +74,8 @@ class CarState(CarStateBase):
     self.camera_lfa_alt_dat = b""
     self.mdps_ts = 0
     self.mdps_pending = False
+    # drive_ts: rx time of the oldest of the newest wheel speed, gear and MDPS frames, ns; 0 until all three came (track_return.py)
+    self.drive_ts = 0
     # what the panda did with openpilot's own LFA_ALT commands: (counter, refused), not yet taken by the controller
     self.lfa_alt_echoes: list[tuple[int, bool]] = []
     # angle control: the camera's latest CCNC_0x161, for openpilot's display copy to the cluster, and
@@ -316,6 +318,7 @@ class CarState(CarStateBase):
       if mdps_ts != self.mdps_ts:
         self.mdps_pending = True  # a camera-only update leaves the cached frame, and the pending flag, as they are
       self.mdps_ts = mdps_ts
+      self.drive_ts = min(mdps_ts, cp.ts_nanos["WHEEL_SPEEDS"]["WHL_SpdFLVal"], cp.ts_nanos[self.gear_msg_canfd]["GEAR"])
 
       for bus, refused in ((Bus.loopback, False), (Bus.alt, True)):
         self.lfa_alt_echoes += [(int(counter), refused) for counter in can_parsers[bus].vl_all["LFA_ALT"]["COUNTER"]]

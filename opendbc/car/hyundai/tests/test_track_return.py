@@ -1,5 +1,6 @@
 """A tracking hold that ends early once the driver's hand is light (track_return.py), in the closed loop of test_angle_echo.py: the real car port and panda
 safety."""
+import contextlib
 import math
 import random
 import unittest
@@ -8,40 +9,57 @@ from unittest import mock
 
 import numpy as np
 
+from opendbc.car import structs
+from opendbc.car.can_definitions import CanData
 from opendbc.car.hyundai import carcontroller
 from opendbc.car.hyundai.carcontroller import CarController, get_safety_CP
 from opendbc.car.hyundai.tests.test_angle_echo import LossyLoop
-from opendbc.car.hyundai.tests.test_hyundai_ioniq9_controller import KPH, MDPS, Bench
+from opendbc.car.hyundai.tests.test_hyundai_ioniq9_controller import E, KPH, MDPS, Bench
 from opendbc.car.hyundai.track_return import TrackReturn
 from opendbc.car.hyundai.values import DBC, CarControllerParams as P
 from opendbc.car.lateral import get_max_angle_delta_vm, get_max_angle_vm
 from opendbc.car.vehicle_model import VehicleModel
 
 # the accepted rule, written out rather than read from track_return.py, so a changed constant fails here
-LIGHT, LEAN, AGAIN, AHEAD, JERK, HAND_FRAMES, HOLD_FRAMES, SPEED_KPH = 150, 75, 150, 20., .5, 30, 20, 15
+LIGHT, LEAN, AGAIN, AHEAD, JERK, HAND_FRAMES, HOLD_FRAMES, SPEED_KPH = 150, 75, 150, 20., .5, 30, 20, 15 - 1 / 128
 FIRM = 200.  # leans against the request, under the threshold of steeringPressed
 OFF = 45.  # deg the wheel is held from the request
 STILL = 75  # frames without the wheel coming 1 deg closer
 
-CLOCK, WALL_KPH = 400, 20  # a way back lasts no longer, and is none from that speed on
+CLOCK, WALL_KPH = 300, 19  # frames of 10 ms a way back lasts at most; none from that speed on
+FRESH_NS, CLOCK_NS = 50_000_000, 3_000_000_000
+SPEEDS, GEAR = 0xA0, 0x35
 
 
 class RandomDrive:
   """Anything that can come to a way back, at random from the seed: the request jumps and changes sides, the car speeds up and slows down, the wheel follows,
-  drags, stands, creeps to and fro or is turned away, the hand leans, torque samples get lost. In the closed loop with the panda. run() gives the first thing
-  that may never be"""
+  drags, stands, creeps to and fro or is turned away, the hand leans, frames get lost, the controller runs late, the gear goes to neutral,
+  the brake is pressed and let go between two frames. In the closed loop with the panda. run() gives the first thing that may never be. It goes by what the
+  bench put on the bus and when, and by what was sent, not by what the port makes of it"""
 
   def __init__(self, seed):
     self.rng = rng = random.Random(seed)
     self.loop = LossyLoop(rng.uniform(4, 14), seed)
     self.often = [rng.choice((.004, .01, .03)) for _ in range(4)]  # the speed, the request, the wheel and the hand: some stay as they are for long
     self.kph, self.accel, self.request, self.mode = self.loop.cs.vEgoRaw / KPH, 0., 0., 'follow'
-    self.lossy = rng.choice((.001, .003, .01))
+    self.lossy = rng.choice((.0003, .001, .005))
     self.past_limit = False
     self.walls = set()  # the ones a way back came to
-    self.returns, self.frames, self.near, self.agreed, self.left_out = 0, 0, 0, True, 0  # the loop comes here steering on its request
-    frames = self.loop.bench.frames
-    self.loop.bench.frames = lambda: [f for f in frames() if f.address != MDPS or not self.left_out]
+    self.returns, self.near, self.agreed, self.begun, self.handing = 0, 0, True, None, False  # the loop comes here steering on its request
+    self.left_out = {MDPS: 0, SPEEDS: 0, GEAR: 0}
+    self.at = dict.fromkeys(self.left_out, self.loop.bench.t)  # when the last of each was on the bus
+    self.late, self.neutral, self.brake, self.bus_kph = rng.choice((0., 0., .01, .3)), 0, False, self.kph
+    self.gear = next(code for code, name in self.loop.CI.CS.shifter_values.items() if name == 'N')
+    self.rx, self.frames, self.loop.rx, self.loop.bench.frames = self.loop.rx, self.loop.bench.frames, self.receive, self.bus
+
+  def receive(self):
+    self.rx(dt=1_000_000 * (self.rng.choice((11, 12, 15, 25)) if self.rng.random() < self.late else 10))
+
+  def bus(self):
+    bench, sent = self.loop.bench, [f for f in self.frames() if not self.left_out.get(f.address)]
+    self.at |= {f.address: bench.t for f in sent if f.address in self.at}
+    self.bus_kph = self.kph if not self.left_out[SPEEDS] else self.bus_kph
+    return ([CanData(*bench.pt.make_can_msg('TCS', E, bench.values['TCS'] | {'DriverBraking': 1}))] if self.brake else []) + sent
 
   def change(self):
     """what the next moments are like"""
@@ -56,7 +74,12 @@ class RandomDrive:
       self.pace = rng.uniform(.01, .15)
     if rng.random() < self.often[3]:
       loop.torque = rng.choice((0., 0., 0., rng.uniform(-70, 70), rng.uniform(-145, 145), rng.uniform(-240, 240)))
-    self.left_out = max(self.left_out - 1, 0) or (rng.choice((1, 1, 2, 6)) if rng.random() < self.lossy else 0)
+    rare = .0005 if loop.CI.CC.track_return.active else .0001
+    for address, left in self.left_out.items():
+      self.left_out[address] = max(left - 1, 0) or (rng.choice((1, 1, 2, 5, 6)) if rng.random() < self.lossy else 0)
+    self.neutral = max(self.neutral - 1, 0) or (rng.choice((1, 20)) if rng.random() < rare else 0)
+    loop.bench.values.setdefault(loop.CI.CS.gear_msg_canfd, {})['GEAR'] = self.gear if self.neutral else 5
+    self.brake = rng.random() < rare
     self.kph = min(max(self.kph + self.accel * .036, 3.), 32.)
     loop.set_speed(self.kph * KPH)
     step = {'drag': math.copysign(min(self.pace, abs(loop.cmd - loop.wheel)), loop.cmd - loop.wheel), 'creep': self.pace * (1 if loop.now // 25 % 2 else -1),
@@ -66,10 +89,10 @@ class RandomDrive:
   def stretch(self):
     """a way back has begun: some go on in what makes them long or fast, or chance alone hardly ever gets to the walls"""
     rng, side = self.rng, math.copysign(1, self.request - self.loop.wheel)
-    if rng.random() < .6:
-      self.request = min(max(self.loop.wheel + side * rng.uniform(25, 210), -230.), 230.)
-      self.mode, self.pace, self.loop.torque = 'drag', rng.uniform(.014, .2), rng.uniform(-70, 70)
-      self.often[1:] = [rng.choice((.0005, .007))] * 3
+    if rng.random() < .7:
+      self.request = min(max(self.loop.wheel + side * rng.uniform(40, 210), -230.), 230.)
+      self.mode, self.pace, self.loop.torque = 'drag', rng.uniform(.014, .15), rng.uniform(-70, 70)
+      self.often[1:] = [rng.choice((.0003, .002))] * 3
     if rng.random() < .3:
       self.accel = rng.uniform(1., 3.5)
 
@@ -77,29 +100,44 @@ class RandomDrive:
     loop, CC = self.loop, self.loop.CI.CC
     back, last = CC.track_return, None
     for i in range(n):
+      if self.brake:
+        return None  # the panda has exited, and openpilot goes off
       self.change()
       was, slow = back.active, CC.start_slow
       cmd, level, verdict, wheel, *_ = loop.frame(round(self.request, 1))
-      v, gain = loop.cs.vEgoRaw, CC.angle_gain
+      v, gain, now = loop.cs.vEgoRaw, CC.angle_gain, loop.bench.t
+      if back.active and not was:
+        self.begun = now
+      reasons = {'stale': now - min(self.at.values()) > FRESH_NS, 'speed': self.bus_kph >= WALL_KPH, 'gear': self.neutral > 0 and not self.left_out[GEAR],
+                 'brake': self.brake, 'clock': self.begun is not None and now - self.begun >= CLOCK_NS}
+      if back.active and any(reasons.values()):
+        return i, f'goes on: {[name for name, there in reasons.items() if there]}'
+      if back.active and self.kph >= 20:
+        return i, 'the car itself is at 20 km/h'
+      if was and not back.active:
+        self.walls |= {name for name, there in reasons.items() if there}
+        self.handing = any(reasons.values())
+        self.begun = None
+        if self.brake and (level, gain) != (1, 0):
+          return i, 'steers after a brake'
+      if self.handing and level == 2 and last and not (gain < last[2] or gain == last[2] == P.ANGLE_GAIN_MIN and CC.start_held):
+        return i, 'not handed back'
+      self.handing = self.handing and level == 2
       if verdict != 1:
-        if not (back.active or was) and last and last[1] == 1 and CC.start_slow and abs(wheel) > get_max_angle_vm(v, CC.VM, CC.params):
+        if self.brake and not was:
+          return None  # ordinary steering goes on for a moment after a brake like that, as ever, and the panda takes none of it
+        limit = get_max_angle_vm(v, CC.VM, CC.params)
+        if not (back.active or was or self.handing) and last and (last[1] == 1 and CC.start_slow and abs(wheel) > limit or abs(abs(cmd) - limit) < .2):
+          # ordinary steering at the angle limit of the speed: an ordinary hold ends with the wheel past it, or the speed comes late and the limit jumps
           self.past_limit = True
-          return None  # the first frame after an ordinary hold, the wheel past the limit of this speed: no way back has a part in that
+          return None
         return i, 'refused by the panda'
       if back.active and not was:
-        self.returns, self.frames = self.returns + 1, 0
+        self.returns += 1
         if not self.agreed:
           return i, 'began without an agreement since the last'
         self.agreed = False
         self.stretch()
-      if back.active:
-        self.frames += 1
-        if self.frames > CLOCK:
-          return i, 'longer than the clock'
-        if v >= WALL_KPH * KPH:
-          return i, 'over the speed'
-      elif was:
-        self.walls |= {name for name, there in (('clock', self.frames >= CLOCK - 1), ('speed', v >= WALL_KPH * KPH)) if there}
       self.near = self.near + 1 if abs(self.request - loop.cs.steeringAngleDeg) < P.START_AGREE_EXIT and not (back.active or was or slow) else 0
       self.agreed = self.agreed or self.near >= P.START_AGREE_FRAMES
       if last and last[1] == level == 2:
@@ -125,8 +163,11 @@ class Return:
     Return.CP = Return.CP or Bench().CP
     self.CC = CarController(DBC[self.CP.carFingerprint], self.CP)
     out = SimpleNamespace(cruiseState=SimpleNamespace(enabled=True), steerFaultTemporary=False, steerFaultPermanent=False, steeringDisengage=False,
-                          brakePressed=False, standstill=False, vEgoRaw=kph * KPH, vEgo=kph * KPH, steeringTorque=0., steeringPressed=False)
-    self.CS = SimpleNamespace(out=out, lfa_alt_echoes=[], mdps_dat=b'', camera_lfa_alt_dat=b'', mdps_steers=True, steer_release=SimpleNamespace(enabled=False))
+                          brakePressed=False, standstill=False, vEgoRaw=kph * KPH, vEgo=kph * KPH, steeringTorque=0., steeringPressed=False,
+                          gearShifter=structs.CarState.GearShifter.drive)
+    self.CS = SimpleNamespace(out=out, lfa_alt_echoes=[], mdps_dat=b'', camera_lfa_alt_dat=b'', mdps_steers=True, steer_release=SimpleNamespace(enabled=False),
+                              brake_exit=False, drive_ts=0)
+    self.now = 0
     self.ctl = SimpleNamespace(actuators=SimpleNamespace(steeringAngleDeg=request), latActive=True, enabled=True)
     self.wheel, self.request = wheel, wheel + math.copysign(40, request - wheel)  # too far to begin by agreeing
     self.back = self.CC.track_return
@@ -142,7 +183,8 @@ class Return:
   def frame(self):
     self.CS.out.steeringAngleDeg, self.CS.mdps_pending = round(self.wheel, 1), True
     self.ctl.actuators.steeringAngleDeg = self.request
-    msg = self.CC.create_angle_steering_msgs(self.ctl, self.CS, 0)[0]
+    self.now = self.CS.drive_ts = self.now + 10_000_000
+    msg = self.CC.create_angle_steering_msgs(self.ctl, self.CS, self.now)[0]
     self.CS.lfa_alt_echoes = [(msg[1][2], False)]
     return self.CC.lat_active_sent
 
@@ -253,8 +295,8 @@ class TestTrackReturn(unittest.TestCase):
     self.assertGreaterEqual(held, 5)
     self.assertLess(held, HOLD_FRAMES)
 
-  def test_from_15_kph_on_it_is_as_it_was(self):
-    for kph in (SPEED_KPH + .2, 20, 50):
+  def test_near_15_kph_and_on_it_is_as_it_was(self):
+    for kph in (SPEED_KPH, 20, 50):
       loop = self.held(kph, off=35.)
       loop.torque = 0.
       log = self.run_frames(loop, P.START_HOLD_MAX_FRAMES + 20)
@@ -263,18 +305,19 @@ class TestTrackReturn(unittest.TestCase):
       self.assertAlmostEqual(abs(log[first + 10][0] - log[first][0]), 10 * P.START_SLOW_RATE, delta=.15)
 
   def test_slowing_below_15_kph_while_held(self):
-    loop = self.held(20, off=35.)
-    loop.torque = 0.
-    self.assertEqual({x[1] for x in self.run_frames(loop, 60)}, {1})
-    loop.set_speed(14 * KPH)
-    self.assertIn(2, {x[1] for x in self.run_frames(loop, 60)})
+    for kph, early in ((18, True), (20, False)):  # at 19 and more the agreement is gone
+      loop = self.held(kph, off=35.)
+      loop.torque = 0.
+      self.assertEqual({x[1] for x in self.run_frames(loop, 60)}, {1})
+      loop.set_speed(14 * KPH)
+      self.assertEqual(2 in {x[1] for x in self.run_frames(loop, 60)}, early)
 
   def test_passing_15_kph_on_the_way_back(self):
     loop = self.held(14)
     loop.torque = 0.
     self.run_frames(loop, 40)
     self.assertTrue(loop.CI.CC.track_return.active)
-    loop.set_speed(19 * KPH)
+    loop.set_speed(18.9 * KPH)
     self.run_frames(loop, 20)  # the speed the port reads settles
     loop.driver_wheel = None
     log = self.run_frames(loop, 60)
@@ -293,7 +336,7 @@ class TestTrackReturn(unittest.TestCase):
     self.assertGreater(levels.index(2, 13), P.START_HOLD_MAX_FRAMES - 10)
     self.assertFalse(loop.CI.CC.track_return.active)
 
-  def test_it_is_over_at_20_kph(self):
+  def test_it_is_over_at_19_kph(self):
     # the wheel comes all the time, and it is the same
     for side in (1, -1):
       loop = self.light(14, side, frames=30)
@@ -306,7 +349,7 @@ class TestTrackReturn(unittest.TestCase):
       self.assertAlmostEqual(loop.cs.vEgoRaw / KPH, WALL_KPH, delta=.15)
       self.assert_ordinary_hold(loop)
 
-  def test_it_is_over_after_4_s(self):
+  def test_it_is_over_after_3_s(self):
     # the wheel comes just quickly enough not to be still, the request goes away with it: 1 deg every half second, without an end
     for side in (1, -1):
       loop = self.light(8, side)
@@ -322,14 +365,204 @@ class TestTrackReturn(unittest.TestCase):
       self.request = loop.wheel + 50 * side
       self.assert_ordinary_hold(loop)
 
+  def back_at(self, kph, side=1, **kw):
+    """on the way back for .3 s, the wheel held"""
+    loop = self.light(kph, side, frames=30)
+    self.assertTrue(loop.CI.CC.track_return.active)
+    for name, value in kw.items():
+      setattr(loop, name, value)
+    return loop
+
+  def assert_over(self, loop, last):
+    """not under way, and the frame sent has a smaller gain than the one before, or none"""
+    CC = loop.CI.CC
+    self.assertFalse(CC.track_return.active)
+    self.assertTrue(CC.start_held)
+    self.assertLess(CC.angle_gain, last)
+    self.assertEqual(loop.log[-1][2], 1)  # the panda took it
+
+  def test_the_speeds_next_to_the_walls(self):
+    # the wheel speeds come in steps of 1/32 km/h, their mean in 1/128; the port has it in m/s as Float32
+    for kph, begins in ((14.875, True), (14.90625, False), (15., False), (15.03125, False)):
+      with self.subTest('begins', kph=kph):
+        self.assertEqual(self.light(kph, frames=80).CI.CC.track_return.active, begins)
+    for kph, goes_on in ((18.96875, True), (19., False), (19.03125, False), (19.96875, False), (20., False), (20.03125, False)):
+      with self.subTest('goes on', kph=kph):
+        loop = self.back_at(14)
+        loop.set_speed(kph * KPH)
+        last = loop.CI.CC.angle_gain
+        self.request = loop.driver_wheel + 60
+        self.run_frames(loop, 1, come=.05)
+        self.assertAlmostEqual(loop.cs.vEgoRaw / KPH, kph, delta=1e-5)
+        self.assertEqual(loop.CI.CC.track_return.active, goes_on)
+        if not goes_on:
+          self.assert_over(loop, last)
+    wheels = 'FL', 'FR', 'RL', 'RR'
+    for low, goes_on in ((1, True), (0, False)):  # 18.9921875 and 19: the mean between two steps of one wheel
+      loop = self.back_at(14)
+      loop.set_speed(19 * KPH)
+      loop.bench.values['WHEEL_SPEEDS'] |= {f'WHL_Spd{w}Val': 18.96875 for w in wheels[:2 * low]}
+      self.run_frames(loop, 1)
+      self.assertEqual(loop.CI.CC.track_return.active, goes_on)
+
+  def without(self, loop, address):
+    frames = loop.bench.frames
+    loop.bench.frames = lambda: [f for f in frames() if f.address != address]
+
+  def test_it_goes_by_nothing_older_than_50_ms(self):
+    # the rest of the CAN is as ever, and so is canValid
+    for address in (SPEEDS, GEAR, MDPS):
+      with self.subTest('goes on', address=address):
+        loop = self.back_at(14)
+        self.without(loop, address)
+        for age in range(1, 6 if address != MDPS else 5):  # without 5 torques in a row it is over sooner
+          self.run_frames(loop, 1)
+          self.assertTrue(loop.CI.CC.track_return.active, age)
+        last = loop.CI.CC.angle_gain
+        self.run_frames(loop, 1)
+        self.assertTrue(loop.cs.canValid)
+        self.assert_over(loop, last)
+    for address in (SPEEDS, GEAR):
+      for frames in (5, 10, 14):
+        with self.subTest('begins', address=address, frames=frames):
+          loop = self.light(8, frames=frames)
+          self.assertFalse(loop.CI.CC.track_return.active)
+          self.without(loop, address)
+          begun = []
+          for _ in range(40):
+            self.run_frames(loop, 1)
+            begun.append(loop.CI.CC.track_return.active)
+          self.assertFalse(any(begun[5:]))
+
+  def test_3_s_are_3_s_when_the_controller_runs_late(self):
+    for dt in (10, 12, 25):
+      with self.subTest(dt=dt):
+        loop = self.light(8)
+        rx = loop.rx
+        loop.rx = lambda rx=rx, dt=dt: rx(dt=dt * 1_000_000)
+        back, began = loop.CI.CC.track_return, None
+        for _ in range(500):
+          self.request = loop.driver_wheel + 60.
+          last = loop.CI.CC.angle_gain
+          self.run_frames(loop, 1, come=.03 * dt / 10)
+          if back.active and began is None:
+            began = loop.bench.t
+          if began and not back.active:
+            break
+        self.assertTrue(CLOCK_NS <= loop.bench.t - began < CLOCK_NS + dt * 1_000_000)
+        self.assert_over(loop, last)
+
+  def test_no_arrival_is_heard_at_a_wall(self):
+    # the request is at the wheel in the very frame, or from a few before on
+    for wall in ('speed', 'clock', 'gear', 'stale'):
+      for before in (0, 1, 3):
+        with self.subTest(wall=wall, before=before):
+          loop = self.back_at(14)
+          back = loop.CI.CC.track_return
+          n = (back.deadline - loop.bench.t) // 10_000_000 if wall == 'clock' else 60
+          for i in range(1, n + 1):
+            left = n - i
+            if left == 0 and wall == 'speed':
+              loop.set_speed(19 * KPH)
+            if left == 0 and wall == 'gear':
+              loop.bench.values.setdefault(loop.CI.CS.gear_msg_canfd, {})['GEAR'] = 6
+            if left == 5 and wall == 'stale':
+              self.without(loop, SPEEDS)
+            last = loop.CI.CC.angle_gain
+            self.request = loop.driver_wheel + (4. if left <= before else 60.)
+            self.run_frames(loop, 1, come=.1)
+            self.assertEqual(back.active, left > 0)
+          self.assert_over(loop, last)
+          self.request = loop.driver_wheel + 60.
+          self.assertIn(1, [x[1] for x in self.run_frames(loop, 13)])
+
+  def test_a_request_that_only_passes_the_wheel_is_no_arrival(self):
+    for frames, there in ((1, False), (4, False), (5, True)):
+      loop = self.back_at(8)
+      for i in range(frames + 1):
+        self.request = loop.driver_wheel + (4. if i < frames else 60.)
+        self.run_frames(loop, 1)
+      self.assertEqual(loop.CI.CC.track_return.active, not there)
+
+  def test_only_in_d(self):
+    for gear in (0, 6, 7):
+      with self.subTest(gear=gear):
+        loop = self.back_at(8)
+        gears = loop.bench.values.setdefault(loop.CI.CS.gear_msg_canfd, {})
+        last, gears['GEAR'] = loop.CI.CC.angle_gain, gear
+        self.run_frames(loop, 1)
+        self.assert_over(loop, last)
+        gears['GEAR'] = 5
+        self.assert_ordinary_hold(loop)  # the agreement is gone with it
+        loop = self.light(8, frames=12)
+        self.assertFalse(loop.CI.CC.track_return.active)
+        loop.bench.values.setdefault(loop.CI.CS.gear_msg_canfd, {})['GEAR'] = gear
+        self.assertEqual({x[1] for x in self.run_frames(loop, 60)}, {1})
+
+  def test_a_brake_between_two_frames(self):
+    # the panda has exited on it: nothing may be sent at level 2, also if the pedal is up again. Under way and in the frames in which it would begin
+    for frames in (*range(10, 26), 40, 90):
+      with self.subTest(frames=frames):
+        loop = self.light(8, frames=frames)
+        bench, rest = loop.bench, loop.bench.frames
+        pressed = [CanData(*bench.pt.make_can_msg('TCS', E, bench.values['TCS'] | {'DriverBraking': 1}))]
+        bench.frames = lambda pressed=pressed, rest=rest: pressed + rest()
+        self.run_frames(loop, 1)
+        bench.frames = rest
+        self.assertFalse(loop.cs.brakePressed)
+        self.assertFalse(loop.lib.get_controls_allowed())
+        self.run_frames(loop, 3)
+        self.assertEqual([x[1:3] for x in loop.log[-4:]], [(1, 1)] * 4)
+        self.assertFalse(loop.CI.CC.track_return.active)
+
+  def pull(self, rate, hand, early, kph=8):
+    """gain times how far the command is from a wheel that a light hand lets come at `rate` deg/s, over 5 and over 10 s"""
+    loop = self.held(kph, off=60.)
+    loop.torque = hand
+    pulls = []
+    with contextlib.nullcontext() if early else mock.patch.object(TrackReturn, 'light', return_value=False):
+      for i in range(1000):
+        loop.driver_wheel = min(i * rate * .01, 60.)
+        cmd, level, gain, wheel = self.run_frames(loop, 1)[0]
+        pulls.append(gain / P.ANGLE_GAIN_MAX * abs(cmd - wheel) * .01 if level == 2 else 0.)
+    return sum(pulls[:500]), sum(pulls)
+
+  def test_a_hand_that_lets_the_wheel_come_slowly_is_pulled_at_no_harder(self):
+    """than by the ordinary hold and its creep"""
+    for rate in (0, 1.35, 1.5, 2, 3, 5, 6):
+      for hand in (0, -50):
+        with self.subTest(rate=rate, hand=hand):
+          for early, ever in zip(self.pull(rate, hand, True), self.pull(rate, hand, False), strict=True):
+            self.assertLess(early, ever * 1.1)
+
+  def test_the_gain_follows_the_wheel(self):
+    """a wheel that comes as fast as the gain lets it has all of it in no time, also one that answers as slowly as 1 in 10 did on the road"""
+    for answer in (1 / .06, 6., 3.):  # deg/s for each deg of gain x off
+      d = Return(8, 0., 120.)
+      gains = []
+      for _ in range(120):
+        self.assertTrue(d.frame())
+        gains.append(d.CC.angle_gain)
+        d.wheel += (d.CC.apply_angle_last - d.wheel) * d.CC.angle_gain / P.ANGLE_GAIN_MAX * answer * .01
+      self.assertEqual(max(gains), P.ANGLE_GAIN_MAX)
+      self.assertEqual(gains, sorted(gains))
+    d = Return(8, 0., 120.)  # it comes at 8 deg/s whatever the gain: as much gain as that accounts for, and the least again when it stands
+    for _ in range(100):
+      d.frame()
+      d.wheel += .08
+    self.assertAlmostEqual(d.CC.angle_gain / P.ANGLE_GAIN_MAX * AHEAD, 8 * .5, delta=.7)
+    for _ in range(12):
+      d.frame()
+    self.assertEqual(d.CC.angle_gain, P.ANGLE_GAIN_MIN)
+
   def test_a_command_that_only_passes_the_wheel_is_no_arrival(self):
     back = TrackReturn()
     for falls, there in ((0., True), (.1, False), (-.1, False)):
-      back.begin()
+      back.begin(0)
       for i in range(21):
-        self.assertFalse(back.finished(60., 52.))
-        back.come(60., 52., 55. - (falls if i == 20 else 0.), False)
-      self.assertEqual(back.finished(60., 52.), there)
+        self.assertFalse(back.finished(52.))
+        back.come(i, 60., 52., 55. - (falls if i == 20 else 0.), False)
+      self.assertEqual(back.finished(52.), there)
 
   def test_which_way_the_light_hand_leans(self):
     for side in (1, -1):
@@ -452,9 +685,12 @@ class TestTrackReturn(unittest.TestCase):
 
   def test_a_gap_begins_the_look_at_the_hand_anew(self):
     loop = self.light(frames=15)
-    self.drop_mdps(loop, lambda i: i < 8)
+    self.drop_mdps(loop, lambda i: i < 5)
     levels = [x[1] for x in self.run_frames(loop, 60)]
-    self.assertAlmostEqual(levels.index(2), 8 + HAND_FRAMES, delta=1)
+    self.assertAlmostEqual(levels.index(2), 5 + HAND_FRAMES, delta=1)
+    loop = self.light(frames=15)
+    self.drop_mdps(loop, lambda i: i < 8)  # too long: the hold lasts as long as any
+    self.assertEqual({x[1] for x in self.run_frames(loop, 200)}, {1})
     # one that is late now and then is no gap
     loop = self.light()
     self.drop_mdps(loop, lambda i: i % 4 == 3)
@@ -581,8 +817,8 @@ class TestTrackReturn(unittest.TestCase):
         self.assertIsNone(drive.run(), f'seed {seed}')
         returns += drive.returns
         walls += drive.walls
-    self.assertGreater(returns, 30)
-    self.assertGreater(min(walls.count('clock'), walls.count('speed')), 1, 'it has to come to both walls to say anything of them')
+    self.assertGreater(returns, 25)
+    self.assertGreater(min(walls.count(w) for w in ('clock', 'speed')), 1, 'it has to come to the walls to say anything of them')
 
   def test_an_agreement_of_the_way_back_itself_is_none(self):
     # the wheel was near the request for long while it came back. It is there, and at once the request is far off again
@@ -628,7 +864,7 @@ class TestTrackReturn(unittest.TestCase):
 
   def cells(self):
     """speed, wheel and request, both sides"""
-    for kph in (5, 10, 14, 17, 19):
+    for kph in (5, 10, 14, 17, 18.9):
       for wheel in (-150, -90, -45, -20, -5, 5, 20, 45, 90, 150, 170, 173):
         for request in (-210, -120, -60, -25, 0, 25, 60, 120, 210):
           if abs(request - wheel) > 5:
@@ -644,7 +880,8 @@ class TestTrackReturn(unittest.TestCase):
         self.assertTrue(d.back.active)
         commands = []
         while d.back.active:
-          self.assertTrue(d.frame())
+          sent = d.frame()
+          self.assertTrue(sent or not d.back.active)
           commands.append(d.CC.apply_angle_last)
           self.assertLessEqual(len(commands), P.SOFT_START_FRAMES + STILL + 2)
         if d.CC.start_held:
@@ -659,7 +896,7 @@ class TestTrackReturn(unittest.TestCase):
     self.assertGreater(ends['there'], 0)
 
   def test_a_wheel_that_comes_slowly_keeps_its_steering(self):
-    """as slowly as 3 deg/s: until it is on the request or where the command can go, or for the 4 s"""
+    """as slowly as 3 deg/s: until it is on the request or where the command can go, or for the 3 s"""
     for kph, wheel, request in self.cells():
       end = max(min(request, P.ANGLE_LIMITS.STEER_ANGLE_MAX), -P.ANGLE_LIMITS.STEER_ANGLE_MAX)
       for rate in (3., 100.):
@@ -668,12 +905,13 @@ class TestTrackReturn(unittest.TestCase):
           self.assertTrue(d.back.active)
           still = frames = 0
           while d.back.active:
-            self.assertTrue(d.frame())
+            sent = d.frame()
+            self.assertTrue(sent or not d.back.active)
             d.follow(rate)
             still, frames = max(still, d.back.still_frames), frames + 1
           if d.CC.start_held:
             self.assertEqual(frames, CLOCK)  # one before this loop, and the one that hands it back
-            self.assertGreater(abs(end - wheel), min(rate, 60) * 3.2)
+            self.assertGreater(abs(d.wheel - wheel), 8.5 if rate == 3 else 150)  # it had come all the time
           else:
             self.assertLess(abs(d.wheel - end), 5.2)
           self.assertLess(still, STILL / 2)
@@ -687,7 +925,7 @@ class TestTrackReturn(unittest.TestCase):
     self.assertEqual({x[1] for x in self.run_frames(loop, 100)[15:]}, {1})
 
   def test_the_jerk_holds_at_every_speed_of_the_way_back(self):
-    for kph in (3, 8, 14, 17, 19.5):
+    for kph in (3, 8, 14, 17, 18.9):
       with self.subTest(kph=kph):
         d = Return(kph, 0., 150.)
         allowed = get_max_angle_delta_vm(kph * KPH, d.CC.VM, d.CC.params) * JERK / P.ANGLE_LIMITS.MAX_LATERAL_JERK
@@ -755,7 +993,7 @@ class TestTrackReturn(unittest.TestCase):
           self.assertTrue(back.active and loop.CI.CC.soft_start)
           if how == 'on the request':
             self.request = loop.wheel
-            self.run_frames(loop, 2)
+            self.run_frames(loop, 5)
             self.assertTrue(loop.CI.CC.soft_start and not back.active)
           if how in ('disengaged', 'on the request'):
             self.run_frames(loop, 3, steer=False)
