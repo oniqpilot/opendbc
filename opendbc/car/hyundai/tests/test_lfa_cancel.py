@@ -351,6 +351,20 @@ class TestHdaTexts(unittest.TestCase):
       self.loop.cluster_values = dict(QUIET)
       self.texts(10)
 
+  def test_hda_off_as_the_camera_sends_it(self):
+    """drive 56, all 6 times: the text, 0.2 s later for 1 to 2 s the prompt about the grasp beside it, then the text alone. The prompt stays"""
+    for extra, frames in (({}, 20), ({"ALERTS_5": 1}, 150), ({}, 150)):
+      self.loop.cluster_values = QUIET | self.HDA_OFF | extra
+      start = len(self.loop.cluster)
+      self.assertEqual({(0, 0)}, set(self.texts(frames)))
+      self.assertEqual(extra.get("ALERTS_5", 0), cluster_prompts(self.loop.cluster[-1][1])["alerts_5"])
+      self.assertGreater(len(self.loop.cluster), start)
+
+  def test_hda_off_beside_the_grasp_prompt_and_a_double_chime(self):
+    self.loop.cluster_values = QUIET | self.HDA_OFF | {"ALERTS_5": 1, "SOUNDS_4": 2}
+    self.assertEqual({(4, 6)}, set(self.texts(50)))
+    self.assertEqual([], self.loop.refused)
+
   def test_each_has_its_own_opt_in(self):
     for host in ((), (4,), (6,)):
       self.setUp(host, host)

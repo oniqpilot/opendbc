@@ -120,6 +120,7 @@ CLUSTER_LKA_ICON = (30, 3)
 CLUSTER_LKA_GRAY = 3  # green from the first frame of a lane departure's double chime, 0.1 - 0.2 s before the line turns orange
 CLUSTER_LANELINES = ((80, 4), (90, 4))  # LANELINE_LEFT, LANELINE_RIGHT
 CLUSTER_LANE_DEPARTURE = 4  # orange
+CLUSTER_NO_GRASP_PROMPT = 1  # ALERTS_5 DRIVERS_GRASP_NOT_DETECTED_DRIVING_SPEED_WILL_BE_LIMITED
 CLUSTER_SCC_REFUSED_PROMPT = 4  # ALERTS_5 SMART_CRUISE_CONTROL_CONDITIONS_NOT_MET
 CLUSTER_SCC_HOLD_PROMPT = 5  # ALERTS_5 USE_SWITCH_OR_PEDAL_TO_ACCELERATE
 
@@ -167,14 +168,17 @@ def lfa_cancelled(cluster_dat) -> bool:
 def lfa_cancel_alone(cluster_dat, cars_dat, scc_hold: bool, keep_double_chime: bool = False, text: int = CLUSTER_LFA_CANCEL) -> bool:
   """The camera cancelled its own LFA (ALERTS_2 3 with its beep) and says nothing else: no other alert, sound or collision icon in
   CCNC_0x161 (a SCC hold prompt that is hidden too does not count), no double chime that has to sound, no fault in the latest CCNC_0x162.
-  The same for another text: CLUSTER_HDA_OFF with that beep, CLUSTER_PRESS_OK without any sound"""
+  The same for another text: CLUSTER_HDA_OFF with that beep, CLUSTER_PRESS_OK without any sound. CLUSTER_NO_GRASP_PROMPT comes 0.2 s
+  after CLUSTER_HDA_OFF each time: without a double chime it does not count beside it, and stays"""
   silent = text == CLUSTER_PRESS_OK
   return cluster_says(cluster_dat, text) and _field(cluster_dat, CLUSTER_SOUNDS_2) == (0 if silent else CLUSTER_LFA_CANCEL_BEEP) and \
     (_field(cluster_dat, CLUSTER_SOUNDS_4) == 0 or (not silent and not keep_double_chime and
      _field(cluster_dat, CLUSTER_SOUNDS_4) == CLUSTER_HANDS_OFF_CHIME and not double_chime_warns(cluster_dat))) and \
     not any(_field(cluster_dat, f) for f in (*CLUSTER_COLLISION_FIELDS, CLUSTER_ALERTS_1, CLUSTER_ALERTS_3, CLUSTER_ALERTS_4,
                                              CLUSTER_SOUNDS_1, CLUSTER_SOUNDS_3)) and \
-    (_field(cluster_dat, CLUSTER_ALERTS_5) == 0 or (scc_hold and _field(cluster_dat, CLUSTER_ALERTS_5) == CLUSTER_SCC_HOLD_PROMPT)) and \
+    (_field(cluster_dat, CLUSTER_ALERTS_5) == 0 or (scc_hold and _field(cluster_dat, CLUSTER_ALERTS_5) == CLUSTER_SCC_HOLD_PROMPT) or
+     (text == CLUSTER_HDA_OFF and _field(cluster_dat, CLUSTER_ALERTS_5) == CLUSTER_NO_GRASP_PROMPT and
+      _field(cluster_dat, CLUSTER_SOUNDS_4) == 0)) and \
     not cluster_cars_fault(cars_dat)
 
 

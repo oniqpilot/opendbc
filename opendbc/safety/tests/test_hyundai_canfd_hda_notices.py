@@ -15,6 +15,7 @@ HDA_OFF = ALTERNATIVE_EXPERIENCE.HYUNDAI_CANFD_HIDE_HDA_OFF
 PRESS_OK = ALTERNATIVE_EXPERIENCE.HYUNDAI_CANFD_HIDE_PRESS_OK
 BIG = ALTERNATIVE_EXPERIENCE.HYUNDAI_CANFD_BIG_LEAD
 ALERTS_2, ALERTS_5, SOUNDS_2, SOUNDS_4, LKA_ICON = (134, 5), (152, 5), (164, 4), (172, 3), (30, 3)
+NO_GRASP = 1  # ALERTS_5
 # everything that speaks beside a text: FCA, BCA, LCA icons and arrows, ALERTS_1, 3, 4, 5, SOUNDS_1, 3
 OTHERS = [(24, 3), (27, 3), (42, 3), (51, 3), (54, 3), (57, 3), (60, 3), (128, 6), (139, 5), (144, 8), ALERTS_5, (160, 4), (168, 4)]
 STEER = 50  # real MDPS frames
@@ -81,7 +82,8 @@ class TestNotices(unittest.TestCase):
     for text in (TEXT_4, TEXT_6):
       for field in OTHERS:
         for value in range(1, 1 << field[1]):
-          self.assertFalse(self.hidden({**text, field: value}), (text, field, value))
+          stays_beside = (text, field, value) == (TEXT_4, ALERTS_5, NO_GRASP)
+          self.assertEqual(self.hidden({**text, field: value}), stays_beside, (text, field, value))
       for s2 in range(16):
         self.assertEqual(self.hidden({**text, SOUNDS_2: s2}), s2 == text.get(SOUNDS_2, 0), s2)
       for s4 in range(8):
@@ -90,6 +92,21 @@ class TestNotices(unittest.TestCase):
       self.assertFalse(self.hidden({**text, SOUNDS_4: 2, LKA_ICON: 2}))
       # beside a hold prompt that goes too
       self.assertTrue(self.hidden({**text, ALERTS_5: 5}, cleared=(ALERTS_2, SOUNDS_2, SOUNDS_4, ALERTS_5)))
+
+  def test_hda_off_beside_the_grasp_prompt(self):
+    """the camera adds ALERTS_5 1 to its HDA off text: the text goes, that prompt stays, and so does a double chime beside it"""
+    self.start(HDA_OFF | PRESS_OK)
+    both = {**TEXT_4, ALERTS_5: NO_GRASP}
+    self.assertTrue(self.hidden(both))
+    self.assertFalse(self.hidden(both, cleared=(ALERTS_2, SOUNDS_2, SOUNDS_4, ALERTS_5)))
+    self.assertFalse(self.hidden({**both, SOUNDS_4: 2}))
+    self.steer(0)
+    self.assertFalse(self.hidden(both))
+    self.start(HDA_OFF | PRESS_OK)
+    for copy in (self.safety.safety_a, self.safety.safety_b):
+      copy.state.hyundai_lfa_cancel_fresh = STEER
+    self.assertTrue(self.hidden({**TEXT_4, ALERTS_2: 3}))
+    self.assertFalse(self.hidden({**both, ALERTS_2: 3}))  # the LFA cancel goes only alone, as before
 
   def test_whole_or_not_at_all(self):
     self.start(HDA_OFF | PRESS_OK)

@@ -725,7 +725,9 @@ static bool hyundai_canfd_spas_request_violation(const CANPacket_t *msg) {
 //     (openpilot does not steer at a stop, nor in the first 0.2 s after it). Wider than openpilot's own rule (25, 40 frames,
 //     0.3 m/s), so that a copy is not refused for it: the cluster would lose the frame;
 //   - ALERTS_2 4 (highway driving assist deactivated) in the same way, with the opt-in hyundai_canfd_hide_hda_off: only after an
-//     accepted steer request (hyundai_hda_off_fresh, 50 real MDPS frames), not at a stop, where openpilot does not steer;
+//     accepted steer request (hyundai_hda_off_fresh, 50 real MDPS frames), not at a stop, where openpilot does not steer.
+//     ALERTS_5 1 (no grasp, speed will be limited) comes 0.2 s after it each time and may stand beside it, without a
+//     double chime: that one stays;
 //   - ALERTS_2 6 (press OK to enable lane change assist), with the opt-in hyundai_canfd_hide_press_ok: only in a frame with no
 //     other alert, sound or collision icon. Nothing presses OK, so the camera's lane change stays off;
 //   - SOUNDS_2 3 with ALERTS_2 0: the camera takes its red prompt down and lets that prompt's chime sound on without a text (up to
@@ -771,6 +773,7 @@ static bool hyundai_canfd_spas_request_violation(const CANPacket_t *msg) {
 #define HYUNDAI_CLUSTER_LKA_GRAY 3U              // LKA_ICON
 #define HYUNDAI_CHIME_TAIL_FRAMES 600U           // camera frames (30 s) that chime may be silenced for after the text is gone
 #define HYUNDAI_CHIME_MAX_GAP_US 200000U         // between camera frames, for the run not to end
+#define HYUNDAI_CLUSTER_NO_GRASP_PROMPT 1U       // ALERTS_5 DRIVERS_GRASP_NOT_DETECTED_DRIVING_SPEED_WILL_BE_LIMITED
 #define HYUNDAI_CLUSTER_SCC_REFUSED_PROMPT 4U    // ALERTS_5 SMART_CRUISE_CONTROL_CONDITIONS_NOT_MET
 #define HYUNDAI_CLUSTER_SCC_HOLD_PROMPT 5U       // ALERTS_5 USE_SWITCH_OR_PEDAL_TO_ACCELERATE
 
@@ -934,8 +937,8 @@ static bool hyundai_canfd_cluster_prompts_violation(const uint8_t *dat, const ui
   const bool alerts_5_cleared = controls && safety_setup.hyundai_longitudinal && (alerts_5 == 0U);
   const bool scc_hold_hidden = alerts_5_cleared && (cam_alerts_5 == HYUNDAI_CLUSTER_SCC_HOLD_PROMPT);
   const bool scc_refused_hidden = alerts_5_cleared && (cam_alerts_5 == HYUNDAI_CLUSTER_SCC_REFUSED_PROMPT);
-  const bool red_chime_only = (alerts_1 == 0U) && (alerts_3 == 0U) && (alerts_4 == 0U) &&
-                             ((cam_alerts_5 == 0U) || scc_hold_hidden);
+  const bool other_alerts_clear = (alerts_1 == 0U) && (alerts_3 == 0U) && (alerts_4 == 0U);
+  const bool red_chime_only = other_alerts_clear && ((cam_alerts_5 == 0U) || scc_hold_hidden);
   const bool sounds_2_hidden = alerts_2_hidden && (cam_alerts_2 == HYUNDAI_CLUSTER_HANDS_OFF_RED) &&
                                red_chime_only && collision_clear && (cam_sounds_2 == HYUNDAI_CLUSTER_RED_CHIME) && (sounds_2 == 0U);
   // the same chime after its text: hyundai_chime_tail knows the frame, a hold prompt in it has to go too
@@ -944,10 +947,12 @@ static bool hyundai_canfd_cluster_prompts_violation(const uint8_t *dat, const ui
                                  (hand || safety_setup.hyundai_canfd_watched_chime) && (sounds_2 == 0U);
 
   // the camera's LFA cancel or HDA off: its text, beep and chime are all gone from the copy, and the frame says nothing else
-  const bool nothing_else = (sounds_1 == 0U) && (sounds_3 == 0U) && red_chime_only && collision_clear;
   const bool lfa_cancel = (cam_alerts_2 == HYUNDAI_CLUSTER_LFA_CANCEL) && (safety.hyundai_lfa_cancel_fresh > 0U);
   const bool hda_off = safety_setup.hyundai_canfd_hide_hda_off && (cam_alerts_2 == HYUNDAI_CLUSTER_HDA_OFF) &&
                        (safety.hyundai_hda_off_fresh > 0U);
+  const bool alerts_5_beside = (cam_alerts_5 == 0U) || scc_hold_hidden ||
+                               (hda_off && (cam_alerts_5 == HYUNDAI_CLUSTER_NO_GRASP_PROMPT) && (cam_sounds_4 == 0U));
+  const bool nothing_else = (sounds_1 == 0U) && (sounds_3 == 0U) && other_alerts_clear && alerts_5_beside && collision_clear;
   const bool lfa_cancel_hidden = controls && (lfa_cancel || hda_off) && nothing_else &&
                                  (cam_sounds_2 == HYUNDAI_CLUSTER_LFA_CANCEL_BEEP) && ((cam_sounds_4 == 0U) || pause_chime) &&
                                  (alerts_2 == 0U) && (sounds_2 == 0U) && (sounds_4 == 0U);
