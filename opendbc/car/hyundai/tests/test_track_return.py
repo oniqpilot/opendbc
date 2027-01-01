@@ -37,6 +37,7 @@ class RandomDrive:
     self.often = [rng.choice((.004, .01, .03)) for _ in range(4)]  # the speed, the request, the wheel and the hand: some stay as they are for long
     self.kph, self.accel, self.request, self.mode = self.loop.cs.vEgoRaw / KPH, 0., 0., 'follow'
     self.lossy = rng.choice((.001, .003, .01))
+    self.past_limit = False
     self.walls = set()  # the ones a way back came to
     self.returns, self.frames, self.near, self.agreed, self.left_out = 0, 0, 0, True, 0  # the loop comes here steering on its request
     frames = self.loop.bench.frames
@@ -81,8 +82,9 @@ class RandomDrive:
       cmd, level, verdict, wheel, *_ = loop.frame(round(self.request, 1))
       v, gain = loop.cs.vEgoRaw, CC.angle_gain
       if verdict != 1:
-        if not (back.active or was) and abs(wheel) > get_max_angle_vm(v, CC.VM, CC.params):
-          return None  # an ordinary hold ended with the wheel past the limit of this speed: no way back has a part in that
+        if not (back.active or was) and last and last[1] == 1 and CC.start_slow and abs(wheel) > get_max_angle_vm(v, CC.VM, CC.params):
+          self.past_limit = True
+          return None  # the first frame after an ordinary hold, the wheel past the limit of this speed: no way back has a part in that
         return i, 'refused by the panda'
       if back.active and not was:
         self.returns, self.frames = self.returns + 1, 0
