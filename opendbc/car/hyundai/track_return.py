@@ -102,6 +102,7 @@ class TrackReturn:
   def begin(self, now: int) -> None:
     self.reset()
     self.active, self.deadline, self.near_frames, self.left = True, now + CLOCK, 0, None
+    self.still_frames = 0
     self.sent.clear()
     self.came.clear()
 

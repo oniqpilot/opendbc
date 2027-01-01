@@ -507,6 +507,14 @@ class TestTrackReturn(unittest.TestCase):
         self.run_frames(loop, 1)
       self.assertEqual(loop.CI.CC.track_return.active, not there)
 
+  def test_a_request_that_passes_the_wheel_twice_is_no_arrival(self):
+    for side in (1, -1):
+      loop = self.back_at(8, side)
+      for off in (4., 4., 4., 60., 4., 4., 4., 60.):
+        self.request = loop.driver_wheel + side * off
+        self.run_frames(loop, 1)
+        self.assertTrue(loop.CI.CC.track_return.active)
+
   def test_only_in_d(self):
     for gear in (0, 6, 7):
       with self.subTest(gear=gear):
@@ -701,6 +709,37 @@ class TestTrackReturn(unittest.TestCase):
       loop = self.waiting(side)  # less is the shaking of the wheel
       loop.torque = side * (HELP - 10)
       self.assertGreater(self.run_frames(loop, 30, come=.3)[-1][2], P.ANGLE_GAIN_MIN + 40)
+
+  def test_a_hand_that_swings_as_it_turns_the_wheel_gives_no_gain(self):
+    # now and then the newest torque alone says nothing of it, the mean does
+    for side in (1, -1):
+      loop = self.waiting(side)
+      for i in range(HAND_FRAMES + 40):
+        loop.torque = side * (20. if i % 2 else 120.)
+        self.assert_least(loop, 1, come=0. if i < HAND_FRAMES else .3)
+
+  def test_a_still_wheel_of_the_last_way_back_ends_no_other(self):
+    for side in (1, -1):
+      for lost in (1, 2, 4):
+        with self.subTest(side=side, lost=lost):
+          loop = self.light(8, side)
+          back = loop.CI.CC.track_return
+          self.run_frames(loop, 30)
+          self.assertTrue(back.active)
+          self.run_frames(loop, P.SOFT_START_FRAMES + STILL)
+          self.assertFalse(back.active)  # the wheel stood
+          self.request = loop.driver_wheel
+          self.run_frames(loop, 2 * P.START_AGREE_FRAMES)  # they agree
+          self.request = loop.driver_wheel + side * OFF
+          loop.torque = -side * FIRM
+          while self.run_frames(loop, 1)[-1][1] == 2:
+            pass
+          loop.torque = 0.
+          while not back.active:
+            self.run_frames(loop, 1)
+          self.drop_mdps(loop, lambda i, lost=lost: i < lost)
+          self.assertEqual({x[1] for x in self.run_frames(loop, P.SOFT_START_FRAMES + STILL // 2)}, {2})
+          self.assertTrue(back.active)
 
   def test_an_arrival_takes_new_wheel_angles(self):
     # one near the request, then none at all
