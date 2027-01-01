@@ -163,7 +163,8 @@ class RandomDrive:
 
   def rise(self, rises, cmd, wheel, now):
     """the gain of a way back rises only on ground that is new since it began, by a new frame, without a hand that helps and not across the request"""
-    side, new = math.copysign(1, self.request - wheel), self.at[MDPS] == now
+    off = round(self.request, 1) - wheel
+    side, new = math.copysign(1, off) if off else self.side or -1., self.at[MDPS] == now  # a request right on the wheel is on no side
     if side != self.side:
       self.side, self.nearest, self.news = side, wheel, []
     if new:
