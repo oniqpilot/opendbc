@@ -10,7 +10,9 @@ import unittest
 from opendbc.car import structs
 from opendbc.car.can_definitions import CanData
 from opendbc.car.hyundai.angle_echo import AngleEcho
+from opendbc.car.hyundai.steer_release import CLEAR_FRAMES, HAND_LIGHT_FRAMES
 from opendbc.car.hyundai.tests.test_hyundai_ioniq9_controller import CAM, KPH, LFA_ALT, MDPS, Loop, lfa_alt_fields, mdps_lv2
+from opendbc.car.hyundai.values import CarControllerParams
 from opendbc.safety.tests.libsafety import libsafety_py
 
 
@@ -164,15 +166,36 @@ class TestLostCommands(unittest.TestCase):
       assert 0 < max(steps) <= 1.5 * normal + 0.11, (kph, max(steps), normal)
 
   def test_refusals_whatever_the_angle(self):
-    """A run of refusals that has nothing to do with the angle: steering again as soon as it ends, from the measured angle."""
+    """A run of refusals that has nothing to do with the angle: steering again as soon as it ends, from the measured angle. Past half a second the
+    MDPS has let go: once it has been clear and the hand light (steer_release.py)."""
     for kph, request, n in ((46, 5., 6), (20, 20., 8), (46, 5., 100)):
       loop = LossyLoop(kph)
       loop.log.clear()
-      for i in range(n + 60):
+      back = n + 1 if n < MDPS_TIMEOUT_FRAMES else MDPS_TIMEOUT_FRAMES + 5 + CLEAR_FRAMES + HAND_LIGHT_FRAMES + CarControllerParams.START_AGREE_FRAMES
+      for i in range(back + 60):
         loop.refuse = lambda level, i=i, n=n: level == 2 and i < n
         loop.frame(request)
-      assert longest_without_steering(loop.log) <= n + 1, (kph, n)
+      assert longest_without_steering(loop.log) <= back, (kph, n)
       assert abs(loop.log[-1][3] - request) < 1.
+
+  def test_refused_until_the_mdps_lets_go(self):
+    """Steering refused for 4 s: the MDPS lets go after half a second, hears the level 1 that follows and clears, and so once more. It is never stuck,
+    and after the second time it is not asked until the driver engages anew."""
+    loop = LossyLoop(46)
+    loop.log.clear()
+    for i in range(500):
+      loop.refuse = lambda level, i=i: level == 2 and i < 400
+      loop.frame(5.)
+      assert not loop.cs.steerFaultPermanent
+      assert loop.CI.CS.steer_release.unasked_frames < 50
+    assert sum(b[5] and not a[5] for a, b in zip(loop.log, loop.log[1:], strict=False)) == 2
+    for _ in range(300):
+      assert loop.frame(5.)[1] == 1
+    loop.frame(5., steer=False)
+    for _ in range(100):
+      loop.frame(5.)
+    assert loop.log[-1][1:3] == (2, 1)
+    assert abs(loop.log[-1][3] - 5.) < 1.
 
   def test_wheel_turning_fast(self):
     """The driver turns the wheel faster than the panda's step: the restart isn't always a step behind it."""
@@ -252,8 +275,12 @@ class TestLostCommands(unittest.TestCase):
         loop.frame(min(0.9 * limit, loop.driver_wheel))
       for i in range(200):
         loop.frame(limit * (0.9 - 0.3 * min(1., max(0., (i - 10) / 50))), lose=20 <= i < 25)
-      loop.log.clear()
       loop.driver_wheel = 0.8 * limit
+      if loop.cs.steerFaultTemporary:  # the MDPS had let go: the driver's hand comes first (steer_release.py)
+        for loop.torque in (400., 0.):
+          for _ in range(HAND_LIGHT_FRAMES):
+            assert loop.frame(0.6 * limit)[1] == 1, kph
+      loop.log.clear()
       for _ in range(30):
         loop.frame(0.6 * limit)
       assert longest_without_steering(loop.log) <= 25 and loop.log[-1][1:3] == (2, 1), kph

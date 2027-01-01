@@ -70,11 +70,15 @@ class SteerWatch:
     self.steering_accepted = 0  # the same for level 2, past the limit
     self.hands_off = HANDS_FRAMES_PAST_LIMIT  # frames since the driver steered
     self.let_go = LetGo()
+    self.returning = False  # the MDPS let go and does not steer again yet
 
   def update(self, echoes: list[tuple[int, bool]], wanted: bool, past_limit: bool, driver: bool,
-             behind: float, torque: float):
+             behind: float, torque: float, released: bool = False, missing: bool = False):
     """One frame, before the next command. echoes: (counter, refused) as angle_echo.py takes them. wanted: openpilot is asked to
-    steer and may, whether or not it holds. past_limit: the wheel is past the panda's angle limit. behind, torque: see LetGo."""
+    steer and may, whether or not it holds. past_limit: the wheel is past the panda's angle limit. behind, torque: see LetGo.
+    released: engaged, and the MDPS has let go of the steering (steer_release.py). Told at once and with a hand on the wheel too: it is that hand
+    that hides it. missing: engaged and moving, and the MDPS does not steer: after a release it is told for as long as that lasts."""
+    self.returning = released or self.returning and missing
     for counter, refused in echoes:
       age = (self.counter - counter) & 0xFF
       if not refused and age < len(self.steering):
@@ -87,7 +91,7 @@ class SteerWatch:
       self.steering_accepted = self.sent
     self.hands_off = 0 if driver else self.hands_off + 1
     self.let_go.update(wanted, len(self.steering) > 0 and self.steering[-1], behind, torque)
-    self.alert = (self.let_go.alert or
+    self.alert = (self.returning or self.let_go.alert or
                   self.sent - self.accepted >= STEER_WATCH_FRAMES and self.hands_off >= HANDS_FRAMES or
                   self.sent - self.steering_accepted >= STEER_WATCH_FRAMES and self.hands_off >= HANDS_FRAMES_PAST_LIMIT)
 

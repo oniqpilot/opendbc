@@ -2,6 +2,7 @@
 import math
 import unittest
 
+from opendbc.car.hyundai.steer_release import CLEAR_FRAMES, HAND_LIGHT_FRAMES
 from opendbc.car.hyundai.steer_watch import (HANDS_FRAMES, HANDS_FRAMES_PAST_LIMIT, LET_GO_FRAMES, LET_GO_TORQUE_FRAMES,
                                              STEER_WATCH_FRAMES, LetGo, SteerWatch)
 from opendbc.car.hyundai.tests.test_angle_echo import MDPS_TIMEOUT_FRAMES, LossyLoop, turn
@@ -106,7 +107,7 @@ class TestSteerWatch(unittest.TestCase):
         on = self.run_frames(loop, 80, sign * 45.)
         self.assertTrue(on and on[0] < MDPS_TIMEOUT_FRAMES, on[:1])
         loop.driver_wheel = sign * 38.
-        self.run_frames(loop, 40, sign * 38.)
+        self.run_frames(loop, 40 + CLEAR_FRAMES + HAND_LIGHT_FRAMES, sign * 38.)  # refused for so long that the MDPS let go (steer_release.py)
         self.assertEqual((loop.log[-1][1:3], loop.CI.CC.steer_watch.alert), ((2, 1), False))
 
   def test_steering_past_175_deg_is_quiet(self):

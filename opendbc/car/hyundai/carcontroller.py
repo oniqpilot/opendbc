@@ -282,7 +282,9 @@ class CarController(CarControllerBase):
     cruise_icon = self.cruise_icon.update(hide_scc_refused and CS.standstill_engage.active and
                                           self.CP.carFingerprint == CAR.HYUNDAI_IONIQ_9, engaged,
                                           CC.cruiseControl.override or CS.out.gasPressed, hud_control.leadVisible)
-    hide_hands_off = engaged and self.driver_watched and hud_control.visualAlert != VisualAlert.steerRequired
+    # nor while the MDPS has let go, until it steers again: then the camera's prompts are true
+    hide_hands_off = engaged and self.driver_watched and hud_control.visualAlert != VisualAlert.steerRequired and \
+                     not CS.out.steerFaultTemporary and not self.steer_watch.returning
     self.hands_chime_sounds = engaged and CS.hands_chime.sounds(now_nanos) and not CS.hands_chime.vouched(self.driver_attentive)
     if (self.CP.safetyConfigs[-1].safetyParam & HyundaiSafetyFlags.CANFD_CLUSTER_CARS and
         CS.cluster_cars_ts != self.cluster_cars_ts and len(CS.cluster_cars_dat) == hyundaicanfd.CLUSTER_LEN):
@@ -475,7 +477,9 @@ class CarController(CarControllerBase):
                  not self.standstill_steer.armed
     panda_limit = min(get_max_angle_vm(max(CS.out.vEgoRaw - 1, 1), self.VM, self.params), self.params.ANGLE_LIMITS.STEER_ANGLE_MAX)
     self.steer_watch.update(CS.lfa_alt_echoes, lat_active, abs(CS.out.steeringAngleDeg) > panda_limit, CS.out.steeringPressed,
-                            CC.actuators.steeringAngleDeg - CS.out.steeringAngleDeg, CS.out.steeringTorque)
+                            CC.actuators.steeringAngleDeg - CS.out.steeringAngleDeg, CS.out.steeringTorque,
+                            CC.enabled and CS.out.steerFaultTemporary, CC.enabled and not CS.out.standstill and not CS.mdps_steers)
+    CS.steer_release.enabled = CC.enabled
     steady_hand = self.steady_hand.update(CS.out.steeringTorque)
     driver = steady_hand if self.steady_hand.enabled else CS.out.steeringPressed
     self.lfa_cancel.update(CS.lfa_alt_echoes, CC.enabled and (CS.out.standstill or abs(CS.out.vEgoRaw) <= STOPPED_SPEED))

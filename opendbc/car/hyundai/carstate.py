@@ -9,6 +9,7 @@ from opendbc.car.hyundai.hands_chime import DoubleChime, HandsChime
 from opendbc.car.hyundai.hyundaicanfd import CLUSTER_CARS_VIBRATE, CLUSTER_SOUNDS_4, CanBus, _field, cluster_cars_fault, cluster_warning, double_chime_warns
 from opendbc.car.hyundai.lead_smooth import LeadSmooth
 from opendbc.car.hyundai.standstill_engage import StandstillEngage
+from opendbc.car.hyundai.steer_release import SteerRelease
 from opendbc.car.hyundai.values import HyundaiFlags, CAR, DBC, Buttons, CarControllerParams
 from opendbc.car.interfaces import CarStateBase
 
@@ -86,6 +87,7 @@ class CarState(CarStateBase):
     self.cluster_cars_dat = b""
     self.cluster_cars_ts = 0
     self.double_chime = DoubleChime()
+    self.mdps_steers = False  # angle control: the MDPS says that it follows the request to steer
     self.hands_chime = HandsChime()  # Ioniq 9: when the display copy may silence the camera's bare hands-off chime
     self.lfahda_dat = b""  # openpilot longitudinal: the camera's latest LFAHDA_CLUSTER (0x1E0), which the panda keeps from the car
     self.lfahda_ts = 0
@@ -98,6 +100,7 @@ class CarState(CarStateBase):
     self.cluster_speed_counter = CLUSTER_SAMPLE_RATE
 
     self.params = CarControllerParams(CP)
+    self.steer_release = SteerRelease(self.params.STEER_THRESHOLD)  # angle control: the MDPS let go by itself
 
   def recent_button_interaction(self) -> bool:
     # On some newer model years, the CANCEL button acts as a pause/resume button based on the PCM state
@@ -291,6 +294,12 @@ class CarState(CarStateBase):
     ret.steeringPressed = self.update_steering_pressed(abs(ret.steeringTorque) > self.params.STEER_THRESHOLD, 5)
     ret.steerFaultTemporary = cp.vl["MDPS"]["MDPS_LkaFailSta"] != 0
     if self.CP.flags & HyundaiFlags.ANGLE_CONTROL:
+      mdps = cp.vl_all["MDPS"]
+      released = self.steer_release.update(mdps["MDPS_ADAS_AciFltSig_Lv2"], mdps["MDPS_StrTqSnsrVal"],
+                                           2 in can_parsers[Bus.loopback].vl_all["LFA_ALT"]["ADAS_ActvACILvl2Sta"])
+      self.mdps_steers = cp.vl["MDPS"]["MDPS_ADASAciActvSta_Lv2"] == 2
+      ret.steerFaultTemporary = ret.steerFaultTemporary or released
+      ret.steerFaultPermanent = self.steer_release.stuck
       # raw frames for the MDPS copy to the camera (and whether a new MDPS frame awaits it); LFA_ALT is
       # registered at nan frequency (see get_can_parsers_canfd) so a missing/stale camera request never invalidates
       # CarState.canValid — the panda refuses a copy on a stale request.
