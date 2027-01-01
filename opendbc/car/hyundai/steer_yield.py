@@ -43,16 +43,18 @@ class SteerYield:
     commands that went out on the bus since then, 2 a request to steer. enabled: openpilot is on."""
     self.unheard_frames = 0 if levels else self.unheard_frames + 1
     self.asked = levels[-1] == 2 if levels else self.asked and self.unheard_frames < GAP_FRAMES
+    if not self.changing:
+      self.change_push = 0
     if torques:
       self.missing_frames = 0
       side = 0 if not self.asked else 1 if min(torques) > HARD_HAND else -1 if max(torques) < -HARD_HAND else 0
       self.eased_frames = self.eased_frames + 1 if all(t * self.change_push < CHANGE_HOLD for t in torques) else 0
-      if not self.changing or self.eased_frames >= CHANGE_EASED_FRAMES:
+      if self.eased_frames >= CHANGE_EASED_FRAMES:
         self.change_push = 0
       push_side = 1 if min(torques) > CHANGE_PUSH else -1 if max(torques) < -CHANGE_PUSH else 0
       self.push_frames = self.push_frames + 1 if push_side and push_side == self.push_side else abs(push_side)
       self.push_side = push_side
-      if push_side and push_side == self.change_side and self.push_frames > self.change_age + 1:  # card's word is from the update before
+      if self.changing and push_side and push_side == self.change_side and self.push_frames > self.change_age + 1:  # card's word is from the update before
         self.change_push, self.eased_frames = self.change_side, 0
       if self.change_push and side == self.change_push:
         self.hard_frames = 0
