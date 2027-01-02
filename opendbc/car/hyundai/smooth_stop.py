@@ -30,6 +30,12 @@ SmoothStop instead, for a stop episode that starts slowly (at most ENTRY_SPEED, 
   stock at HOLD_JERK. All other rails pass the stock request through immediately. FCW, the switch, bad input and a
   jump in the stock request also cancel a running fallback ramp. A stop that does not meet the entry conditions
   (the current and the last request both light) is stock from start to end.
+- late: a stop whose bit only comes at SETTLE_SPEED or less. Without `may_ease` it is stock: the request grows by 0.6-0.8 m/s^2 while
+  the car still crawls, and the wheels lock under it (1.0.35-1.0.41: 33 such light stops, each the end of a close-up, 23 of them over
+  3.2 m/s^3). With it StopReq stays as stock gives it and no brake is let go. Only the growth of the request waits, at what was last sent
+  or at the level where a glide ends, for LATE_TIME and LATE_DISTANCE at most and once for each stop; then it firms up at HOLD_JERK.
+  `may_ease` is openpilot's word, anew for every frame, that nothing is in doubt (openpilot oniq/long/late_stop.py). Without it, uphill,
+  on an unknown slope or when the car speeds up, the stock request goes out in that frame. StopReq added no braking in those 33 stops.
 
 Distance bound: the glide may roll at most MAX_DISTANCE from its entry (integrated speed), else it falls back. Stock
 rolls 0.12-0.25 m from the same point (15 stops), so the car stops at most about 0.5 m closer to a lead or a line than
@@ -74,6 +80,10 @@ STALL_SPEED = 0.10  # m/s (= SETTLE_SPEED: a crawl just above the settle band is
 STALL_DECEL = 0.03  # m/s^2; above STALL_SPEED with aEgo weaker than -STALL_DECEL for STALL_TIME => fallback
 STALL_TIME = 0.5  # s
 SPEED_RISE = 0.10  # m/s above the lowest glide speed => fallback
+LATE_MAX_DECEL = 0.25  # m/s^2; a late stop with a firmer request stays stock (the 33 asked for 0.04-0.16)
+LATE_TIME = SETTLE_TIME  # s the request waits; the wheels locked 0.55 s (median) to 0.71 s after the stop bit
+LATE_DISTANCE = 0.07  # m rolled by the wheels meanwhile, which read on after the car rests (the 33: 0.058 m in 1 s, at most 0.068)
+LATE_RISE = 0.02  # m/s above the lowest speed since (the 33: never above it)
 STOCK_STEP = 0.10  # m/s^2 per frame; stock's stopping ramp moves 0.02 (1 m/s^3), a bigger drop is a new strong request
 
 
@@ -81,6 +91,7 @@ class Phase(StrEnum):
   idle = "idle"  # not stopping
   glide = "glide"  # StopReq 0, light tapering request
   hold = "hold"  # handed over at rest: StopReq 1, request firming up toward stock
+  late = "late"  # StopReq 1 as stock, the growth of its request waits
   stock = "stock"  # this episode is stock (entry not met, or a rail fell back)
 
 
@@ -105,6 +116,8 @@ def glide_target(speed: float, gain: float) -> float:
 class SmoothStop:
   def __init__(self, enabled: bool = True):
     self.enabled = enabled
+    self.may_ease = False  # openpilot sets it before every frame: a late stop may be eased now
+    self.eased = False  # a late stop was eased since the car was last faster than SETTLE_SPEED
     self.sent: list[float] = []  # requests sent, oldest first, OFFSET_DELAY long
     self.offset_est: float | None = None  # aEgo minus the request it answers to, low-passed
     self.reset()
@@ -130,7 +143,7 @@ class SmoothStop:
     """The shaped request on the last SCC_CONTROL frame, or the given stock request."""
     if self.fallback_ramp is not None:
       return self.fallback_ramp
-    return self.value if self.phase in (Phase.glide, Phase.hold) else accel
+    return self.value if self.phase in (Phase.glide, Phase.hold, Phase.late) else accel
 
   def offset(self) -> float:
     return OFFSET_DEFAULT if self.offset_est is None else min(OFFSET_MAX, max(0.0, self.offset_est))
@@ -157,17 +170,18 @@ class SmoothStop:
     self.phase = Phase.stock
     self.reason = f"fallback_{reason}"
 
-  def _enter(self, speed: float, standstill: bool, accel: float, accel_last: float, fcw: bool):
+  def _enter(self, speed: float, standstill: bool, accel: float, accel_last: float, fcw: bool, may_ease: bool):
     decel = -accel_last
+    late = speed <= SETTLE_SPEED or standstill
     if not self.enabled:
       reason = "off"
     elif speed > ENTRY_SPEED:
       reason = "entry_speed"
-    elif speed <= SETTLE_SPEED or standstill:
+    elif late and not (may_ease and not self.eased and speed <= SETTLE_SPEED):
       reason = "already_stopped"
     elif accel_last > 0.0:
       reason = "positive_request"
-    elif max(decel, -accel) > ENTRY_MAX_DECEL:  # this frame's stock request too: a strong one goes out as it is
+    elif max(decel, -accel) > (LATE_MAX_DECEL if late else ENTRY_MAX_DECEL):  # this frame's stock request too: a strong one goes out as it is
       reason = "strong_request"
     elif fcw:
       reason = "fcw"
@@ -176,6 +190,10 @@ class SmoothStop:
     if reason is not None:
       self.phase, self.reason = Phase.stock, f"blocked_{reason}"
       return
+    if late:
+      self.phase, self.reason, self.eased = Phase.late, "late", True
+      self.value, self.min_speed = accel_last, speed
+      return
     self.phase, self.reason = Phase.glide, "glide"
     self.glide_offset = self.offset()
     self.gain = glide_gain(speed, decel - self.glide_offset)  # from the deceleration the car is having
@@ -183,20 +201,23 @@ class SmoothStop:
     self.min_speed = speed
 
   def update(self, active: bool, stopping: bool, accel: float, accel_last: float, v_ego: float, v_ego_raw: float,
-             a_ego: float, standstill: bool, fcw: bool, *, pitch: float = 0.0) -> tuple[bool, float]:
+             a_ego: float, standstill: bool, fcw: bool, *, pitch: float = 0.0, slope_known: bool = False) -> tuple[bool, float]:
     """One SCC_CONTROL frame. Returns (StopReq, request).
     active: openpilot long is sending a live request this frame (engaged, no brake, no gas override).
     stopping, accel: what stock would send. accel_last: the request sent on the previous frame.
-    pitch: calibrated vehicle pitch in radians, positive uphill. Zero when unavailable."""
+    pitch: calibrated vehicle pitch in radians, positive uphill. Zero when unavailable, and slope_known says so."""
     finite = all(math.isfinite(x) for x in (v_ego, v_ego_raw, a_ego, accel, accel_last))  # each one, before max()
     speed = max(v_ego, v_ego_raw) if finite else math.nan
     self.observe(active and self.enabled, stopping, accel_last, speed, a_ego)
+    if speed > SETTLE_SPEED:
+      self.eased = False
     if not active or not stopping:
       self.reset()
       return stopping, accel
     stock_jump = accel < self.stock_last - STOCK_STEP
     self.stock_last = accel
-    if self.phase in (Phase.glide, Phase.hold):  # every frame of the glide and of the hold
+    may_ease = self.may_ease and slope_known and pitch < UPHILL_PITCH_MIN  # not a number: no
+    if self.phase in (Phase.glide, Phase.hold, Phase.late):  # every frame of the glide, the hold and the late stop
       if not finite:
         self._fallback("bad_input")
       elif not self.enabled:
@@ -209,8 +230,12 @@ class SmoothStop:
       if not finite:
         self.phase, self.reason = Phase.stock, "blocked_bad_input"
       else:
-        self._enter(speed, standstill, accel, accel_last, fcw)
+        self._enter(speed, standstill, accel, accel_last, fcw, may_ease)
 
+    if self.phase == Phase.late:
+      self._late(speed, accel, may_ease)
+    if self.phase == Phase.late:
+      return stopping, self.value
     if self.phase == Phase.glide:
       if UPHILL_PITCH_MIN <= pitch <= UPHILL_PITCH_MAX:
         # Retain the last uphill target for this stop if pitch drops out during the hand-off.
@@ -245,6 +270,22 @@ class SmoothStop:
         return True, request
       self.fallback_ramp = None
     return True, accel
+
+  def _late(self, speed: float, accel: float, may_ease: bool):
+    self.hold_time += DT
+    self.distance += speed * DT
+    self.min_speed = min(self.min_speed, speed)
+    waits = self.hold_time <= LATE_TIME
+    if not may_ease:
+      self._fallback("doubt")
+    elif speed > self.min_speed + LATE_RISE:
+      self._fallback("speed_rising")
+    elif waits and self.distance > LATE_DISTANCE:
+      self._fallback("distance")
+    elif waits:  # the brake never gets weaker here
+      self.value = min(self.value, max(accel, glide_target(speed, GAIN_MIN) - self.offset()))
+    else:
+      self.value = max(accel, self.value - HOLD_JERK * DT)
 
   def _uphill_target(self) -> float:
     """The level-road request plus the share of the grade-based one that this slope gets."""

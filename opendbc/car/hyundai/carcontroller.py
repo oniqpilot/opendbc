@@ -388,10 +388,11 @@ class CarController(CarControllerBase):
           long_enabled = long_enabled and not CS.out.brakePressed and not self.standstill_steer.armed
           gas_override = gas_override or CS.out.gasPressed
         # Pass the calibrated vehicle pitch on the Ioniq 9, where the uphill handoff has recorded evidence.
-        pitch = CC.orientationNED[1] if self.CP.carFingerprint == CAR.HYUNDAI_IONIQ_9 and len(CC.orientationNED) == 3 else 0.0
+        slope_known = self.CP.carFingerprint == CAR.HYUNDAI_IONIQ_9 and len(CC.orientationNED) == 3
+        pitch = CC.orientationNED[1] if slope_known else 0.0
         stopping, accel = self.smooth_stop.update(long_enabled and not gas_override, stopping, accel, self.accel_last,
                                                   CS.out.vEgo, CS.out.vEgoRaw, CS.out.aEgo, CS.out.standstill,
-                                                  hud_control.visualAlert == VisualAlert.fcw, pitch=pitch)
+                                                  hud_control.visualAlert == VisualAlert.fcw, pitch=pitch, slope_known=slope_known)
         can_sends.append(hyundaicanfd.create_acc_control(self.packer, self.CAN, long_enabled, self.accel_last, accel, stopping, gas_override,
                                                          set_speed_in_units, hud_control))
         if self.angle_control:
