@@ -470,6 +470,9 @@ class TestShaper(unittest.TestCase):
     self.assertEqual(s.phase, Phase.glide)
 
 
+LEVEL = math.atan(0.019)  # what a level road reads
+
+
 class Late:
   """A stop whose bit comes at speed v: stock's request ramps on from `last`, openpilot's word is `plan`. Frames as sent."""
 
@@ -482,7 +485,7 @@ class Late:
     for _ in range(round(way / v / ss.DT)):
       self.s.update(True, False, self.last, self.last, v, v, self.last, False, False, **kw)
 
-  def step(self, plan: float | None = 0.0, *, stock=None, active=True, stopping=True, v=None, raw=None, pitch=0.0, known=True, fcw=False):
+  def step(self, plan: float | None = 0.0, *, stock=None, active=True, stopping=True, v=None, raw=None, pitch=LEVEL, known=True, fcw=False):
     self.stock = max(STOP_ACCEL, self.stock - STOCK_RATE * ss.DT) if stock is None else stock
     v = self.v if v is None else v
     self.s.late_plan = plan
@@ -526,7 +529,8 @@ class TestLate(unittest.TestCase):
 
   def test_a_stop_that_may_not_begin(self):
     for name, make, frame in (("stands already", {}, {"v": 0.0}), ("slope not known", {}, {"known": False}), ("slope not a number", {}, {"pitch": math.nan}),
-                              ("2.5 % as read", {}, {"pitch": math.atan(0.0251)}), ("no word", {}, {"plan": None}),
+                              ("2.5 % as read", {}, {"pitch": math.atan(0.0251)}), ("0.6 % as read", {}, {"pitch": math.atan(0.0059)}),
+                              ("downhill as read", {}, {"pitch": -0.03}), ("no word", {}, {"plan": None}),
                               ("word not a number", {}, {"plan": math.nan}),
                               ("warning", {}, {"fcw": True}), ("firm request", {"last": -0.26}, {"stock": -0.26}),
                               ("firm stock", {"last": -0.24}, {"stock": -0.26}), ("gas request", {"last": 0.01}, {"stock": 0.0}),
@@ -538,8 +542,8 @@ class TestLate(unittest.TestCase):
         stop.step()
         self.assertTrue(stop.usual)  # and the whole stop stays stock
         self.assertIsNone(stop.s.late_now)
-    for name, frame in (("2.4 % as read", {"pitch": math.atan(0.0249)}), ("downhill", {"pitch": -0.03}), ("just light enough", {"stock": -0.24}),
-                        ("the lightest recorded", {})):
+    for name, frame in (("2.4 % as read", {"pitch": math.atan(0.0249)}), ("0.6 % and a bit", {"pitch": math.atan(0.0061)}),
+                        ("just light enough", {"stock": -0.24}), ("the lightest recorded", {})):
       with self.subTest(name):
         stop = Late(last=-0.036) if name == "the lightest recorded" else Late()  # 0.04 on the wire, which carries hundredths
         stop.step(**frame)
@@ -657,6 +661,44 @@ class TestLate(unittest.TestCase):
         self.assertEqual(end, "wheels_silent" if after else "")
         self.assertLess(way - usual, 0.05)
 
+  def test_wheels_that_read_too_low_on_the_steepest_downhill_that_may_be_eased(self):
+    most = {0.0: 0.0, 0.01: 0.0}
+    for read in (0.011, 0.02, 0.03, 0.09):
+      for v, last in ((0.10, -0.036), (0.10, -0.10), (0.08, -0.06), (0.05, -0.16)):
+        for steeper in most:
+          pull = ss.ACCELERATION_DUE_TO_GRAVITY * math.sin(math.atan(0.022 + steeper) - ss.LATE_PITCH_MIN)  # read 2.2 % too high
+          car = {"v": v, "last": last, "pull": pull, "lag": 0.28, "wheels": lambda i, v, read=read: read}
+          most[steeper] = max(most[steeper], self.way(0.0, **car)[0] - self.way(None, **car)[0])
+    self.assertGreater(most[0.0], 0.08)
+    self.assertLess(most[0.0], 0.10)
+    self.assertGreater(most[0.01], 0.10)  # one more % would pass it
+
+  def test_an_old_picture_makes_it_grow_at_stocks_rate_without_a_step(self):
+    stop = Late(v=0.03, slows=False)
+    stop.run(10)
+    stop.s.late_hurry = True
+    stop.run(1)
+    stop.s.late_hurry = False  # one-way: a new picture changes nothing any more
+    stop.run(9)
+    self.assertEqual(self.hurries_from(stop, 20), 10)
+    self.assertEqual(stop.s.late_now.hurry, "picture")
+    self.assertAlmostEqual(stop.s.late_now.hurry_at, 11 * ss.DT)
+    stop.run(40)  # past LATE_TIME: the first reason stays
+    self.assertEqual(stop.s.late_now.hurry, "picture")
+    self.assertAlmostEqual(stop.s.late_now.hurry_at, 11 * ss.DT)
+
+  def test_an_old_picture_is_forgotten_with_the_stop(self):
+    stop = Late()
+    stop.run(3)
+    stop.s.late_hurry = True
+    stop.run(3)
+    stop.s.late_hurry = False
+    stop.step(stopping=False, stock=-0.05)
+    stop.last = -0.05
+    stop.drive()
+    stop.step(stock=-0.07)
+    self.assertAlmostEqual(stop.out[-1][1], -0.05 - ss.APPLY_JERK * ss.DT)
+
   def test_openpilot_that_takes_over_at_a_crawl_gets_todays_brake(self):
     for frames in (0, 1, 1000):  # active before the stop request, the last 0.6 m by wheels that hardly read
       with self.subTest(frames=frames):
@@ -740,7 +782,7 @@ def decode_scc(dat: bytes) -> tuple[int, float]:
 class TestController(unittest.TestCase):
   """The Ioniq 9 controller (openpilot long, angle steering) through the panda's safety: what reaches the car."""
 
-  def run_stop(self, enabled, patch_identity=False, brake_at=None, fcw_at=None, pitch=0.0, speed=0.30, plan=lambda i: None, slope=True):
+  def run_stop(self, enabled, patch_identity=False, brake_at=None, fcw_at=None, pitch=0.0, speed=0.30, plan=lambda i: None, slope=lambda i: True):
     loop = Loop(alpha_long=True)
     loop.set_speed(10.)
     for _ in range(10):
@@ -764,7 +806,7 @@ class TestController(unittest.TestCase):
       loop.rx()
       CC = structs.CarControl()
       CC.enabled = CC.longActive = True
-      CC.orientationNED = [0.0, pitch, 0.0] if slope else []
+      CC.orientationNED = [0.0, pitch, 0.0] if slope(i) else []
       loop.CI.CC.smooth_stop.late_plan = plan(i)
       CC.hudControl.setSpeed = 30 / 3.6
       CC.actuators.accel = stock
@@ -807,12 +849,12 @@ class TestController(unittest.TestCase):
     self.assertEqual(loop.CI.CC.smooth_stop.phase, Phase.idle)
 
   def test_a_late_stop_is_eased_on_the_wire_and_a_doubt_puts_stocks_bytes_back(self):
-    stock, _ = self.run_stop(enabled=True, patch_identity=True, speed=0.09)
-    for name, kw in (("no word", {}), ("slope not known", {"plan": lambda i: 0.0, "slope": False}),
+    stock, _ = self.run_stop(enabled=True, patch_identity=True, speed=0.09, pitch=LEVEL)
+    for name, kw in (("no word", {}), ("slope not known", {"plan": lambda i: 0.0, "slope": lambda i: False}),
                      ("switched off", {"plan": lambda i: 0.0, "enabled": False})):
       with self.subTest(name):
-        self.assertEqual(self.run_stop(**{"enabled": True, "speed": 0.09, **kw})[0], stock)
-    eased, loop = self.run_stop(enabled=True, speed=0.09, plan=lambda i: 0.0)
+        self.assertEqual(self.run_stop(**{"enabled": True, "speed": 0.09, "pitch": LEVEL, **kw})[0], stock)
+    eased, loop = self.run_stop(enabled=True, speed=0.09, pitch=LEVEL, plan=lambda i: 0.0)
     both = [(i, decode_scc(a), decode_scc(b)) for (i, a), (_, b) in zip(stock, eased, strict=True) if i >= 50]
     self.assertTrue(all(a[0] == b[0] == 1 for _, a, b in both))  # the stop bit as stock
     self.assertTrue(all(a[1] <= b[1] <= 0.0 for _, a, b in both))
@@ -821,11 +863,14 @@ class TestController(unittest.TestCase):
     self.assertEqual(loop.CI.CC.smooth_stop.eased_stop.end, "done")
     for k in (60, 61, 80):
       with self.subTest(doubt=k):
-        frames, loop = self.run_stop(enabled=True, speed=0.09, plan=lambda i, k=k: 0.0 if i < k else None)
+        frames, loop = self.run_stop(enabled=True, speed=0.09, pitch=LEVEL, plan=lambda i, k=k: 0.0 if i < k else None)
         self.assertEqual(loop.CI.CC.smooth_stop.eased_stop.end, "doubt")
         # aReqRaw, which the brakes follow, is stock's from that very frame; aReqValue trails it by the one message it always does
         self.assertEqual([scc_accel(a)[1] for i, a in frames if i >= k], [scc_accel(a)[1] for i, a in stock if i >= k])
         self.assertEqual([a for i, a in frames if i >= k + 3], [a for i, a in stock if i >= k + 3])
+    frames, loop = self.run_stop(enabled=True, speed=0.09, pitch=LEVEL, plan=lambda i: 0.0, slope=lambda i: i < 60)
+    self.assertEqual(loop.CI.CC.smooth_stop.eased_stop.end, "slope_unknown")
+    self.assertEqual([scc_accel(a)[1] for i, a in frames if i >= 60], [scc_accel(a)[1] for i, a in stock if i >= 60])
 
   def test_uphill_starts_hold_earlier_on_the_wire(self):
     flat, _ = self.run_stop(enabled=True)
