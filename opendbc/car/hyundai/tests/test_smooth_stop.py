@@ -475,7 +475,12 @@ class Late:
 
   def __init__(self, v=0.09, last=-0.10, slows=True):
     self.s, self.v, self.last, self.stock, self.slows, self.out = SmoothStop(), v, last, last, slows, []
-    self.s.update(True, False, last, last, 0.3, 0.3, last, False, False)  # the approach
+    self.drive()
+
+  def drive(self, v=0.3, way=0.6, **kw):
+    """The approach, or on to another stop: no stop request, the brake as light as before it."""
+    for _ in range(round(way / v / ss.DT)):
+      self.s.update(True, False, self.last, self.last, v, v, self.last, False, False, **kw)
 
   def step(self, plan: float | None = 0.0, *, stock=None, active=True, stopping=True, v=None, raw=None, pitch=0.0, known=True, fcw=False):
     self.stock = max(STOP_ACCEL, self.stock - STOCK_RATE * ss.DT) if stock is None else stock
@@ -485,7 +490,7 @@ class Late:
     self.out.append(sent)
     self.last = sent[1]
     if self.slows:
-      self.v = max(0.0, self.v + self.last * ss.DT)
+      self.v = max(0.02, self.v + self.last * ss.DT)  # the wheels read on like that after the car rests
     return sent
 
   def run(self, n, **kw):
@@ -524,7 +529,8 @@ class TestLate(unittest.TestCase):
                               ("2.5 % as read", {}, {"pitch": math.atan(0.0251)}), ("no word", {}, {"plan": None}),
                               ("word not a number", {}, {"plan": math.nan}),
                               ("warning", {}, {"fcw": True}), ("firm request", {"last": -0.26}, {"stock": -0.26}),
-                              ("firm stock", {"last": -0.24}, {"stock": -0.26}), ("gas request", {"last": 0.01}, {"stock": 0.0})):
+                              ("firm stock", {"last": -0.24}, {"stock": -0.26}), ("gas request", {"last": 0.01}, {"stock": 0.0}),
+                              ("no brake yet", {"last": 0.0}, {}), ("hardly a brake", {"last": -0.03}, {}), ("wheels silent", {}, {"v": 0.03, "raw": 0.0})):
       with self.subTest(name):
         stop = Late(**make)
         stop.step(**frame)
@@ -532,9 +538,10 @@ class TestLate(unittest.TestCase):
         stop.step()
         self.assertTrue(stop.usual)  # and the whole stop stays stock
         self.assertIsNone(stop.s.late_now)
-    for name, frame in (("2.4 % as read", {"pitch": math.atan(0.0249)}), ("downhill", {"pitch": -0.03}), ("just light enough", {"stock": -0.24})):
+    for name, frame in (("2.4 % as read", {"pitch": math.atan(0.0249)}), ("downhill", {"pitch": -0.03}), ("just light enough", {"stock": -0.24}),
+                        ("the lightest recorded", {})):
       with self.subTest(name):
-        stop = Late()
+        stop = Late(last=-0.036) if name == "the lightest recorded" else Late()  # 0.04 on the wire, which carries hundredths
         stop.step(**frame)
         self.assertFalse(stop.usual)
 
@@ -546,9 +553,9 @@ class TestLate(unittest.TestCase):
 
   def test_any_doubt_sends_the_stock_request_in_that_frame(self):
     for name, frame, why in (("no word", {"plan": None}, "doubt"), ("word not a number", {"plan": math.nan}, "doubt"),
-                             ("slope not known", {"known": False}, "doubt"), ("slope not a number", {"pitch": math.nan}, "doubt"),
+                             ("slope not known", {"known": False}, "slope_unknown"), ("slope not a number", {"pitch": math.nan}, "slope_unknown"),
                              ("warning", {"fcw": True}, "fcw"), ("speed not a number", {"raw": math.nan}, "bad_input"),
-                             ("stock jumps", {"stock": -0.9}, "stock_jump")):
+                             ("wheels silent", {"raw": 0.0}, "wheels_silent"), ("stock jumps", {"stock": -0.9}, "stock_jump")):
       with self.subTest(name):
         stop = Late()
         stop.run(20)
@@ -608,11 +615,11 @@ class TestLate(unittest.TestCase):
         self.assertLessEqual(stop.s.eased_stop.added, ss.LATE_ADDED)
         self.assertLess(len(stop.out) * ss.DT * v, 0.12)  # m, all of its way
 
-  def way(self, plan, *, v, last, pull, lag):
-    """m a car rolls whose brakes answer `lag` s late while a slope pulls it."""
+  def way(self, plan, *, v, last, pull, lag, wheels=lambda i, v: v):
+    """m a car rolls whose brakes answer `lag` s late while a slope pulls it. wheels: what they read in frame i at speed v."""
     stop, line, way, moves = Late(v=v, last=last, slows=False), [last] * round(lag / ss.DT), 0.0, True
     while moves:
-      line.append(stop.step(plan)[1])
+      line.append(stop.step(plan, v=wheels(len(stop.out), stop.v))[1])
       decel = line.pop(0) + pull
       stop.v = max(0.0, stop.v + decel * ss.DT)
       way += stop.v * ss.DT
@@ -624,7 +631,7 @@ class TestLate(unittest.TestCase):
       most = 0.0
       for v, pull, lag in ((0.03, 0.3, 0.28), (0.05, 0.3, 0.28), (0.10, 0.2, 0.28), (0.03, 0.4, 0.4), (0.10, 0.4, 0.28)):
         with self.subTest(v=v, pull=pull, lag=lag):
-          car = {"v": v, "last": -0.02, "pull": pull, "lag": lag}
+          car = {"v": v, "last": -0.04, "pull": pull, "lag": lag}
           (way, end), (usual, _) = self.way(0.0, **car), self.way(None, **car)
           self.assertEqual(end, "added_way")
           self.assertLess(way - usual, 0.10)
@@ -642,18 +649,65 @@ class TestLate(unittest.TestCase):
       self.assertTrue(bit)
       self.assertGreaterEqual(request, stop.stock)
 
+  def test_wheels_that_fall_silent_while_it_rolls(self):
+    for after in (0, 5, 15, 30):
+      with self.subTest(after=after):
+        car = {"v": 0.09, "last": -0.05, "pull": 0.2, "lag": 0.28, "wheels": lambda i, v, after=after: v if i < after else 0.0}
+        (way, end), (usual, _) = self.way(0.0, **car), self.way(None, **car)
+        self.assertEqual(end, "wheels_silent" if after else "")
+        self.assertLess(way - usual, 0.05)
+
+  def test_openpilot_that_takes_over_at_a_crawl_gets_todays_brake(self):
+    for frames in (0, 1, 1000):  # active before the stop request, the last 0.6 m by wheels that hardly read
+      with self.subTest(frames=frames):
+        stop = Late(v=0.03, slows=False)
+        stop.step(active=False, stopping=False, stock=0.0)
+        self.assertEqual(stop.last, 0.0)
+        for _ in range(frames):  # its wheels still read on from the rest
+          stop.step(stopping=False, stock=-0.10)
+        stop.step(stock=-0.12)
+        self.assertTrue(stop.usual)
+        self.assertIsNone(stop.s.late_now)
+
   def test_once_for_each_stop(self):
     stop = Late()
     stop.run(20)
     stop.step(stopping=False, stock=-0.05)
     self.assertEqual(stop.s.eased_stop.end, "released")
-    stop.last, stop.v = -0.05, 0.06
+    for v in (0.06, 0.2, 0.6):  # one reading, however fast, is no drive
+      stop.step(stopping=False, stock=-0.05, v=v)
+      stop.v = 0.06
+      stop.step(stock=-0.07)
+      self.assertTrue(stop.usual, v)
+    stop.last = -0.05
+    stop.drive(way=0.4)
     stop.step(stock=-0.07)
     self.assertTrue(stop.usual)
-    stop.step(stopping=False, stock=-0.05, v=0.2)  # it drove on: the next one is another stop
     stop.last = -0.05
+    stop.drive(way=0.6)  # a crawl step is enough: the next one is another stop
     stop.step(stock=-0.07)
     self.assertFalse(stop.usual)
+
+  def test_rolling_under_a_stop_request_is_no_drive(self):
+    stop = Late()
+    stop.step(active=False, stopping=False, stock=0.0)
+    stop.last, stop.slows = -0.05, False
+    stop.run(200, v=0.2, stock=-0.06)  # 0.8 m
+    stop.step(stopping=False, stock=-0.05)
+    stop.step(stock=-0.07)
+    self.assertTrue(stop.usual)
+    self.assertIsNone(stop.s.late_now)
+
+  def test_lost_stop_requests_and_noisy_wheels_do_not_begin_the_limit_again(self):
+    stop = Late(v=0.098, last=-0.04, slows=False)
+    eased = 0
+    for i in range(200):
+      lost = i % 25 == 24
+      stop.step(stopping=not lost, v=0.101 if i % 25 in (23, 24) else 0.098)
+      eased += not stop.usual and not lost
+      if lost:
+        stop.last = stop.stock = -0.04
+    self.assertLessEqual(eased, 24)
 
   def test_the_drivers_brake_ends_it(self):
     stop = Late()
@@ -671,7 +725,7 @@ class TestLate(unittest.TestCase):
     way, v = 0.0, 0.09
     for _, request in stop.out:  # its own sum of the way this car went
       way += v * ss.DT
-      v = max(0.0, v + request * ss.DT)
+      v = max(0.02, v + request * ss.DT)
     self.assertAlmostEqual(done.way, way, delta=0.003)
     self.assertGreater(done.added, 0.0)
     self.assertLess(done.added, ss.LATE_ADDED)
@@ -698,11 +752,13 @@ class TestController(unittest.TestCase):
     car = Car(v=speed, a=-0.22)
     stock = -0.22
     out = []
-    for i in range(400 if brake_at is None else brake_at + 5):  # the brake disengages (the panda then refuses engaged frames)
+    # a stop that is late from its first frame: it drove here
+    for i in range(-200 if speed < 0.3 else 0, 400 if brake_at is None else brake_at + 5):  # the brake disengages (the panda then refuses engaged frames)
       stopping = i >= 50
       if stopping:
         stock = max(STOP_ACCEL, min(stock, 0.0) - STOCK_RATE * 0.01)
-      loop.set_speed(car.v if stopping or speed < 0.3 else 0.31)
+      # the wheels read on after the car rests
+      loop.set_speed((max(car.v, 0.02) if speed < 0.3 else car.v) if stopping or (speed < 0.3 and i >= 0) else 0.31)
       brake = brake_at is not None and brake_at <= i < brake_at + 10
       loop.bench.values['TCS']['DriverBraking'] = int(brake)
       loop.rx()

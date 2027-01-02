@@ -100,6 +100,7 @@ CLUSTER_SOUNDS_1 = (160, 4)
 CLUSTER_SOUNDS_2 = (164, 4)
 CLUSTER_SOUNDS_3 = (168, 4)
 CLUSTER_COLLISION_FIELDS = ((24, 3), (27, 3), (42, 3), (51, 3), (54, 3), (57, 3), (60, 3))
+CLUSTER_FORWARD_FIELDS = ((24, 3), (27, 3), (42, 3), CLUSTER_ALERTS_1)  # FCA_ICON, FCA_ALT_ICON, FCA_IMAGE, the collision alerts
 CLUSTER_SOUNDS_4 = (172, 3)
 CLUSTER_WARNING_FIELDS = (*CLUSTER_COLLISION_FIELDS, CLUSTER_ALERTS_1, CLUSTER_ALERTS_3, CLUSTER_ALERTS_4, CLUSTER_SOUNDS_1, CLUSTER_SOUNDS_2,
                           CLUSTER_SOUNDS_3, CLUSTER_SOUNDS_4, (240, 3))  # FCA, BCA, the LCA arrows, the alerts, every sound, DAW
@@ -146,6 +147,12 @@ def _other_warning(cluster_dat) -> bool:
 def cluster_cars_fault(cars_dat) -> bool:
   """CCNC_0x162 is missing, shakes the wheel or reports a fault"""
   return len(cars_dat) != CLUSTER_LEN or any(_field(cars_dat, f) for f in CLUSTER_CARS_FAULTS)
+
+
+def forward_warning(cluster_dat) -> bool:
+  """CCNC_0x161 shows the car's own collision warning or emergency braking (or its FCA lamp, also when that is off). By the DBC: in our
+  recordings these fields were always 0, so what they show in an emergency was never seen on the Ioniq 9. Good for a doubt, not for an alert."""
+  return any(_field(cluster_dat, f) for f in CLUSTER_FORWARD_FIELDS)
 
 
 def double_chime_warns(cluster_dat) -> bool:

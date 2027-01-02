@@ -33,14 +33,19 @@ SmoothStop instead, for a stop episode that starts slowly (at most ENTRY_SPEED, 
 - late: a stop whose bit only comes at SETTLE_SPEED or less. Without openpilot's word it is stock: the request grows by 0.6-0.8 m/s^2
   while the car still crawls, and the wheels lock under it (1.0.35-1.0.41: 33 such light stops, each the end of a close-up, 23 of them
   over 3.2 m/s^3). With it StopReq stays as stock gives it and no brake is let go. Only the request grows at APPLY_JERK instead of stock's
-  1 m/s^3, once for each stop. The body follows the request 0.28 s later and StopReq added no braking in those 33 stops, so from 0.10 m/s
-  the car rests 0.4-0.95 s after the bit, under 0.19-0.28 instead of 0.31-0.42 m/s^2. After LATE_TIME, LATE_DISTANCE or a rise of the
-  speed the request grows at HOLD_JERK up to the stock one, without a step: at most 0.05 m more way than stock, also on 3 % of slope.
-  `late_added` is at least the way this costs against stock (the speed stock would have taken off by now, no more than the car still has).
-  With the way until the brakes would answer it may not pass LATE_ADDED: the stock request goes out at once. The wheels read 0.02-0.05 m/s
-  for up to 3 s after the car rests, so it reaches 0.08-0.10 m in every stop; a lower limit would end them all with a step.
+  1 m/s^3. That only with at least LATE_MIN_DECEL of brake already there (a request that starts from nothing has no brake to keep), and
+  once for each stop: openpilot must have driven the car for LATE_DRIVEN since it took over and since the last one. The body follows the
+  request 0.28 s later and StopReq added no braking in those 33 stops, so from 0.10 m/s the car rests 0.4-0.95 s after the bit, under
+  0.19-0.28 instead of 0.31-0.42 m/s^2. After LATE_TIME, LATE_DISTANCE or a rise of the speed the request grows at HOLD_JERK up to the
+  stock one, without a step: at most 0.05 m more way than stock, also on 3 % of slope.
+  `late_added` is the way this costs against stock: the speed stock would have taken off by now, no more than the wheels read. So it is an
+  upper limit only while they read at least the true speed, as they do when the car comes to rest. With the way until the brakes would
+  answer it may not pass LATE_ADDED: the stock request goes out at once. The wheels read 0.02-0.05 m/s for up to 3 s after the car rests, so
+  it reaches 0.08-0.10 m in every stop; a lower limit would end them all with a step. Wheels below LATE_SILENT say nothing (so they do up to
+  about 0.3 m/s as the car sets off), and then the stock request goes out at once too. Not covered: wheels that stay at 0.01-0.03 m/s while
+  the car rolls faster. Then only the time and the growing brake end it, up to 0.23 m later than stock on 3 % downhill (never recorded).
   `late_plan` is openpilot's word, anew for every frame: what its plan asks for now (the request is never weaker than that), or None when
-  anything is in doubt (openpilot oniq/long/late_stop.py). None and an unknown slope give the stock request in that frame, step and all.
+  anything is in doubt (openpilot oniq/long/late_stop.py). None, an unknown slope and silent wheels give the stock request in that frame, step and all.
   A stop that begins above LATE_PITCH is stock. Each eased stop leaves a record (`eased_stop`) for openpilot's log.
 
 Distance bound: the glide may roll at most MAX_DISTANCE from its entry (integrated speed), else it falls back. Stock
@@ -88,6 +93,9 @@ STALL_DECEL = 0.03  # m/s^2; above STALL_SPEED with aEgo weaker than -STALL_DECE
 STALL_TIME = 0.5  # s
 SPEED_RISE = 0.10  # m/s above the lowest glide speed => fallback
 LATE_MAX_DECEL = 0.25  # m/s^2; a late stop with a firmer request stays stock (the 33 asked for 0.04-0.16)
+LATE_MIN_DECEL = 0.035  # m/s^2; and with a lighter one: the lightest of the 33 was 0.04 on the wire, which carries hundredths
+LATE_DRIVEN = 0.5  # m over SETTLE_SPEED under openpilot without a stop request, before the first and between two. A close-up is longer
+LATE_SILENT = 0.01  # m/s, vEgoRaw; the 33 read more than this for at least 2.66 s after the bit, and the easing is over by then
 LATE_TIME = SETTLE_TIME  # s of slow growth; from 0.10 m/s and the weakest recorded request (0.04) the car rests in 0.93 s
 LATE_DISTANCE = 0.07  # m rolled by the wheels, which read on after the car rests (the 33: 0.058 m in 1 s, at most 0.068)
 LATE_RISE = 0.02  # m/s above the lowest speed since (the 33: never above it): the slope pushes
@@ -115,7 +123,7 @@ class EasedStop:
   stock: float = 0.0  # what stock asked for then
   time: float = 0.0  # s eased
   way: float = 0.0  # m by the wheels
-  added: float = 0.0  # m more than stock, at most
+  added: float = 0.0  # m more than stock, at most if the wheels do not read too low
 
 
 def preview_speed(speed: float, decel: float) -> float:
@@ -142,7 +150,7 @@ class SmoothStop:
     self.late_plan: float | None = None  # openpilot sets it before every frame: its plan's request if a late stop may be eased now
     self.eased_stop: EasedStop | None = None  # the last eased late stop once it is over; whoever logs it takes it away
     self.late_now: EasedStop | None = None  # the one that runs
-    self.eased = False  # a late stop was eased since the car was last faster than SETTLE_SPEED
+    self.driven = 0.0  # m openpilot drove the car since it took over and since the last eased late stop
     self.sent: list[float] = []  # requests sent, oldest first, OFFSET_DELAY long
     self.offset_est: float | None = None  # aEgo minus the request it answers to, low-passed
     self.reset()
@@ -204,14 +212,14 @@ class SmoothStop:
       self.late_now.end = reason
       self.eased_stop, self.late_now = self.late_now, None
 
-  def _enter(self, speed: float, standstill: bool, accel: float, accel_last: float, fcw: bool, may_ease: bool):
+  def _enter(self, speed: float, standstill: bool, accel: float, accel_last: float, fcw: bool, ease: bool):
     decel = -accel_last
     late = speed <= SETTLE_SPEED or standstill
     if not self.enabled:
       reason = "off"
     elif speed > ENTRY_SPEED:
       reason = "entry_speed"
-    elif late and not (may_ease and not self.eased and 0.0 < speed <= SETTLE_SPEED):
+    elif late and not (ease and self.driven >= LATE_DRIVEN and decel >= LATE_MIN_DECEL and speed <= SETTLE_SPEED):
       reason = "already_stopped"
     elif accel_last > 0.0:
       reason = "positive_request"
@@ -225,7 +233,7 @@ class SmoothStop:
       self.phase, self.reason = Phase.stock, f"blocked_{reason}"
       return
     if late:
-      self.phase, self.reason, self.eased = Phase.late, "late", True
+      self.phase, self.reason, self.driven = Phase.late, "late", 0.0
       self.value, self.min_speed = accel_last, speed
       self.late_now = EasedStop(speed, accel_last)
       return
@@ -244,15 +252,18 @@ class SmoothStop:
     finite = all(math.isfinite(x) for x in (v_ego, v_ego_raw, a_ego, accel, accel_last))  # each one, before max()
     speed = max(v_ego, v_ego_raw) if finite else math.nan
     self.observe(active and self.enabled, stopping, accel_last, speed, a_ego)
-    if speed > SETTLE_SPEED:
-      self.eased = False
+    if not active:
+      self.driven = 0.0
+    elif not stopping and speed > SETTLE_SPEED:
+      self.driven += speed * DT
     if not active or not stopping:
       self._end_late("released" if active else "inactive")
       self.reset()
       return stopping, accel
     stock_jump = accel < self.stock_last - STOCK_STEP
     self.stock_last = accel
-    may_ease = self.late_plan is not None and math.isfinite(self.late_plan) and slope_known and math.isfinite(pitch)
+    doubt = "doubt" if self.late_plan is None or not math.isfinite(self.late_plan) else \
+            "slope_unknown" if not (slope_known and math.isfinite(pitch)) else "wheels_silent" if not v_ego_raw >= LATE_SILENT else ""
     if self.phase in (Phase.glide, Phase.hold, Phase.late):  # every frame of the glide, the hold and the late stop
       if not finite:
         self._fallback("bad_input")
@@ -266,10 +277,10 @@ class SmoothStop:
       if not finite:
         self.phase, self.reason = Phase.stock, "blocked_bad_input"
       else:
-        self._enter(speed, standstill, accel, accel_last, fcw, may_ease and pitch < LATE_PITCH)  # the way is 0.1 m: the slope stays
+        self._enter(speed, standstill, accel, accel_last, fcw, not doubt and pitch < LATE_PITCH)  # the way is 0.1 m: the slope stays
 
     if self.phase == Phase.late:
-      self._late(speed, accel, may_ease)
+      self._late(speed, accel, doubt)
     if self.phase == Phase.late:
       return stopping, self.value
     if self.phase == Phase.glide:
@@ -307,9 +318,9 @@ class SmoothStop:
       self.fallback_ramp = None
     return True, accel
 
-  def _late(self, speed: float, accel: float, may_ease: bool):
-    if not may_ease:
-      self._fallback("doubt")
+  def _late(self, speed: float, accel: float, doubt: str):
+    if doubt:
+      self._fallback(doubt)
       return
     self.hold_time += DT
     self.distance += speed * DT
