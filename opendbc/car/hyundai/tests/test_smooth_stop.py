@@ -470,6 +470,214 @@ class TestShaper(unittest.TestCase):
     self.assertEqual(s.phase, Phase.glide)
 
 
+class Late:
+  """A stop whose bit comes at speed v: stock's request ramps on from `last`, openpilot's word is `plan`. Frames as sent."""
+
+  def __init__(self, v=0.09, last=-0.10, slows=True):
+    self.s, self.v, self.last, self.stock, self.slows, self.out = SmoothStop(), v, last, last, slows, []
+    self.s.update(True, False, last, last, 0.3, 0.3, last, False, False)  # the approach
+
+  def step(self, plan: float | None = 0.0, *, stock=None, active=True, stopping=True, v=None, raw=None, pitch=0.0, known=True, fcw=False):
+    self.stock = max(STOP_ACCEL, self.stock - STOCK_RATE * ss.DT) if stock is None else stock
+    v = self.v if v is None else v
+    self.s.late_plan = plan
+    sent = self.s.update(active, stopping, self.stock, self.last, v, v if raw is None else raw, self.last, v < 0.1, fcw, pitch=pitch, slope_known=known)
+    self.out.append(sent)
+    self.last = sent[1]
+    if self.slows:
+      self.v = max(0.0, self.v + self.last * ss.DT)
+    return sent
+
+  def run(self, n, **kw):
+    return [self.step(**kw) for _ in range(n)]
+
+  def to_the_end(self, **kw):
+    while self.s.phase != Phase.stock:
+      self.step(**kw)
+      assert len(self.out) < 400
+
+  @property
+  def usual(self):
+    """Exactly what stock sends in this frame."""
+    return self.out[-1] == (True, self.stock)
+
+
+class TestLate(unittest.TestCase):
+  """「정지 직전 충격 줄이기」: the request of a stop whose bit comes at SETTLE_SPEED or less grows slowly, only with openpilot's word."""
+
+  def test_grows_slowly_with_the_stop_bit_as_stock_gives_it(self):
+    stop = Late()
+    stop.run(20)
+    for i, (bit, request) in enumerate(stop.out, 1):
+      self.assertTrue(bit)
+      self.assertAlmostEqual(request, -0.10 - 0.3 * ss.DT * i)
+
+  def test_without_openpilots_word_every_frame_is_stock(self):
+    stop = Late()
+    for _ in range(150):
+      stop.step(None)
+      self.assertTrue(stop.usual)
+    self.assertIsNone(stop.s.eased_stop)
+
+  def test_a_stop_that_may_not_begin(self):
+    for name, make, frame in (("stands already", {}, {"v": 0.0}), ("slope not known", {}, {"known": False}), ("slope not a number", {}, {"pitch": math.nan}),
+                              ("2.5 % as read", {}, {"pitch": math.atan(0.0251)}), ("no word", {}, {"plan": None}),
+                              ("word not a number", {}, {"plan": math.nan}),
+                              ("warning", {}, {"fcw": True}), ("firm request", {"last": -0.26}, {"stock": -0.26}),
+                              ("firm stock", {"last": -0.24}, {"stock": -0.26}), ("gas request", {"last": 0.01}, {"stock": 0.0})):
+      with self.subTest(name):
+        stop = Late(**make)
+        stop.step(**frame)
+        self.assertTrue(stop.usual)
+        stop.step()
+        self.assertTrue(stop.usual)  # and the whole stop stays stock
+        self.assertIsNone(stop.s.late_now)
+    for name, frame in (("2.4 % as read", {"pitch": math.atan(0.0249)}), ("downhill", {"pitch": -0.03}), ("just light enough", {"stock": -0.24})):
+      with self.subTest(name):
+        stop = Late()
+        stop.step(**frame)
+        self.assertFalse(stop.usual)
+
+  def test_switched_off_it_is_stock(self):
+    stop = Late()
+    stop.s.enabled = False
+    stop.step()
+    self.assertTrue(stop.usual)
+
+  def test_any_doubt_sends_the_stock_request_in_that_frame(self):
+    for name, frame, why in (("no word", {"plan": None}, "doubt"), ("word not a number", {"plan": math.nan}, "doubt"),
+                             ("slope not known", {"known": False}, "doubt"), ("slope not a number", {"pitch": math.nan}, "doubt"),
+                             ("warning", {"fcw": True}, "fcw"), ("speed not a number", {"raw": math.nan}, "bad_input"),
+                             ("stock jumps", {"stock": -0.9}, "stock_jump")):
+      with self.subTest(name):
+        stop = Late()
+        stop.run(20)
+        self.assertFalse(stop.usual)
+        stop.step(**frame)
+        self.assertTrue(stop.usual)
+        self.assertEqual(stop.s.eased_stop.end, why)
+        for _ in range(10):  # the doubt passes: not eased again
+          stop.step()
+          self.assertTrue(stop.usual)
+
+  def test_switching_off_within_the_stop_sends_stock_in_that_frame(self):
+    stop = Late()
+    stop.run(20)
+    stop.s.enabled = False
+    stop.step()
+    self.assertTrue(stop.usual)
+    self.assertEqual(stop.s.eased_stop.end, "off")
+
+  def hurries_from(self, stop, frames):
+    """The frame from which the request grows at stock's rate, and that nothing in it is a step."""
+    requests = [-0.10] + [request for _, request in stop.out]
+    steps = [a - b for a, b in zip(requests, requests[1:], strict=False)]
+    self.assertLessEqual(max(steps), ss.HOLD_JERK * ss.DT + 1e-9)
+    fast = [i for i, step in enumerate(steps) if step > 0.5 * (ss.APPLY_JERK + ss.HOLD_JERK) * ss.DT]
+    self.assertEqual(fast, list(range(fast[0], frames)))
+    return fast[0]
+
+  def test_after_one_second_it_grows_at_stocks_rate_without_a_step(self):
+    stop = Late(v=0.03, slows=False)  # slow: 0.03 m in this second
+    stop.run(60)
+    self.assertAlmostEqual(self.hurries_from(stop, 60), ss.LATE_TIME / ss.DT, delta=1)
+
+  def test_after_7_cm_it_grows_at_stocks_rate_without_a_step(self):
+    stop = Late(v=0.10, slows=False)
+    stop.run(45)
+    self.assertAlmostEqual(self.hurries_from(stop, 45), ss.LATE_DISTANCE / 0.10 / ss.DT, delta=1)
+
+  def test_a_rising_speed_makes_it_grow_at_stocks_rate_without_a_step(self):
+    stop = Late(v=0.05, slows=False)
+    stop.run(10)
+    stop.v = 0.05 + ss.LATE_RISE - 0.001
+    stop.run(10)
+    stop.v = 0.05 + ss.LATE_RISE + 0.001
+    stop.run(1)
+    stop.v = 0.05  # one-way
+    stop.run(9)
+    self.assertEqual(self.hurries_from(stop, 30), 20)
+
+  def test_a_car_that_does_not_slow_gets_the_stock_request_before_it_costs_more_than_the_limit(self):
+    for v in (0.06, 0.08, 0.10):
+      with self.subTest(v):
+        stop = Late(v=v, slows=False)
+        stop.to_the_end()
+        self.assertTrue(stop.usual)
+        self.assertEqual(stop.s.eased_stop.end, "added_way")
+        self.assertLessEqual(stop.s.eased_stop.added, ss.LATE_ADDED)
+        self.assertLess(len(stop.out) * ss.DT * v, 0.12)  # m, all of its way
+
+  def way(self, plan, *, v, last, pull, lag):
+    """m a car rolls whose brakes answer `lag` s late while a slope pulls it."""
+    stop, line, way, moves = Late(v=v, last=last, slows=False), [last] * round(lag / ss.DT), 0.0, True
+    while moves:
+      line.append(stop.step(plan)[1])
+      decel = line.pop(0) + pull
+      stop.v = max(0.0, stop.v + decel * ss.DT)
+      way += stop.v * ss.DT
+      moves = stop.v > 0.0 or decel >= 0.0
+    return way, stop.s.eased_stop.end if stop.s.eased_stop else ""
+
+  def test_the_limit_alone_keeps_the_added_way_under_10_cm(self):
+    with mock.patch.multiple(ss, LATE_TIME=99.0, LATE_DISTANCE=99.0, LATE_RISE=99.0):  # nothing else ends the easing
+      most = 0.0
+      for v, pull, lag in ((0.03, 0.3, 0.28), (0.05, 0.3, 0.28), (0.10, 0.2, 0.28), (0.03, 0.4, 0.4), (0.10, 0.4, 0.28)):
+        with self.subTest(v=v, pull=pull, lag=lag):
+          car = {"v": v, "last": -0.02, "pull": pull, "lag": lag}
+          (way, end), (usual, _) = self.way(0.0, **car), self.way(None, **car)
+          self.assertEqual(end, "added_way")
+          self.assertLess(way - usual, 0.10)
+          most = max(most, way - usual)
+      self.assertGreater(most, 0.08)  # these cars come near it
+
+  def test_never_weaker_than_the_plan_and_never_firmer_than_stock(self):
+    stop = Late()
+    stop.step(-0.30)
+    self.assertEqual(stop.out[-1], (True, stop.stock))  # the plan asks for more than stock has yet
+    stop.run(7, plan=-0.25)
+    self.assertEqual(stop.out[-1], (True, -0.25))  # stock is past it by now
+    self.assertLess(stop.stock, -0.25)
+    for bit, request in stop.run(150, plan=0.0):
+      self.assertTrue(bit)
+      self.assertGreaterEqual(request, stop.stock)
+
+  def test_once_for_each_stop(self):
+    stop = Late()
+    stop.run(20)
+    stop.step(stopping=False, stock=-0.05)
+    self.assertEqual(stop.s.eased_stop.end, "released")
+    stop.last, stop.v = -0.05, 0.06
+    stop.step(stock=-0.07)
+    self.assertTrue(stop.usual)
+    stop.step(stopping=False, stock=-0.05, v=0.2)  # it drove on: the next one is another stop
+    stop.last = -0.05
+    stop.step(stock=-0.07)
+    self.assertFalse(stop.usual)
+
+  def test_the_drivers_brake_ends_it(self):
+    stop = Late()
+    stop.run(20)
+    self.assertEqual(stop.step(active=False, stock=0.0), (True, 0.0))
+    self.assertEqual(stop.s.eased_stop.end, "inactive")
+
+  def test_the_record_of_a_stop(self):
+    stop = Late(v=0.09, last=-0.10)
+    stop.to_the_end()
+    done = stop.s.eased_stop
+    self.assertEqual((done.speed, done.brake, done.end), (0.09, -0.10, "done"))
+    self.assertIsNone(stop.s.late_now)
+    self.assertAlmostEqual(done.end_brake, STOP_ACCEL if stop.stock <= STOP_ACCEL else stop.stock, delta=0.03)
+    way, v = 0.0, 0.09
+    for _, request in stop.out:  # its own sum of the way this car went
+      way += v * ss.DT
+      v = max(0.0, v + request * ss.DT)
+    self.assertAlmostEqual(done.way, way, delta=0.003)
+    self.assertGreater(done.added, 0.0)
+    self.assertLess(done.added, ss.LATE_ADDED)
+    self.assertAlmostEqual(done.time, ss.DT * len(stop.out))
+
+
 def decode_scc(dat: bytes) -> tuple[int, float]:
   """SCC_CONTROL (StopReq, aReqValue m/s^2): StopReq 184|1@0 is byte 23 bit 0."""
   return dat[23] & 1, scc_accel(dat)[0] / 100
@@ -478,7 +686,7 @@ def decode_scc(dat: bytes) -> tuple[int, float]:
 class TestController(unittest.TestCase):
   """The Ioniq 9 controller (openpilot long, angle steering) through the panda's safety: what reaches the car."""
 
-  def run_stop(self, enabled, patch_identity=False, brake_at=None, fcw_at=None, pitch=0.0):
+  def run_stop(self, enabled, patch_identity=False, brake_at=None, fcw_at=None, pitch=0.0, speed=0.30, plan=lambda i: None, slope=True):
     loop = Loop(alpha_long=True)
     loop.set_speed(10.)
     for _ in range(10):
@@ -487,20 +695,21 @@ class TestController(unittest.TestCase):
     loop.CI.CC.smooth_stop.enabled = enabled
     if patch_identity:
       loop.CI.CC.smooth_stop.update = lambda active, stopping, accel, *a, **kw: (stopping, accel)
-    car = Car(v=0.30, a=-0.22)
+    car = Car(v=speed, a=-0.22)
     stock = -0.22
     out = []
     for i in range(400 if brake_at is None else brake_at + 5):  # the brake disengages (the panda then refuses engaged frames)
       stopping = i >= 50
       if stopping:
         stock = max(STOP_ACCEL, min(stock, 0.0) - STOCK_RATE * 0.01)
-      loop.set_speed(car.v if stopping else 0.31)
+      loop.set_speed(car.v if stopping or speed < 0.3 else 0.31)
       brake = brake_at is not None and brake_at <= i < brake_at + 10
       loop.bench.values['TCS']['DriverBraking'] = int(brake)
       loop.rx()
       CC = structs.CarControl()
       CC.enabled = CC.longActive = True
-      CC.orientationNED = [0.0, pitch, 0.0]
+      CC.orientationNED = [0.0, pitch, 0.0] if slope else []
+      loop.CI.CC.smooth_stop.late_plan = plan(i)
       CC.hudControl.setSpeed = 30 / 3.6
       CC.actuators.accel = stock
       CC.actuators.longControlState = LongCtrlState.stopping if stopping else LongCtrlState.pid
@@ -540,6 +749,27 @@ class TestController(unittest.TestCase):
     self.assertLess(decode_scc(by[88])[1], 0.0)  # gliding just before
     self.assertEqual(scc_accel(by[90]), (0, 0))  # exactly zero on the first brake frame
     self.assertEqual(loop.CI.CC.smooth_stop.phase, Phase.idle)
+
+  def test_a_late_stop_is_eased_on_the_wire_and_a_doubt_puts_stocks_bytes_back(self):
+    stock, _ = self.run_stop(enabled=True, patch_identity=True, speed=0.09)
+    for name, kw in (("no word", {}), ("slope not known", {"plan": lambda i: 0.0, "slope": False}),
+                     ("switched off", {"plan": lambda i: 0.0, "enabled": False})):
+      with self.subTest(name):
+        self.assertEqual(self.run_stop(**{"enabled": True, "speed": 0.09, **kw})[0], stock)
+    eased, loop = self.run_stop(enabled=True, speed=0.09, plan=lambda i: 0.0)
+    both = [(i, decode_scc(a), decode_scc(b)) for (i, a), (_, b) in zip(stock, eased, strict=True) if i >= 50]
+    self.assertTrue(all(a[0] == b[0] == 1 for _, a, b in both))  # the stop bit as stock
+    self.assertTrue(all(a[1] <= b[1] <= 0.0 for _, a, b in both))
+    self.assertGreater(max(b[1] - a[1] for _, a, b in both), 0.2)
+    self.assertEqual(eased[-1], stock[-1])
+    self.assertEqual(loop.CI.CC.smooth_stop.eased_stop.end, "done")
+    for k in (60, 61, 80):
+      with self.subTest(doubt=k):
+        frames, loop = self.run_stop(enabled=True, speed=0.09, plan=lambda i, k=k: 0.0 if i < k else None)
+        self.assertEqual(loop.CI.CC.smooth_stop.eased_stop.end, "doubt")
+        # aReqRaw, which the brakes follow, is stock's from that very frame; aReqValue trails it by the one message it always does
+        self.assertEqual([scc_accel(a)[1] for i, a in frames if i >= k], [scc_accel(a)[1] for i, a in stock if i >= k])
+        self.assertEqual([a for i, a in frames if i >= k + 3], [a for i, a in stock if i >= k + 3])
 
   def test_uphill_starts_hold_earlier_on_the_wire(self):
     flat, _ = self.run_stop(enabled=True)
